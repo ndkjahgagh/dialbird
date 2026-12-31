@@ -1744,7 +1744,8 @@ internal class SinglePlaybackMediaPipelines(
         val trimmed = raw.trim()
         if (trimmed.isEmpty() ||
             trimmed.startsWith("http://", ignoreCase = true) ||
-            trimmed.startsWith("https://", ignoreCase = true)
+            trimmed.startsWith("https://", ignoreCase = true) ||
+            trimmed.startsWith("content://", ignoreCase = true)
         ) {
             return trimmed
         }
@@ -2294,6 +2295,11 @@ fun localPathToFileUri(rawPath: String): String {
                 }
                 if (!hasIllegalUriChar) return pathPart
                 pathPart = pathPart.substring(7)
+                if (pathPart.length >= 3 && pathPart[0] == '/' && pathPart[1].isLetter() && pathPart[2] == ':') {
+                    pathPart = pathPart.substring(1)
+                }
+            } else if (pathPart.startsWith("file:/", ignoreCase = true)) {
+                pathPart = pathPart.substring(5)
                 if (pathPart.length >= 3 && pathPart[0] == '/' && pathPart[1].isLetter() && pathPart[2] == ':') {
                     pathPart = pathPart.substring(1)
                 }

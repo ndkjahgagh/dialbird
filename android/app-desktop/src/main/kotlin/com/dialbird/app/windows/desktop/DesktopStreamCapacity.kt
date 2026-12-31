@@ -4,7 +4,9 @@ import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.i18n.ComposeResourceStrings
 import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.player.PlaybackErrorCode
+import com.dialbird.app.player.TuneTimingBreakdown
 import com.dialbird.app.player.api.PlayerSlotHandle
+import com.dialbird.app.player.api.SlotLeaseState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
@@ -188,6 +190,13 @@ class DesktopViewerCapacityLeases(
     /** Mirrors Android's `ownsCapacityLease`: true when the current open holds its lease or never needed one. */
     fun ownsLease(slotId: Int): Boolean = slotId !in leaseRequired || slotId in held
 
+    /** Tri-state capacity lease status separating unmetered playback from a held or lost quota lease (T05). */
+    fun leaseState(slotId: Int): SlotLeaseState = when {
+        slotId !in leaseRequired -> SlotLeaseState.UNMETERED
+        slotId in held -> SlotLeaseState.HELD
+        else -> SlotLeaseState.LOST
+    }
+
     private fun runOnOwner(block: () -> Unit) {
         if (ownerDispatcher.isDispatchNeeded(EmptyCoroutineContext)) {
             ownerDispatcher.dispatch(EmptyCoroutineContext, Runnable { runCatching(block) })
@@ -272,6 +281,10 @@ internal class CapacityLeasedSlotHandle(
     }
 
     override fun ownsCapacityLease(): Boolean = leases.ownsLease(slotId)
+
+    override fun capacityLeaseState(): SlotLeaseState = leases.leaseState(slotId)
+
+    override fun tuneTimingBreakdown(): TuneTimingBreakdown? = inner.tuneTimingBreakdown()
 }
 
 /**

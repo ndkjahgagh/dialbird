@@ -183,13 +183,19 @@ object PlexOfflineOutboxSyncer {
 
     /**
      * Safely migrates unresolved legacy URL-keyed Jellyfin outbox rows to the verified server-ID
-     * scope for the matching user, refusing to adopt rows pinned to a different providerServerId (P03).
+     * scope for the matching user (P03).
+     *
+     * Refuses to adopt unpinned legacy rows (blank `providerServerId`) onto an arbitrary server
+     * unless [allowUnpinnedLegacy] is explicitly true, refuses rows pinned to a different
+     * `providerServerId`, and never overwrites a destination row whose
+     * `updatedAtEpochMs >= row.updatedAtEpochMs` even when the destination is already SYNCED.
      */
     suspend fun migrateJellyfinOutboxScope(
         db: DialbirdDatabase,
         previousServerUrl: String,
         serverId: String,
         userId: String,
+        allowUnpinnedLegacy: Boolean = false,
     ): Int {
         val verifiedServerId = serverId.trim()
         val activeUserId = userId.trim()
@@ -197,22 +203,13 @@ object PlexOfflineOutboxSyncer {
         val legacyScope = jellyfinServerId(previousServerUrl)
         val canonicalScope = jellyfinServerId(previousServerUrl, verifiedServerId)
         if (legacyScope.isEmpty() || canonicalScope.isEmpty() || legacyScope == canonicalScope) return 0
-        val dao = db.plexOfflineProgressOutboxDao()
-        val legacyRows = runSuspendCatching { dao.listPendingByServerAndUser(legacyScope, activeUserId) }
-            .getOrDefault(emptyList())
-        var migrated = 0
-        for (row in legacyRows) {
-            if (row.providerServerId.isNotBlank() && !row.providerServerId.equals(verifiedServerId, ignoreCase = true)) {
-                continue
-            }
-            val target = dao.getByKey(row.profileId, row.plexUserUuid, canonicalScope, row.ratingKey)
-            if (target == null || target.syncedAtEpochMs != null || row.updatedAtEpochMs > target.updatedAtEpochMs) {
-                dao.upsert(row.copy(serverMachineId = canonicalScope, providerServerId = verifiedServerId))
-                migrated++
-            }
-            dao.deleteByKey(row.profileId, row.plexUserUuid, row.serverMachineId, row.ratingKey)
-        }
-        return migrated
+        return db.plexOfflineProgressOutboxDao().migrateServerScope(
+            oldServerMachineId = legacyScope,
+            newServerMachineId = canonicalScope,
+            providerServerId = verifiedServerId,
+            homeUserId = activeUserId,
+            allowUnpinnedLegacy = allowUnpinnedLegacy,
+        )
     }
 
     suspend fun flushJellyfin(
@@ -227,7 +224,7 @@ object PlexOfflineOutboxSyncer {
         if (!config.isConfigured || canonicalServerId.isEmpty()) return 0
         val verifiedServerId = config.serverId.trim()
         val activeUserId = config.userId.trim()
-        // P03: Safely migrate legacy URL-keyed rows for this exact verified server + user before flushing.
+        // P03: Safely migrate legacy URL-keyed rows pinned to this exact verified server + user before flushing.
         if (verifiedServerId.isNotEmpty() && activeUserId.isNotEmpty()) {
             runSuspendCatching {
                 migrateJellyfinOutboxScope(
@@ -235,6 +232,7 @@ object PlexOfflineOutboxSyncer {
                     previousServerUrl = config.serverUrl,
                     serverId = verifiedServerId,
                     userId = activeUserId,
+                    allowUnpinnedLegacy = false,
                 )
             }
         }
@@ -311,6 +309,49 @@ object PlexOfflineOutboxSyncer {
     } else {
         db.plexOfflineProgressOutboxDao().listActionableForServer(serverMachineId.trim())
     }
+
+    /**
+     * Returns actionable outbox entries (PENDING, TIMELINE_SENT, BLOCKED, CONFLICT) strictly scoped
+     * to [profileId] and the verified [serverMachineIds] across Plex and Jellyfin, optionally further
+     * constrained by per-server authorized provider user IDs (S04).
+     */
+    suspend fun getActionableForProfileAndServers(
+        db: DialbirdDatabase,
+        profileId: String,
+        serverMachineIds: Collection<String>,
+        allowedUsersByServer: Map<String, Set<String>>? = null,
+    ): List<PlexOfflineProgressOutboxEntity> {
+        val cleanProfileId = profileId.trim()
+        val cleanServerIds = serverMachineIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanProfileId.isEmpty() || cleanServerIds.isEmpty()) return emptyList()
+        val rows = db.plexOfflineProgressOutboxDao()
+            .listActionableForProfileAndServers(cleanProfileId, cleanServerIds)
+        if (allowedUsersByServer == null) return rows
+        return rows.filter { row ->
+            val allowedUsers = allowedUsersByServer[row.serverMachineId.trim()] ?: return@filter false
+            if (allowedUsers.isEmpty()) return@filter false
+            val rowUser = row.plexUserUuid.trim()
+            allowedUsers.any { it.equals(rowUser, ignoreCase = true) }
+        }
+    }
+
+    suspend fun getConflictsForProfileAndServers(
+        db: DialbirdDatabase,
+        profileId: String,
+        serverMachineIds: Collection<String>,
+        allowedUsersByServer: Map<String, Set<String>>? = null,
+    ): List<PlexOfflineProgressOutboxEntity> =
+        getActionableForProfileAndServers(db, profileId, serverMachineIds, allowedUsersByServer)
+            .filter { it.syncState == PlexOfflineProgressOutboxEntity.SYNC_STATE_CONFLICT }
+
+    suspend fun getBlockedForProfileAndServers(
+        db: DialbirdDatabase,
+        profileId: String,
+        serverMachineIds: Collection<String>,
+        allowedUsersByServer: Map<String, Set<String>>? = null,
+    ): List<PlexOfflineProgressOutboxEntity> =
+        getActionableForProfileAndServers(db, profileId, serverMachineIds, allowedUsersByServer)
+            .filter { it.syncState == PlexOfflineProgressOutboxEntity.SYNC_STATE_BLOCKED }
 
     suspend fun resolveConflictUseLocal(
         db: DialbirdDatabase,
@@ -566,10 +607,13 @@ object PlexOfflineOutboxSyncer {
                 }
                 // H07 & B-M12: Transient server/auth failures (401/403/429/5xx) keep the row pending without
                 // burning retryCount; only age-based expiry (MAX_TRANSIENT_AGE_MS) evicts abandoned rows.
+                // Anchor transient expiry to the newer of user-event updatedAtEpochMs and manual retry lastAttemptEpochMs
+                // without ever mutating updatedAtEpochMs (S03).
                 // Short-circuit batch/owner to avoid hammering rate-limited, overloaded, or unauthorized servers.
                 httpStatus == 401 || httpStatus == 403 -> {
                     consecutiveServerErrors = 0
-                    if (entry.updatedAtEpochMs > 0L && nowEpochMs() - entry.updatedAtEpochMs >= MAX_TRANSIENT_AGE_MS) {
+                    val ageAnchorMs = maxOf(entry.updatedAtEpochMs, entry.lastAttemptEpochMs)
+                    if (ageAnchorMs > 0L && nowEpochMs() - ageAnchorMs >= MAX_TRANSIENT_AGE_MS) {
                         dao.abandon(groupMembers)
                     } else {
                         dao.markRetryableFailure(groupMembers, failedOp, httpStatus, message, incrementRetry = false)
@@ -577,7 +621,8 @@ object PlexOfflineOutboxSyncer {
                     unauthorizedOwners.add(ownerKey)
                 }
                 httpStatus == 429 || httpStatus == 502 || httpStatus == 503 || httpStatus == 504 -> {
-                    if (entry.updatedAtEpochMs > 0L && nowEpochMs() - entry.updatedAtEpochMs >= MAX_TRANSIENT_AGE_MS) {
+                    val ageAnchorMs = maxOf(entry.updatedAtEpochMs, entry.lastAttemptEpochMs)
+                    if (ageAnchorMs > 0L && nowEpochMs() - ageAnchorMs >= MAX_TRANSIENT_AGE_MS) {
                         dao.abandon(groupMembers)
                     } else {
                         dao.markRetryableFailure(groupMembers, failedOp, httpStatus, message, incrementRetry = false)
@@ -585,14 +630,16 @@ object PlexOfflineOutboxSyncer {
                     break
                 }
                 httpStatus != null && httpStatus in 500..599 -> {
-                    if (entry.updatedAtEpochMs > 0L && nowEpochMs() - entry.updatedAtEpochMs >= MAX_TRANSIENT_AGE_MS) {
+                    val ageAnchorMs = maxOf(entry.updatedAtEpochMs, entry.lastAttemptEpochMs)
+                    if (ageAnchorMs > 0L && nowEpochMs() - ageAnchorMs >= MAX_TRANSIENT_AGE_MS) {
                         dao.abandon(groupMembers)
                     } else {
                         dao.markRetryableFailure(groupMembers, failedOp, httpStatus, message, incrementRetry = false)
                     }
                     if (++consecutiveServerErrors >= MAX_CONSECUTIVE_SERVER_ERRORS) break
                 }
-                entry.updatedAtEpochMs > 0L && nowEpochMs() - entry.updatedAtEpochMs >= MAX_TRANSIENT_AGE_MS ->
+                maxOf(entry.updatedAtEpochMs, entry.lastAttemptEpochMs) > 0L &&
+                    nowEpochMs() - maxOf(entry.updatedAtEpochMs, entry.lastAttemptEpochMs) >= MAX_TRANSIENT_AGE_MS ->
                     dao.abandon(groupMembers)
                 else ->
                     dao.markRetryableFailure(groupMembers, failedOp, httpStatus ?: 0, message, incrementRetry = false)

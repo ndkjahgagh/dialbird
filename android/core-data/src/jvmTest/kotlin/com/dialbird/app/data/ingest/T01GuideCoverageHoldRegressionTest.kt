@@ -528,4 +528,101 @@ class T01GuideCoverageHoldRegressionTest {
             assertEquals("\"e2\"", accepted.etag)
             assertFalse(healthStore.snapshot()[extraHealthKey]?.hasHeldGuideFeed == true)
         }
+
+    @Test
+    fun disjointAndAlternatingSingleStationFeedsNeverConfirmEachOther() =
+        withRepo("https://guide.example.com/a.xml") { db, repo, healthStore ->
+            val feed = Feed(stationGuide(100, "Baseline"), etag = "\"baseline\"").also { feeds["/a.xml"] = it }
+            repo.syncAllEnabledSources()
+            assertEquals(100, db.liveRows().map { it.tvgIdLower }.toSet().size)
+            assertEquals("\"baseline\"", db.playlistSourceDao().getById(source.id)?.epgEtag)
+
+            // Publication A: station 1 only -> HELD.
+            feed.body = guide(programme("news1", "A 1", baseNowSec, baseNowSec + 3_600L))
+            feed.etag = "\"A\""
+            val sumA = repo.syncEpgOnlyEnabledSources()
+            assertEquals(1, sumA.failedSources)
+            assertEquals(100, db.liveRows().map { it.tvgIdLower }.toSet().size)
+            assertTrue(healthStore.snapshot()[source.id]?.hasHeldGuideFeed == true)
+            assertEquals("\"baseline\"", db.playlistSourceDao().getById(source.id)?.epgEtag)
+
+            // Publication B: station 2 only (0% overlap with A) -> MUST STAY HELD!
+            feed.body = guide(programme("news2", "B 2", baseNowSec, baseNowSec + 3_600L))
+            feed.etag = "\"B\""
+            val sumB = repo.syncEpgOnlyEnabledSources()
+            assertEquals(1, sumB.failedSources)
+            assertEquals(100, db.liveRows().map { it.tvgIdLower }.toSet().size)
+            assertTrue(healthStore.snapshot()[source.id]?.hasHeldGuideFeed == true)
+            assertEquals("\"baseline\"", db.playlistSourceDao().getById(source.id)?.epgEtag)
+
+            // Alternating back to station 1 -> STILL HELD (0% overlap with held B)!
+            feed.body = guide(programme("news1", "C 1", baseNowSec, baseNowSec + 3_600L))
+            feed.etag = "\"C\""
+            val sumC = repo.syncEpgOnlyEnabledSources()
+            assertEquals(1, sumC.failedSources)
+            assertEquals(100, db.liveRows().map { it.tvgIdLower }.toSet().size)
+            assertTrue(healthStore.snapshot()[source.id]?.hasHeldGuideFeed == true)
+            assertEquals("\"baseline\"", db.playlistSourceDao().getById(source.id)?.epgEtag)
+
+            // Recovery: full 1..100 guide commits cleanly.
+            feed.body = stationGuide(100, "Restored")
+            feed.etag = "\"restored\""
+            val sumRestored = repo.syncEpgOnlyEnabledSources()
+            assertEquals(1, sumRestored.syncedSources)
+            assertEquals(0, sumRestored.failedSources)
+            assertEquals(100, db.liveRows().map { it.tvgIdLower }.toSet().size)
+            assertFalse(healthStore.snapshot()[source.id]?.hasHeldGuideFeed == true)
+            assertEquals("\"restored\"", db.playlistSourceDao().getById(source.id)?.epgEtag)
+        }
+
+    @Test
+    fun heldConfirmationRequiresMaterialStationOverlapAndNonEmptyTrackedStationIds() {
+        val heldEmptyIds = FeedGuideBaseline(
+            acceptedDistinctStations = 100,
+            acceptedStationHours = 100.0,
+            acceptedProgramCount = 100,
+            heldCandidateStations = 10,
+            heldCandidateStationHours = 10.0,
+            heldCandidateProgramCount = 10,
+            heldCandidateFingerprint = "10:10:100",
+            heldCandidateValidator = "\"v1\"|",
+            heldCandidateBodyDigest = "d1",
+            heldAtEpochMs = 1_000L,
+            heldCandidateStationIds = emptyList(),
+        )
+        val incomingTen = FeedCoverageMetrics(
+            distinctStations = 10,
+            stationHours = 10.0,
+            programCount = 10,
+            fingerprint = "10:10:100",
+            bodyDigest = "d2",
+            stationDigest = GuideCoverageGuard.computeStationDigest((1..10).map { "news$it" }.sorted()),
+            stationIds = (1..10).map { "news$it" }.sorted(),
+        )
+        assertFalse(
+            GuideCoverageGuard.isCompatibleHeldConfirmation(heldEmptyIds, incomingTen, "\"v2\"|", 2_000L),
+            "Legacy/empty heldCandidateStationIds must never confirm a contraction when heldCandidateStations > 0",
+        )
+
+        val prevIds = (1..10).map { "news$it" }.sorted()
+        val heldWithIds = heldEmptyIds.copy(
+            heldCandidateStationIds = prevIds,
+            heldCandidateStationDigest = GuideCoverageGuard.computeStationDigest(prevIds),
+        )
+        // 4/10 overlap (40%) -> below 50% threshold -> stays held.
+        val lowOverlapIds = ((1..4).map { "news$it" } + (11..16).map { "news$it" }).sorted()
+        val lowOverlap = incomingTen.copy(
+            stationIds = lowOverlapIds,
+            stationDigest = GuideCoverageGuard.computeStationDigest(lowOverlapIds),
+        )
+        assertFalse(GuideCoverageGuard.isCompatibleHeldConfirmation(heldWithIds, lowOverlap, "\"v2\"|", 2_000L))
+
+        // 5/10 overlap (50%) with changed validator -> meets threshold -> confirms.
+        val halfOverlapIds = ((1..5).map { "news$it" } + (11..15).map { "news$it" }).sorted()
+        val halfOverlap = incomingTen.copy(
+            stationIds = halfOverlapIds,
+            stationDigest = GuideCoverageGuard.computeStationDigest(halfOverlapIds),
+        )
+        assertTrue(GuideCoverageGuard.isCompatibleHeldConfirmation(heldWithIds, halfOverlap, "\"v2\"|", 2_000L))
+    }
 }

@@ -8,6 +8,7 @@ import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.SeekableRangeMs
 import com.dialbird.app.player.api.SlotErrorEvent
+import com.dialbird.app.player.api.SlotLeaseState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import kotlinx.coroutines.CoroutineDispatcher
@@ -865,6 +866,8 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
         override fun markCodecRetryAttempted() = child().markCodecRetryAttempted()
         override fun markJellyfinTranscodeFallbackAttempted() = child().markJellyfinTranscodeFallbackAttempted()
         override fun ownsCapacityLease(): Boolean = child().ownsCapacityLease()
+        override fun capacityLeaseState(): SlotLeaseState = child().capacityLeaseState()
+        override fun tuneTimingBreakdown(): TuneTimingBreakdown? = child().tuneTimingBreakdown()
     }
 }
 

@@ -24,6 +24,7 @@ import com.dialbird.app.player.SharedMpvOptions
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TrackType
+import com.dialbird.app.player.TuneTimingBreakdown
 import com.dialbird.app.player.api.ExternalSubtitleConfig
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.VideoDecoderMode
@@ -36,6 +37,7 @@ import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.SeekableRangeMs
 import com.dialbird.app.player.api.SlotErrorEvent
+import com.dialbird.app.player.api.SlotLeaseState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.SmbRecordingStorage
@@ -344,6 +346,7 @@ class LibMpvPlaybackEngine(
         override fun setPlayWhenReady(playWhenReady: Boolean) = Unit
         override fun seekTo(positionMs: Long) = Unit
         override fun stop() = Unit
+        override fun capacityLeaseState(): SlotLeaseState = SlotLeaseState.UNMETERED
     }
 
     override fun mediaBytesRead(slotId: Int, prepGen: Long): Long? {
@@ -680,6 +683,8 @@ class LibMpvPlaybackEngine(
         @Volatile private var cachedCacheEndSec: Double = Double.NaN
         @Volatile private var cachedSeekable: Boolean = false
         @Volatile private var firstFrameSeenForGen: Long = -1L
+        @Volatile private var currentTuneTiming: TuneTimingBreakdown? = null
+        @Volatile private var currentTuneTimingGen: Long = -1L
 
         private val videoProgress = DesktopVideoProgress()
         private val observationEpoch = AtomicLong()
@@ -1095,6 +1100,53 @@ class LibMpvPlaybackEngine(
             }
         }
 
+        private fun resetTuneTimingLocked(gen: Long, nowMs: Long = System.currentTimeMillis()) {
+            currentTuneTimingGen = gen
+            currentTuneTiming = TuneTimingBreakdown(requestStartMs = nowMs)
+        }
+
+        private fun recordTuneTimingStage(
+            gen: Long,
+            headers: Boolean = false,
+            firstPacket: Boolean = false,
+            firstKeyframe: Boolean = false,
+            firstDecoded: Boolean = false,
+            firstRendered: Boolean = false,
+        ) {
+            val nowMs = System.currentTimeMillis()
+            synchronized(openGenerationLock) {
+                if (currentTuneTimingGen != gen) return
+                val cur = currentTuneTiming ?: return
+                var next = cur
+                if (headers && next.responseHeadersMs == null) {
+                    next = next.copy(responseHeadersMs = nowMs)
+                }
+                if (firstPacket && next.firstPacketMs == null) {
+                    if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
+                    next = next.copy(firstPacketMs = nowMs)
+                }
+                if (firstKeyframe && next.firstKeyframeMs == null) {
+                    if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
+                    if (next.firstPacketMs == null) next = next.copy(firstPacketMs = nowMs)
+                    next = next.copy(firstKeyframeMs = nowMs)
+                }
+                if (firstDecoded && next.firstDecodedFrameMs == null) {
+                    if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
+                    if (next.firstPacketMs == null) next = next.copy(firstPacketMs = nowMs)
+                    if (next.firstKeyframeMs == null) next = next.copy(firstKeyframeMs = nowMs)
+                    next = next.copy(firstDecodedFrameMs = nowMs)
+                }
+                if (firstRendered && next.firstRenderedFrameMs == null) {
+                    if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
+                    if (next.firstPacketMs == null) next = next.copy(firstPacketMs = nowMs)
+                    if (next.firstKeyframeMs == null) next = next.copy(firstKeyframeMs = nowMs)
+                    if (next.firstDecodedFrameMs == null) next = next.copy(firstDecodedFrameMs = nowMs)
+                    next = next.copy(firstRenderedFrameMs = nowMs)
+                }
+                if (next !== cur) currentTuneTiming = next
+            }
+        }
+
         private fun recordFirstVideoOutput(gen: Long) {
             if (firstFrameSeenForGen == gen || videoTrackGen != gen || nativeVideoW <= 0 || nativeVideoH <= 0) return
             val request = synchronized(openGenerationLock) {
@@ -1106,6 +1158,7 @@ class LibMpvPlaybackEngine(
                 updateSlotState(slotId) { it.copy(firstFrameRendered = true, isConnecting = false, isRadio = false) }
                 request
             }
+            recordTuneTimingStage(gen, firstRendered = true)
             // A reused libmpv handle can coalesce true → true across consecutive interlaced
             // files. Inspect the first owned frame even when no property event was delivered.
             refreshInterlace(gen)
@@ -1329,6 +1382,7 @@ class LibMpvPlaybackEngine(
                             // The outgoing file can finish loading while a newer open is still resolving.
                             if (!ownsOutput(gen) || positionGen != gen) continue
                             lastObservedHttpError.set(null)
+                            recordTuneTimingStage(gen, headers = true, firstPacket = true)
                             refreshTracksFromMpv(mpv)
                             applyQueuedExternalSubtitles(mpv, gen)
                             refreshSeekableRange(mpv, gen, System.nanoTime() / 1_000_000L, force = true)
@@ -1403,6 +1457,7 @@ class LibMpvPlaybackEngine(
                                 }
                             }
                             refreshSeekableRange(mpv, gen, System.nanoTime() / 1_000_000L, force = true)
+                            recordTuneTimingStage(gen, firstKeyframe = true, firstDecoded = true)
                             updateSlotState(slotId) { st ->
                                 st.copy(
                                     isBuffering = false,
@@ -1652,11 +1707,17 @@ class LibMpvPlaybackEngine(
                 }
                 "demuxer-cache-duration" -> if (prop.format == LibMpvNative.MPV_FORMAT_DOUBLE) {
                     cachedBufferSec = data.getDouble(0).coerceAtLeast(0.0)
+                    if (cachedBufferSec > 0.0) {
+                        recordTuneTimingStage(openGeneration.get(), headers = true, firstPacket = true)
+                    }
                 }
                 "demuxer-cache-time" -> if (prop.format == LibMpvNative.MPV_FORMAT_DOUBLE) {
                     val endSec = data.getDouble(0)
                     if (endSec.isFinite() && endSec >= 0.0) {
                         cachedCacheEndSec = endSec
+                        if (endSec > 0.0) {
+                            recordTuneTimingStage(openGeneration.get(), headers = true, firstPacket = true)
+                        }
                     }
                 }
                 "seekable" -> if (prop.format == LibMpvNative.MPV_FORMAT_FLAG) {
@@ -1753,6 +1814,7 @@ class LibMpvPlaybackEngine(
                 )
                 VideoDimensionsSnapshot(w, h, fpsFloat, aspect, classified, dispW, dispH)
             } ?: return
+            recordTuneTimingStage(generation, firstKeyframe = true, firstDecoded = true)
 
             val classified = snap.classified
             val isHdr = WindowsDisplayHdrController.isHdrPlaybackActive(classified.hdrFormat, classified.dolbyVisionProfile)
@@ -2119,6 +2181,7 @@ class LibMpvPlaybackEngine(
                     val next = openGeneration.incrementAndGet()
                     externalPrepGen = next
                     pendingOpenGen = next
+                    resetTuneTimingLocked(next)
                     latestAspectMode = config.aspectMode
                     currentConfig = config
                     desiredPlayWhenReady = config.playWhenReady
@@ -3193,6 +3256,10 @@ class LibMpvPlaybackEngine(
             return true
         }
 
+        override fun capacityLeaseState(): SlotLeaseState = SlotLeaseState.UNMETERED
+
+        override fun tuneTimingBreakdown(): TuneTimingBreakdown? = currentTuneTiming
+
         override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = synchronized(handleLifecycleLock) {
             if (released.get()) return@synchronized StreamDiagnosticsSnapshot.EMPTY
             val mpv = mpvPtr ?: return@synchronized StreamDiagnosticsSnapshot.EMPTY
@@ -3362,6 +3429,8 @@ class LibMpvPlaybackEngine(
                 synchronized(openGenerationLock) {
                     externalPrepGen = openGeneration.incrementAndGet()
                     currentRequest = null
+                    currentTuneTiming = null
+                    currentTuneTimingGen = -1L
                     resetSeekAndRangeState(clearConfirmed = true)
                 }
                 commandDispatcher.close()

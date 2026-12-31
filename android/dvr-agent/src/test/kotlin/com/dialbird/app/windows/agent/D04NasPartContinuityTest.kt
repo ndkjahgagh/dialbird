@@ -476,4 +476,326 @@ class D04NasPartContinuityTest {
             tempDir.deleteRecursively()
         }
     }
+
+    /**
+     * Permanent asserting conversion of `RecheckNas.kt` (D04 Round 2):
+     * Confirmed NAS deletion (`SmbSizeResult.NotFound`) or a share change MUST NEVER renumber
+     * local `part1.ts` into legacy `?part=0` or `part2.ts` into `?part=1`.
+     */
+    @Test
+    fun d04_confirmedNasAbsenceAndShareChangePreserveSlotIndicesAndRejectLegacyPartZero() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-d04-recheck-").toFile()
+        val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+        val prefs = WindowsPreferencesStore(paths)
+        val creds = DesktopCredentialStore.withLocalKeyFile(DesktopPlatformPaths.detect(tempDir))
+        val db = DialbirdDatabase.buildJvmDatabase(paths.databaseFile)
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        try {
+            val smbConfig = SmbDvrConfig(
+                enabled = true,
+                host = "192.168.1.50",
+                share = "dvr",
+                subdir = "dialbird",
+                username = "guest",
+                password = "",
+            )
+            creds.setSmbDvrConfig(smbConfig)
+            val targetId = SmbRecordingStorage.computeTargetId(smbConfig)
+
+            val recId = "rec_d04_recheck_3part"
+            val recDir = paths.dvrRecordingDir(recId).apply { mkdirs() }
+            val part0Bytes = filledTsBytes(188 * 16, 0xA0.toByte())
+            val part1Bytes = filledTsBytes(188 * 16, 0xB1.toByte())
+            val part2Bytes = filledTsBytes(188 * 16, 0xC2.toByte())
+            File(recDir, "part1.ts").writeBytes(part1Bytes)
+            File(recDir, "part2.ts").writeBytes(part2Bytes)
+
+            val rec = Recording(
+                id = recId,
+                channelId = "ch-1",
+                sourceId = "src-1",
+                channelTitle = "News HD",
+                groupKey = "news",
+                feedKey = "feed-1",
+                title = "Three Part Show",
+                startMs = 500_000L,
+                endMs = 900_000L,
+                status = Recording.COMPLETE,
+                safDocumentUri = recDir.toURI().toString(),
+                smbRelativePath = "dialbird/part0.ts",
+                smbTargetId = targetId,
+            )
+            db.recordingDao().upsert(rec)
+
+            val nasPresent = AtomicBoolean(true)
+            val probeCalls = AtomicInteger(0)
+            val clockMs = AtomicLong(1_000_000L)
+            val sharedCache = ConcurrentHashMap<NasLeadCacheKey, NasLeadCacheEntry>()
+            val probeFn: (SmbDvrConfig, String) -> SmbSizeResult = { _, _ ->
+                probeCalls.incrementAndGet()
+                if (nasPresent.get()) SmbSizeResult.Found(part0Bytes.size.toLong()) else SmbSizeResult.NotFound
+            }
+            val openFn: (SmbDvrConfig, String) -> CompanionSmbReadSession = { _, _ ->
+                if (nasPresent.get()) memorySmbSession(part0Bytes) else throw IOException("NAS file deleted")
+            }
+
+            val streamHandler = CompanionStreamHandler(
+                paths = paths,
+                prefs = prefs,
+                creds = creds,
+                json = json,
+                allowLoopback = true,
+                getDatabase = { db },
+                canAccessRecording = { _, _, _, _ -> true },
+                nowMsProvider = { clockMs.get() },
+                nasLeadCache = sharedCache,
+                smbSizeResultProbe = probeFn,
+                smbReadSessionOpener = openFn,
+            )
+            val scheduleHandler = CompanionScheduleHandler(
+                paths = paths,
+                prefs = prefs,
+                creds = creds,
+                scheduler = DesktopDvrSchedulers.forCurrentOs(paths),
+                json = json,
+                allowLoopback = true,
+                scheduleWindowsTasks = false,
+                nowMsProvider = { clockMs.get() },
+                scheduleLock = Any(),
+                getDatabase = { db },
+                loadPolicy = { error("not used") },
+                canAccessRecording = { _, _, _, _ -> true },
+                smbSizeResultProbe = probeFn,
+                sharedNasLeadCache = sharedCache,
+                onRecordingMutated = streamHandler::invalidateNasLeadCache,
+            )
+
+            fun getStream(query: Map<String, String>, range: String? = null): Triple<Int, Map<String, String>, ByteArray> {
+                val out = ByteArrayOutputStream()
+                streamHandler.routeStreamRequest(
+                    method = "GET",
+                    path = "/api/dvr/recordings/$recId/stream",
+                    query = query,
+                    headers = if (range != null) mapOf("range" to range) else emptyMap(),
+                    output = out,
+                )
+                return parseHttpResponse(out.toByteArray())
+            }
+
+            // Phase 1: NAS online -> 3 stable slots (0=NAS, 1=part1, 2=part2).
+            val dtoOnline = scheduleHandler.toCompanionDto(rec, precomputedSmbConfig = smbConfig)
+            assertEquals(3, dtoOnline.partCount)
+            assertEquals(listOf("seg_nas_0", "seg_local_part1.ts", "seg_local_part2.ts"), dtoOnline.segments.map { it.segmentId })
+            assertEquals(listOf(0, 1, 2), dtoOnline.segments.map { it.partIndex })
+            assertEquals(listOf("available", "available", "available"), dtoOnline.segments.map { it.availability })
+
+            val (code0Online, _, body0Online) = getStream(mapOf("part" to "0"), range = "bytes=0-187")
+            assertEquals(206, code0Online)
+            assertArrayEquals(part0Bytes.copyOfRange(0, 188), body0Online)
+
+            // Phase 2: Confirmed NAS deletion (`NotFound`) + advance clock past cache TTL.
+            nasPresent.set(false)
+            clockMs.addAndGet(3_600_000L)
+            val dtoAbsent = scheduleHandler.toCompanionDto(rec, precomputedSmbConfig = smbConfig)
+            assertTrue("Expected fresh probe after TTL expiry", probeCalls.get() > 1)
+            assertEquals("Confirmed NAS absence must preserve partCount=3 tombstone", 3, dtoAbsent.partCount)
+            assertEquals(listOf("seg_nas_0", "seg_local_part1.ts", "seg_local_part2.ts"), dtoAbsent.segments.map { it.segmentId })
+            assertEquals(listOf(0, 1, 2), dtoAbsent.segments.map { it.partIndex })
+            assertEquals(listOf("absent", "available", "available"), dtoAbsent.segments.map { it.availability })
+            assertNotEquals("manifestRevision must advance on confirmed NAS absence", dtoOnline.manifestRevision, dtoAbsent.manifestRevision)
+
+            // Legacy ?part=0 and segment=seg_nas_0 MUST return 404 (NEVER serve part1Bytes!).
+            val (codePart0Absent, _, bodyPart0Absent) = getStream(mapOf("part" to "0"), range = "bytes=0-187")
+            assertEquals("Previously issued ?part=0 must fail with 404 when NAS lead is absent", 404, codePart0Absent)
+            assertTrue("?part=0 must never return part1_local bytes", !bodyPart0Absent.contentEquals(part1Bytes.copyOfRange(0, 188)))
+
+            val (codeSeg0Absent, _, _) = getStream(mapOf("segment" to "seg_nas_0"), range = "bytes=0-187")
+            assertEquals(404, codeSeg0Absent)
+            val (codeSegId0Absent, _, _) = getStream(mapOf("segmentId" to "seg_nas_0"), range = "bytes=0-187")
+            assertEquals(404, codeSegId0Absent)
+
+            // Local parts retain their original slot indices 1 and 2 (part=1 serves part1, NOT part2!).
+            val (codePart1Absent, _, bodyPart1Absent) = getStream(mapOf("part" to "1"), range = "bytes=0-187")
+            assertEquals(206, codePart1Absent)
+            assertArrayEquals(part1Bytes.copyOfRange(0, 188), bodyPart1Absent)
+
+            val (codeSeg1Absent, _, bodySeg1Absent) = getStream(mapOf("segment" to "seg_local_part1.ts"))
+            assertEquals(200, codeSeg1Absent)
+            assertArrayEquals(part1Bytes, bodySeg1Absent)
+
+            val (codePart2Absent, _, bodyPart2Absent) = getStream(mapOf("part" to "2"))
+            assertEquals(200, codePart2Absent)
+            assertArrayEquals(part2Bytes, bodyPart2Absent)
+
+            // Stale manifestRevision on legacy numeric ?part=1 is rejected with 409 Conflict.
+            val (codeStaleRev, _, _) = getStream(mapOf("part" to "1", "rev" to dtoOnline.manifestRevision))
+            assertEquals(409, codeStaleRev)
+
+            // Phase 3: Swapped SMB share with same relative filename fails explicitly (409) without shifting local slots.
+            nasPresent.set(true)
+            val differentShare = smbConfig.copy(host = "192.168.0.50", share = "other_dvr")
+            creds.setSmbDvrConfig(differentShare)
+            clockMs.addAndGet(3_600_000L)
+
+            val (codeSwapped0, _, _) = getStream(mapOf("part" to "0"))
+            assertEquals(409, codeSwapped0)
+            val (codeSwappedSeg0, _, _) = getStream(mapOf("segment" to "seg_nas_0"))
+            assertEquals(409, codeSwappedSeg0)
+            val (codeSwapped1, _, bodySwapped1) = getStream(mapOf("part" to "1"))
+            assertEquals(200, codeSwapped1)
+            assertArrayEquals(part1Bytes, bodySwapped1)
+        } finally {
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun d04_segmentAddressedHlsPlaylistCarriesSegmentAndManifestRevisionToChildRoutes() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-d04-hls-seg-").toFile()
+        val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+        val prefs = WindowsPreferencesStore(paths)
+        val creds = DesktopCredentialStore.withLocalKeyFile(DesktopPlatformPaths.detect(tempDir))
+        val db = DialbirdDatabase.buildJvmDatabase(paths.databaseFile)
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        try {
+            val smbConfig = SmbDvrConfig(
+                enabled = true,
+                host = "192.168.1.50",
+                share = "dvr",
+                subdir = "dialbird",
+                username = "guest",
+                password = "",
+            )
+            creds.setSmbDvrConfig(smbConfig)
+            val targetId = SmbRecordingStorage.computeTargetId(smbConfig)
+
+            val recId = "rec_d04_hls_part"
+            val recDir = paths.dvrRecordingDir(recId).apply { mkdirs() }
+            val variantsDir = File(recDir, "variants").apply { mkdirs() }
+            val segBytes = filledTsBytes(188 * 4, 0xD3.toByte())
+            File(variantsDir, "seg_0001.ts").writeBytes(segBytes)
+            File(variantsDir, "720p.m3u8").writeText(
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nseg_0001.ts\n#EXT-X-ENDLIST\n",
+            )
+            File(recDir, "index.m3u8").writeText(
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000\nvariants/720p.m3u8\n",
+            )
+
+            val rec = Recording(
+                id = recId,
+                channelId = "ch-1",
+                sourceId = "src-1",
+                channelTitle = "News HD",
+                groupKey = "news",
+                feedKey = "feed-1",
+                title = "HLS Continuation Show",
+                startMs = 500_000L,
+                endMs = 900_000L,
+                status = Recording.COMPLETE,
+                safDocumentUri = recDir.toURI().toString(),
+                smbRelativePath = "dialbird/part0.ts",
+                smbTargetId = targetId,
+            )
+            db.recordingDao().upsert(rec)
+
+            val sharedCache = ConcurrentHashMap<NasLeadCacheKey, NasLeadCacheEntry>()
+            val probeAbsent: (SmbDvrConfig, String) -> SmbSizeResult = { _, _ -> SmbSizeResult.NotFound }
+            val streamHandler = CompanionStreamHandler(
+                paths = paths,
+                prefs = prefs,
+                creds = creds,
+                json = json,
+                allowLoopback = true,
+                getDatabase = { db },
+                canAccessRecording = { _, _, _, _ -> true },
+                nasLeadCache = sharedCache,
+                smbSizeResultProbe = probeAbsent,
+            )
+            val scheduleHandler = CompanionScheduleHandler(
+                paths = paths,
+                prefs = prefs,
+                creds = creds,
+                scheduler = DesktopDvrSchedulers.forCurrentOs(paths),
+                json = json,
+                allowLoopback = true,
+                scheduleWindowsTasks = false,
+                nowMsProvider = { 1_000_000L },
+                scheduleLock = Any(),
+                getDatabase = { db },
+                loadPolicy = { error("not used") },
+                canAccessRecording = { _, _, _, _ -> true },
+                smbSizeResultProbe = probeAbsent,
+                sharedNasLeadCache = sharedCache,
+                onRecordingMutated = streamHandler::invalidateNasLeadCache,
+            )
+
+            val dto = scheduleHandler.toCompanionDto(rec, precomputedSmbConfig = smbConfig)
+            assertEquals(2, dto.partCount)
+            assertEquals(listOf("seg_nas_0", "seg_local_index.m3u8"), dto.segments.map { it.segmentId })
+            assertEquals(listOf(0, 1), dto.segments.map { it.partIndex })
+            assertEquals(listOf("absent", "available"), dto.segments.map { it.availability })
+            val rev = dto.manifestRevision
+            assertTrue(rev.isNotBlank())
+
+            val masterOut = ByteArrayOutputStream()
+            streamHandler.routeStreamRequest(
+                method = "GET",
+                path = "/api/dvr/recordings/$recId/stream",
+                query = mapOf("segment" to "seg_local_index.m3u8", "rev" to rev),
+                headers = emptyMap(),
+                output = masterOut,
+            )
+            val (masterCode, _, masterBody) = parseHttpResponse(masterOut.toByteArray())
+            assertEquals(200, masterCode)
+            val masterText = String(masterBody, Charsets.UTF_8)
+            assertTrue(
+                "Expected child variant URL to include segment & rev: $masterText",
+                "/api/dvr/recordings/$recId/stream/variants/720p.m3u8?segment=seg_local_index.m3u8&rev=$rev" in masterText,
+            )
+
+            val variantOut = ByteArrayOutputStream()
+            streamHandler.routeStreamRequest(
+                method = "GET",
+                path = "/api/dvr/recordings/$recId/stream/variants/720p.m3u8",
+                query = mapOf("segment" to "seg_local_index.m3u8", "rev" to rev),
+                headers = emptyMap(),
+                output = variantOut,
+            )
+            val (variantCode, _, variantBody) = parseHttpResponse(variantOut.toByteArray())
+            assertEquals(200, variantCode)
+            val variantText = String(variantBody, Charsets.UTF_8)
+            assertTrue(
+                "Expected child TS URL to include segment & rev: $variantText",
+                "/api/dvr/recordings/$recId/stream/variants/seg_0001.ts?segment=seg_local_index.m3u8&rev=$rev" in variantText,
+            )
+
+            val tsOut = ByteArrayOutputStream()
+            streamHandler.routeStreamRequest(
+                method = "GET",
+                path = "/api/dvr/recordings/$recId/stream/variants/seg_0001.ts",
+                query = mapOf("segment" to "seg_local_index.m3u8", "rev" to rev),
+                headers = emptyMap(),
+                output = tsOut,
+            )
+            val (tsCode, _, tsBody) = parseHttpResponse(tsOut.toByteArray())
+            assertEquals(200, tsCode)
+            assertArrayEquals(segBytes, tsBody)
+
+            // Part 0 must remain 404 (absent NAS tombstone), NEVER serving index.m3u8.
+            val part0Out = ByteArrayOutputStream()
+            streamHandler.routeStreamRequest(
+                method = "GET",
+                path = "/api/dvr/recordings/$recId/stream",
+                query = mapOf("part" to "0"),
+                headers = emptyMap(),
+                output = part0Out,
+            )
+            val (part0Code, _, _) = parseHttpResponse(part0Out.toByteArray())
+            assertEquals(404, part0Code)
+        } finally {
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
 }

@@ -110,6 +110,17 @@ interface DvrPlatform {
         postPaddingMinutes: Int,
         trims: List<ScheduledWindowTrim>,
     ) {}
+    /**
+     * ID-based alarm/scheduler update for an existing scheduled Auto-DVR recording whose broadcast window shifted (D07).
+     * Returns `true` when the platform scheduler updated and armed the new window (including `appliedAlarmRevision`).
+     */
+    suspend fun retimeAutoDvrRecording(
+        recordingId: String,
+        newStartMs: Long,
+        newEndMs: Long,
+        newTitle: String,
+        programUid: String,
+    ): Boolean = false
     fun stopRecordingService(recordingId: String)
     suspend fun removeRecording(item: Recording, forceRemoveRowOnly: Boolean): RecordingRemoveResult
 

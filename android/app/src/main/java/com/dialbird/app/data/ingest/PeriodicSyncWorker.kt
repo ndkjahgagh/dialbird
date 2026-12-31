@@ -531,11 +531,25 @@ class PeriodicSyncWorker(
                         // Worker context: never start a foreground service directly (Android 12+ FGS limits).
                         startMode = com.dialbird.app.recording.RecordingStartMode.BACKGROUND,
                         effectiveGuideIds = autoDvrEffectiveGuideIds,
+                        retimeFn = { decision ->
+                            val retimed = com.dialbird.app.recording.RecordingScheduler.retimeScheduledRecording(
+                                context = applicationContext,
+                                recordingId = decision.recordingId,
+                                newStartMs = decision.newStartMs,
+                                newEndMs = decision.newEndMs,
+                                newTitle = decision.newTitle,
+                                programUid = decision.programUid,
+                                startMode = com.dialbird.app.recording.RecordingStartMode.BACKGROUND,
+                            )
+                            if (!retimed) {
+                                throw IllegalStateException("Background Auto-DVR retime failed for ${decision.recordingId}")
+                            }
+                        },
                     )
                     // The evaluator isolates individual booking failures. Do not checkpoint
                     // a partial pass. The next attempt excludes rows already committed.
                     check(evalResult.failedCount == 0) { "Auto-DVR submission failed" }
-                    if (evalResult.scheduledCount > 0) autoDvrScheduled = true
+                    if (evalResult.scheduledCount > 0 || evalResult.retimedCount > 0) autoDvrScheduled = true
                 }
             }
             autoDvrPass.getOrThrow()

@@ -299,6 +299,7 @@ object XmltvStreamParser {
         private var curPendingChannelId = ""
         private var curStartSec = 0L
         private var curStopSec = 0L
+        private var curIsEndTimeInferred = false
         private val curTitle = StringBuilder()
         private val curSubTitle = StringBuilder()
         private val curDesc = StringBuilder()
@@ -483,8 +484,13 @@ object XmltvStreamParser {
                 var stored = false
                 if (previous != null && row.startEpochSec > previous.row.startEpochSec) {
                     openRows.remove(targetTvg)
+                    // Keep the 1-hour fallback without stretching an open-ended entry across a multi-hour gap,
+                    // while still clipping to an earlier next start when one arrives within the hour.
                     if (!emitDeduplicatedRow(
-                            previous.row.copy(endEpochSec = minOf(row.startEpochSec, previous.row.startEpochSec + 86_400)),
+                            previous.row.copy(
+                                endEpochSec = minOf(row.startEpochSec, previous.row.startEpochSec + 3600L),
+                                isEndTimeInferred = true,
+                            ),
                             previous.rawSpelling,
                         )
                     ) {
@@ -494,7 +500,10 @@ object XmltvStreamParser {
                 if (row.endEpochSec > row.startEpochSec) {
                     stored = emitDeduplicatedRow(row, rawSpelling)
                 } else if (targetTvg in openRows || openRows.size >= 8192) {
-                    stored = emitDeduplicatedRow(row.copy(endEpochSec = row.startEpochSec + 3600), rawSpelling)
+                    stored = emitDeduplicatedRow(
+                        row.copy(endEpochSec = row.startEpochSec + 3600L, isEndTimeInferred = true),
+                        rawSpelling,
+                    )
                 } else {
                     val grp = if (targets.size > 1) openGroup ?: OpenGroup(0).also { openGroup = it } else null
                     openRows[targetTvg] = OpenRow(row, rawSpelling, grp)
@@ -589,7 +598,8 @@ object XmltvStreamParser {
                     }
                     validStarts++
                     val rawStop = parseXmltvTimestampOrNull(attrStop)
-                    val stopRaw = if (rawStop != null && rawStop > startRaw) rawStop else startRaw + 3600L
+                    val hasValidExplicitStop = rawStop != null && rawStop > startRaw
+                    val stopRaw = if (hasValidExplicitStop) rawStop!! else startRaw + 3600L
                     val startEff = startRaw + offsetSec
                     val stopEff = stopRaw + offsetSec
                     if (stopEff <= windowStartEpochSec || startEff >= windowEndEpochSec) {
@@ -602,6 +612,7 @@ object XmltvStreamParser {
                     curPendingChannelId = pendingChannelId
                     curStartSec = startEff
                     curStopSec = if (attrStop.isNullOrBlank()) startEff else stopEff
+                    curIsEndTimeInferred = !hasValidExplicitStop
                     curTitle.setLength(0)
                     curSubTitle.setLength(0)
                     curDesc.setLength(0)
@@ -763,6 +774,7 @@ object XmltvStreamParser {
                                 contentRating = curContentRating,
                                 isPreviouslyShown = curIsPreviouslyShown,
                                 isPremiere = curIsPremiere,
+                                isEndTimeInferred = curIsEndTimeInferred,
                             )
                             if (curTargetTvgIds.isNotEmpty()) {
                                 queueProgramme(template, curTargetTvgIds, curCatchupId)
@@ -780,6 +792,7 @@ object XmltvStreamParser {
                         }
                     }
                     inWantedProgram = false
+                    curIsEndTimeInferred = false
                     curPendingChannelId = ""
                     curCatchupId = ""
                     curEpisodeTag = ""
@@ -867,7 +880,11 @@ object XmltvStreamParser {
         private fun finishAndStats(): XmltvParseStats {
             if (invalidStarts > 0 && validStarts == 0) throw okio.IOException("Invalid XMLTV programme timestamps")
             for (open in openRows.values) {
-                if (!emitDeduplicatedRow(open.row.copy(endEpochSec = open.row.startEpochSec + 3600), open.rawSpelling)) {
+                if (!emitDeduplicatedRow(
+                        open.row.copy(endEpochSec = open.row.startEpochSec + 3600L, isEndTimeInferred = true),
+                        open.rawSpelling,
+                    )
+                ) {
                     onOpenRowRejected(open)
                 }
             }

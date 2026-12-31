@@ -25,6 +25,7 @@ import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.net.urlEncodeFormUtf8
 import com.dialbird.app.data.net.urlEncodePathSegmentUtf8
+import com.dialbird.app.player.ConversionEvidence
 import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.plex.MediaCodecProfilePolicy
 import kotlin.time.Instant
@@ -228,7 +229,7 @@ class JellyfinClient(
                                 permits.withPermit {
                                     executeJsonAsync(
                                         "GET",
-                                        "$base/Users/$pathUid/Items/Resume?ParentId=$encParent&Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio,ChildCount&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                        "$base/Users/$pathUid/Items/Resume?ParentId=$encParent&Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio,ChildCount,ProviderIds&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                                         base,
                                         config.accessToken,
                                         config.deviceId,
@@ -244,7 +245,7 @@ class JellyfinClient(
                                 permits.withPermit {
                                     executeJsonAsync(
                                         "GET",
-                                        "$base/Shows/NextUp?UserId=$queryUid&ParentId=$encParent&Limit=20&Fields=Overview,Genres,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                        "$base/Shows/NextUp?UserId=$queryUid&ParentId=$encParent&Limit=20&Fields=Overview,Genres,ChildCount,ProviderIds&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                                         base,
                                         config.accessToken,
                                         config.deviceId,
@@ -260,7 +261,7 @@ class JellyfinClient(
                                 permits.withPermit {
                                     executeJsonAsync(
                                         "GET",
-                                        "$base/Users/$pathUid/Items/Latest?ParentId=$encParent&Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                        "$base/Users/$pathUid/Items/Latest?ParentId=$encParent&Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated,ChildCount,ProviderIds&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                                         base,
                                         config.accessToken,
                                         config.deviceId,
@@ -303,7 +304,7 @@ class JellyfinClient(
                         permits.withPermit {
                             executeJsonAsync(
                                 "GET",
-                                "$base/Users/$pathUid/Items/Resume?Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio,ChildCount&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                "$base/Users/$pathUid/Items/Resume?Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio,ChildCount,ProviderIds&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                                 base,
                                 config.accessToken,
                                 config.deviceId,
@@ -319,7 +320,7 @@ class JellyfinClient(
                         permits.withPermit {
                             executeJsonAsync(
                                 "GET",
-                                "$base/Shows/NextUp?UserId=$queryUid&Limit=20&Fields=Overview,Genres,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                "$base/Shows/NextUp?UserId=$queryUid&Limit=20&Fields=Overview,Genres,ChildCount,ProviderIds&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                                 base,
                                 config.accessToken,
                                 config.deviceId,
@@ -335,7 +336,7 @@ class JellyfinClient(
                         permits.withPermit {
                             executeJsonAsync(
                                 "GET",
-                                "$base/Users/$pathUid/Items/Latest?Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                "$base/Users/$pathUid/Items/Latest?Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated,ChildCount,ProviderIds&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                                 base,
                                 config.accessToken,
                                 config.deviceId,
@@ -396,7 +397,7 @@ class JellyfinClient(
         }
         val qs = buildString {
             append("IncludeItemTypes=").append(includeItemTypes).append("&Recursive=true&SortBy=SortName&SortOrder=Ascending")
-            append("&Fields=Overview,Genres,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb")
+            append("&Fields=Overview,Genres,ChildCount,ProviderIds&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb")
             append("&StartIndex=").append(startIndex.coerceAtLeast(0))
             append("&Limit=").append(limit.coerceIn(1, 100))
             if (parentId.isNotBlank() && parentId != "*") {
@@ -418,7 +419,7 @@ class JellyfinClient(
         val sid = urlEncodePathSegmentUtf8(seriesId)
         val raw = executeJsonAsync(
             "GET",
-            "$base/Shows/$sid/Seasons?UserId=$uid&Fields=Overview,ChildCount&EnableUserData=true",
+            "$base/Shows/$sid/Seasons?UserId=$uid&Fields=Overview,ChildCount,ProviderIds&EnableUserData=true",
             base,
             config.accessToken,
             config.deviceId,
@@ -439,7 +440,7 @@ class JellyfinClient(
         val seasonParam = if (seasonId.isNotBlank()) "&SeasonId=${urlEncodeFormUtf8(seasonId)}" else ""
         val raw = executeJsonAsync(
             "GET",
-            "$base/Shows/$sid/Episodes?UserId=$uid$seasonParam&Fields=Overview,ChildCount&EnableUserData=true",
+            "$base/Shows/$sid/Episodes?UserId=$uid$seasonParam&Fields=Overview,ChildCount,ProviderIds&EnableUserData=true",
             base,
             config.accessToken,
             config.deviceId,
@@ -1060,6 +1061,103 @@ class JellyfinClient(
             return false
         }
 
+        /**
+         * Extracts explicit non-blank `MediaSourceId` query parameter values (case-insensitive)
+         * from a Jellyfin playback URL (P02).
+         */
+        fun extractQueryMediaSourceIds(url: String): List<String> {
+            val trimmed = url.trim()
+            if (trimmed.isEmpty()) return emptyList()
+            val out = ArrayList<String>(1)
+            val parsed = trimmed.toParsedHttpUrlOrNull()
+            if (parsed != null) {
+                for (i in 0 until parsed.querySize) {
+                    if (parsed.queryParameterName(i).equals("MediaSourceId", ignoreCase = true)) {
+                        val value = parsed.queryParameterValue(i).orEmpty().trim()
+                        if (value.isNotEmpty()) out.add(value)
+                    }
+                }
+                return out
+            }
+            val query = trimmed.substringAfter('?', "").substringBefore('#')
+            if (query.isEmpty()) return emptyList()
+            for (pair in query.split('&')) {
+                val eq = pair.indexOf('=')
+                if (eq <= 0) continue
+                val name = pair.substring(0, eq).trim()
+                if (name.equals("MediaSourceId", ignoreCase = true)) {
+                    val value = pair.substring(eq + 1).trim()
+                    if (value.isNotEmpty()) out.add(value)
+                }
+            }
+            return out
+        }
+
+        private fun isSameMediaSourceId(a: String, b: String): Boolean {
+            val ca = a.trim()
+            val cb = b.trim()
+            if (ca == cb) return true
+            val na = ca.replace("-", "")
+            val nb = cb.replace("-", "")
+            return na.length == 32 && nb.length == 32 && na.equals(nb, ignoreCase = true)
+        }
+
+        /**
+         * Returns true when [url] explicitly carries a non-blank `MediaSourceId` query parameter
+         * that differs from [expectedMediaSourceId] (P02). URLs omitting `MediaSourceId` remain valid.
+         */
+        fun hasConflictingMediaSourceId(url: String, expectedMediaSourceId: String): Boolean {
+            val expected = expectedMediaSourceId.trim()
+            if (expected.isEmpty()) return false
+            val declared = extractQueryMediaSourceIds(url)
+            if (declared.isEmpty()) return false
+            return declared.any { !isSameMediaSourceId(it, expected) }
+        }
+
+        /**
+         * Classifies video conversion evidence declared by a Jellyfin `TranscodingUrl` (G03):
+         * - Explicit `VideoCodec=copy` or `CopyVideoStream=true` -> [ConversionEvidence.SERVER_DECLARED_COPY]
+         * - Explicit non-copy `VideoCodec=<codec>` -> [ConversionEvidence.SERVER_DECLARED_TRANSCODE]
+         * - Opaque URL omitting `VideoCodec` -> [ConversionEvidence.UNKNOWN]
+         */
+        fun classifyTranscodeUrlVideoConversion(url: String): ConversionEvidence {
+            val trimmed = url.trim()
+            if (trimmed.isEmpty()) return ConversionEvidence.UNKNOWN
+            if (isVideoStreamCopyTranscodeUrl(trimmed)) return ConversionEvidence.SERVER_DECLARED_COPY
+            val parsed = trimmed.toParsedHttpUrlOrNull()
+            if (parsed != null) {
+                for (i in 0 until parsed.querySize) {
+                    if (parsed.queryParameterName(i).equals("VideoCodec", ignoreCase = true)) {
+                        val codecs = parsed.queryParameterValue(i).orEmpty()
+                            .split(',')
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                        if (codecs.isNotEmpty() && codecs.none { it.equals("copy", ignoreCase = true) }) {
+                            return ConversionEvidence.SERVER_DECLARED_TRANSCODE
+                        }
+                    }
+                }
+                return ConversionEvidence.UNKNOWN
+            }
+            val query = trimmed.substringAfter('?', "").substringBefore('#')
+            if (query.isEmpty()) return ConversionEvidence.UNKNOWN
+            for (pair in query.split('&')) {
+                val eq = pair.indexOf('=')
+                if (eq <= 0) continue
+                val name = pair.substring(0, eq).trim()
+                if (name.equals("VideoCodec", ignoreCase = true)) {
+                    val codecs = pair.substring(eq + 1).trim()
+                        .split(',')
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                    if (codecs.isNotEmpty() && codecs.none { it.equals("copy", ignoreCase = true) }) {
+                        return ConversionEvidence.SERVER_DECLARED_TRANSCODE
+                    }
+                }
+            }
+            return ConversionEvidence.UNKNOWN
+        }
+
         private fun isConnectOrTimeoutFailure(err: Throwable): Boolean {
             var cur: Throwable? = err
             var depth = 0
@@ -1624,8 +1722,10 @@ class JellyfinClient(
                     val direct = candidate.bool("SupportsDirectPlay") != false ||
                         (candidate.bool("SupportsDirectStream") == true && (directStream.isBlank() ||
                             resolveSafeSameOriginPath(cleanBase, directStream) != null))
+                    val candidateId = candidate.str("Id").ifBlank { itemId }
                     val usableTranscode = safeTranscodeUrlFor(candidate)?.takeUnless {
-                        requireVideoTranscode && isVideoStreamCopyTranscodeUrl(it)
+                        hasConflictingMediaSourceId(it, candidateId) ||
+                            (requireVideoTranscode && isVideoStreamCopyTranscodeUrl(it))
                     }
                     (!forceTranscode && !requireVideoTranscode && withinCap && direct && decodable(candidate)) ||
                         usableTranscode != null
@@ -1647,7 +1747,7 @@ class JellyfinClient(
                 ?.let { "&liveStreamId=${urlEncodeFormUtf8(it)}" }.orEmpty()
             val directUrl = "$cleanBase/Videos/$encItem/stream?static=true&mediaSourceId=$encMs$liveQs"
             val rawDirectStream = source.str("DirectStreamUrl")
-            val safeDirectStreamUrl = if (rawDirectStream.isNotBlank()) {
+            val rawSafeDirectStreamUrl = if (rawDirectStream.isNotBlank()) {
                 resolveSafeSameOriginPath(cleanBase, rawDirectStream, stripApiKey = true)
             } else if (supportsDirectStreamFlag) {
                 val audioQs = requestedAudioStreamIndex?.takeIf { it >= 0 }?.let { "&audioStreamIndex=$it" }.orEmpty()
@@ -1656,11 +1756,24 @@ class JellyfinClient(
             } else {
                 null
             }
+            val directStreamConflictsSource = rawSafeDirectStreamUrl != null &&
+                hasConflictingMediaSourceId(rawSafeDirectStreamUrl, mediaSourceId)
+            val safeDirectStreamUrl = if (directStreamConflictsSource) null else rawSafeDirectStreamUrl
             val rawSafeTranscodeUrl = safeTranscodeUrlFor(source)
-            val transcodeCopiesVideo = rawSafeTranscodeUrl != null && isVideoStreamCopyTranscodeUrl(rawSafeTranscodeUrl)
-            val safeTranscodeUrl = if (requireVideoTranscode && transcodeCopiesVideo) null else rawSafeTranscodeUrl
+            val transcodeConflictsSource = rawSafeTranscodeUrl != null &&
+                hasConflictingMediaSourceId(rawSafeTranscodeUrl, mediaSourceId)
+            val transcodeCopiesVideo = rawSafeTranscodeUrl != null && !transcodeConflictsSource &&
+                isVideoStreamCopyTranscodeUrl(rawSafeTranscodeUrl)
+            val safeTranscodeUrl = when {
+                transcodeConflictsSource -> null
+                requireVideoTranscode && transcodeCopiesVideo -> null
+                else -> rawSafeTranscodeUrl
+            }
             val playMethod = when {
                 forceTranscode || requireVideoTranscode || bitrateCapExceeded || !playableVideo -> when {
+                    transcodeConflictsSource -> throw IllegalStateException(
+                        "Jellyfin TranscodingUrl MediaSourceId contradicts selected media source '$mediaSourceId'",
+                    )
                     safeTranscodeUrl != null -> JellyfinPlayMethod.TRANSCODE
                     transcodeCopiesVideo -> throw MissingTranscodeUrlForCapException(
                         playSessionId = playSessionId,
@@ -1675,17 +1788,31 @@ class JellyfinClient(
                 }
                 supportsDirect -> JellyfinPlayMethod.DIRECT_PLAY
                 supportsDirectStreamFlag && safeDirectStreamUrl != null -> JellyfinPlayMethod.DIRECT_STREAM
-                rawSafeTranscodeUrl != null -> JellyfinPlayMethod.TRANSCODE
+                transcodeConflictsSource -> throw IllegalStateException(
+                    "Jellyfin TranscodingUrl MediaSourceId contradicts selected media source '$mediaSourceId'",
+                )
+                directStreamConflictsSource && safeTranscodeUrl == null -> throw IllegalStateException(
+                    "Jellyfin DirectStreamUrl MediaSourceId contradicts selected media source '$mediaSourceId'",
+                )
+                safeTranscodeUrl != null -> JellyfinPlayMethod.TRANSCODE
                 else -> throw IOException(
                     "Jellyfin media source disallowed DirectPlay and provided no safe DirectStream or Transcode URL",
                 )
             }
+            val conversionEvidence = when (playMethod) {
+                JellyfinPlayMethod.DIRECT_PLAY -> ConversionEvidence.SERVER_DECLARED_COPY
+                JellyfinPlayMethod.DIRECT_STREAM -> ConversionEvidence.SERVER_DECLARED_COPY
+                JellyfinPlayMethod.TRANSCODE -> safeTranscodeUrl?.let(::classifyTranscodeUrlVideoConversion)
+                    ?: ConversionEvidence.UNKNOWN
+            }
             val videoCodecCopied = when (playMethod) {
                 JellyfinPlayMethod.DIRECT_STREAM -> true
-                JellyfinPlayMethod.TRANSCODE -> transcodeCopiesVideo
+                JellyfinPlayMethod.TRANSCODE -> conversionEvidence == ConversionEvidence.SERVER_DECLARED_COPY
                 JellyfinPlayMethod.DIRECT_PLAY -> false
             }
-            val confirmedVideoTranscode = playMethod == JellyfinPlayMethod.TRANSCODE && !transcodeCopiesVideo
+            val confirmedVideoTranscode =
+                playMethod == JellyfinPlayMethod.TRANSCODE &&
+                    conversionEvidence == ConversionEvidence.SERVER_DECLARED_TRANSCODE
             val externalSubs = ArrayList<JellyfinExternalSubtitle>()
             val mediaStreams = ArrayList<JellyfinMediaStream>()
             val streams = (source["MediaStreams"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
@@ -1717,7 +1844,20 @@ class JellyfinClient(
                     else -> continue
                 }
                 val rawDelivery = st.str("DeliveryUrl")
-                val safeDelivery = resolveSafeSameOriginPath(cleanBase, rawDelivery, stripApiKey = true) ?: continue
+                val safeDelivery: String
+                val availableForDownload: Boolean
+                val unavailableReason: String
+                if (rawDelivery.isBlank()) {
+                    // P04: Preserve external subtitle descriptors lacking a DeliveryUrl so offline readiness
+                    // can report unavailable forced/selected subtitles rather than silently dropping them.
+                    safeDelivery = ""
+                    availableForDownload = false
+                    unavailableReason = "missing_delivery_url"
+                } else {
+                    safeDelivery = resolveSafeSameOriginPath(cleanBase, rawDelivery, stripApiKey = true) ?: continue
+                    availableForDownload = true
+                    unavailableReason = ""
+                }
                 externalSubs.add(
                     JellyfinExternalSubtitle(
                         index = idx,
@@ -1728,6 +1868,8 @@ class JellyfinClient(
                         deliveryUrl = safeDelivery,
                         isDefault = st.bool("IsDefault") == true,
                         isForced = st.bool("IsForced") == true,
+                        isAvailableForDownload = availableForDownload,
+                        unavailableReason = unavailableReason,
                     ),
                 )
             }
@@ -1756,6 +1898,7 @@ class JellyfinClient(
                 mediaStreams = mediaStreams,
                 videoCodecCopied = videoCodecCopied,
                 confirmedVideoTranscode = confirmedVideoTranscode,
+                conversionEvidence = conversionEvidence,
             )
         }
 
@@ -2056,6 +2199,15 @@ class JellyfinClient(
                 ?.map { it.str("Id") }
                 ?.firstOrNull { it.isNotBlank() }
                 .orEmpty()
+            val rawProviderIds = (obj["ProviderIds"] as? JsonObject)
+                ?: obj.entries.firstOrNull { it.key.equals("ProviderIds", ignoreCase = true) }?.value as? JsonObject
+            val providerIds = buildMap {
+                rawProviderIds?.forEach { (rawKey, rawVal) ->
+                    val key = rawKey.trim().lowercase()
+                    val value = (rawVal as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                    if (key.isNotEmpty() && value.isNotEmpty()) put(key, value)
+                }
+            }
             return JellyfinItem(
                 id = id,
                 name = name,
@@ -2090,6 +2242,7 @@ class JellyfinClient(
                     ?.let { runCatching { Instant.parse(it).toEpochMilliseconds() }.getOrDefault(0L) }
                     ?: 0L,
                 primaryMediaSourceId = primaryMediaSourceId,
+                providerIds = providerIds,
             )
         }
 

@@ -73,9 +73,12 @@ data class OfflineSubtitleSidecar(
     val localFileName: String = "",
     val mimeType: String = "",
     val providerKind: String = "",
+    val unavailableReason: String = "",
+    val isUserSelected: Boolean = false,
 ) {
     val isAcquired: Boolean get() = acquisitionState == STATE_ACQUIRED
     val isFailed: Boolean get() = acquisitionState == STATE_FAILED || acquisitionState == STATE_MISSING
+    val isUnavailableForDownload: Boolean get() = unavailableReason.isNotBlank() && !isAcquired
 
     fun toPlexExternalSubtitle(): PlexExternalSubtitle = PlexExternalSubtitle(
         streamId = streamId,
@@ -102,8 +105,18 @@ data class OfflineSubtitleSidecar(
     }
 }
 
+enum class OfflineSubtitleReadiness {
+    /** All mandatory (forced or explicitly selected) subtitles are locally acquired (or none required). */
+    READY,
+    /** At least one mandatory subtitle is still pending download. */
+    PENDING_MANDATORY,
+    /** At least one mandatory subtitle failed or lacked a download URL. */
+    INCOMPLETE_MANDATORY,
+}
+
 fun JellyfinExternalSubtitle.toOfflineSidecar(
     isMandatory: Boolean = isForced,
+    isUserSelected: Boolean = false,
 ): OfflineSubtitleSidecar {
     val cleanLang = language.trim()
     val cleanTitle = displayTitle.trim()
@@ -116,22 +129,36 @@ fun JellyfinExternalSubtitle.toOfflineSidecar(
         isDefault -> OfflineSubtitleSidecar.ROLE_DEFAULT
         else -> OfflineSubtitleSidecar.ROLE_REGULAR
     }
+    val strippedUrl = OfflineSidecarFetcher.stripAuthFromUrl(deliveryUrl)
+    val available = isAvailableForDownload && strippedUrl.isNotBlank()
+    val initialState = if (available) {
+        OfflineSubtitleSidecar.STATE_PENDING
+    } else {
+        OfflineSubtitleSidecar.STATE_MISSING
+    }
+    val reason = if (available) {
+        ""
+    } else {
+        unavailableReason.trim().ifBlank { "missing_delivery_url" }
+    }
     return OfflineSubtitleSidecar(
         streamId = index.toLong(),
         language = cleanLang,
         languageCode = cleanLang.lowercase(),
         displayTitle = cleanTitle.ifBlank { cleanLang.ifBlank { codec.uppercase() } },
         codec = codec.trim().lowercase(),
-        url = OfflineSidecarFetcher.stripAuthFromUrl(deliveryUrl),
+        url = strippedUrl,
         isDefault = isDefault,
         isForced = isForced,
         isHearingImpaired = isSdh,
         role = resolvedRole,
-        acquisitionState = OfflineSubtitleSidecar.STATE_PENDING,
-        isMandatory = isMandatory,
+        acquisitionState = initialState,
+        isMandatory = isMandatory || isForced || isUserSelected,
         localFileName = "",
         mimeType = mimeType.trim(),
         providerKind = "jellyfin",
+        unavailableReason = reason,
+        isUserSelected = isUserSelected,
     )
 }
 
@@ -214,12 +241,17 @@ object OfflineSidecarCodec {
             val normalizedState = when {
                 sub.acquisitionState.isBlank() -> if (!isRemote && cleanUrl.isNotEmpty()) {
                     OfflineSubtitleSidecar.STATE_ACQUIRED
+                } else if (sub.unavailableReason.isNotBlank() && cleanUrl.isEmpty()) {
+                    OfflineSubtitleSidecar.STATE_MISSING
                 } else {
                     OfflineSubtitleSidecar.STATE_PENDING
                 }
                 // Legacy Plex records had no acquisitionState field (defaulted to PENDING) even after local rewrite.
                 sub.acquisitionState == OfflineSubtitleSidecar.STATE_PENDING && !isRemote && cleanUrl.isNotEmpty() ->
                     OfflineSubtitleSidecar.STATE_ACQUIRED
+                sub.acquisitionState == OfflineSubtitleSidecar.STATE_PENDING &&
+                    sub.unavailableReason.isNotBlank() && cleanUrl.isEmpty() ->
+                    OfflineSubtitleSidecar.STATE_MISSING
                 else -> sub.acquisitionState
             }
             val normalizedLocalName = sub.localFileName.ifBlank {
@@ -251,9 +283,15 @@ object OfflineSidecarCodec {
     fun encodeJellyfinSubtitles(
         subtitles: List<JellyfinExternalSubtitle>,
         mandatoryStreamIndices: Set<Int> = emptySet(),
+        selectedStreamIndices: Set<Int> = emptySet(),
     ): String = encode(
         subtitles.map { sub ->
-            sub.toOfflineSidecar(isMandatory = sub.isForced || sub.index in mandatoryStreamIndices)
+            val explicitlySelected = sub.index in selectedStreamIndices
+            val mandatory = sub.isForced || explicitlySelected || sub.index in mandatoryStreamIndices
+            sub.toOfflineSidecar(
+                isMandatory = mandatory,
+                isUserSelected = explicitlySelected,
+            )
         },
     )
 
@@ -274,10 +312,62 @@ object OfflineSidecarCodec {
         decode(rawJson).filter { it.isFailed }
 
     fun failedMandatorySidecars(rawJson: String?): List<OfflineSubtitleSidecar> =
-        decode(rawJson).filter { it.isMandatory && it.isFailed }
+        missingMandatorySubtitles(decode(rawJson))
 
     fun hasFailedMandatorySidecars(rawJson: String?): Boolean =
         failedMandatorySidecars(rawJson).isNotEmpty()
+
+    /**
+     * Evaluates offline subtitle readiness while separating mandatory tracks (forced or explicitly
+     * user-selected) from optional default tracks (P04).
+     */
+    fun evaluateReadiness(sidecars: List<OfflineSubtitleSidecar>): OfflineSubtitleReadiness {
+        val mandatory = sidecars.filter { it.isMandatory }
+        if (mandatory.isEmpty()) return OfflineSubtitleReadiness.READY
+        if (mandatory.any { it.isFailed || it.isUnavailableForDownload }) {
+            return OfflineSubtitleReadiness.INCOMPLETE_MANDATORY
+        }
+        if (mandatory.any { !it.isAcquired }) {
+            return OfflineSubtitleReadiness.PENDING_MANDATORY
+        }
+        return OfflineSubtitleReadiness.READY
+    }
+
+    fun missingMandatorySubtitles(sidecars: List<OfflineSubtitleSidecar>): List<OfflineSubtitleSidecar> =
+        sidecars.filter { it.isMandatory && (it.isFailed || it.isUnavailableForDownload) }
+
+    /**
+     * Returns a user-visible warning when any mandatory (forced or explicitly selected) external
+     * subtitle failed to download or lacked a delivery URL, or `null` when all mandatory tracks are
+     * available/acquired. Optional default tracks never trigger this warning (P04).
+     */
+    fun missingMandatorySubtitleWarning(sidecars: List<OfflineSubtitleSidecar>): String? {
+        val missing = missingMandatorySubtitles(sidecars)
+        if (missing.isEmpty()) return null
+        val labels = missing.map { sub ->
+            val base = sub.displayTitle.ifBlank { sub.language.ifBlank { "Track ${sub.streamId}" } }
+            val qualifier = when {
+                sub.isForced && sub.isUserSelected -> "forced, selected"
+                sub.isForced -> "forced"
+                sub.isUserSelected -> "selected"
+                else -> "required"
+            }
+            "$base ($qualifier)"
+        }
+        val reasonSuffix = if (missing.any { it.unavailableReason == "missing_delivery_url" }) {
+            " — server provided no download URL"
+        } else {
+            ""
+        }
+        return if (labels.size == 1) {
+            "Required offline subtitle unavailable: ${labels.single()}$reasonSuffix"
+        } else {
+            "Required offline subtitles unavailable (${labels.size}): ${labels.joinToString(", ")}$reasonSuffix"
+        }
+    }
+
+    fun missingMandatorySubtitleWarning(rawJson: String?): String? =
+        missingMandatorySubtitleWarning(decode(rawJson))
 }
 
 object OfflineDownloadMetadataCodec {

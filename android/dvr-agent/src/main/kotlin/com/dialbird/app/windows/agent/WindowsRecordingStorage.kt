@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.agent
 
+import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.desktop.DesktopCredentialStore
@@ -1223,7 +1224,8 @@ object WindowsRecordingStorage {
 
     /**
      * D04: Tri-state result for probing whether a recording has a leading NAS media part at slot 0.
-     * [Unreachable] MUST preserve slot 0 (never shifting local continuations into slot 0).
+     * [Unreachable] and [Absent] MUST preserve slot 0 in companion manifests and stream addressing
+     * so local continuations NEVER shift into slot 0.
      */
     sealed class LeadingNasPartResult {
         data class Present(val relativePath: String, val sizeBytes: Long) : LeadingNasPartResult()
@@ -1231,7 +1233,117 @@ object WindowsRecordingStorage {
         data class Unreachable(val relativePath: String) : LeadingNasPartResult()
     }
 
+    /** D04: Explicit tri-state availability for each immutable companion recording slot. */
+    enum class RecordingSegmentStatus {
+        PRESENT,
+        UNREACHABLE,
+        ABSENT,
+    }
+
+    /**
+     * D04: Stable companion recording slot descriptor preserving [slotIndex] across NAS outages,
+     * confirmed NAS deletion, and share mismatches so a previously issued `?part=0` URL never
+     * silently resolves to `part1_local`.
+     */
+    data class RecordingSegmentSlot(
+        val segmentId: String,
+        val slotIndex: Int,
+        val storage: String,
+        val status: RecordingSegmentStatus,
+        val fileName: String,
+        val sizeBytes: Long,
+        val localFile: File? = null,
+        val smbRelativePath: String? = null,
+    ) {
+        val availabilityString: String
+            get() = when (status) {
+                RecordingSegmentStatus.PRESENT -> "available"
+                RecordingSegmentStatus.UNREACHABLE -> "unavailable"
+                RecordingSegmentStatus.ABSENT -> "absent"
+            }
+    }
+
     const val NAS_LEAD_SEGMENT_ID = "seg_nas_0"
+
+    /** True when [recording] originally bound slot 0 to a leading NAS media file (D04). */
+    fun hasLeadingNasSlot(recording: Recording): Boolean =
+        !recording.smbRelativePath.isNullOrBlank()
+
+    /**
+     * Builds stable, non-shifting segment slots for [recording] (D04):
+     * - When [hasLeadingNasSlot] is true, slot 0 is ALWAYS [NAS_LEAD_SEGMENT_ID] with status
+     *   [RecordingSegmentStatus.PRESENT], [RecordingSegmentStatus.UNREACHABLE], or
+     *   [RecordingSegmentStatus.ABSENT] (tombstone), and local continuations ALWAYS occupy
+     *   slot indices `1, 2, ...`.
+     * - When [hasLeadingNasSlot] is false, local files occupy slot indices `0, 1, ...`.
+     */
+    fun resolveStableSegmentSlots(
+        recording: Recording,
+        localFiles: List<File>,
+        nasProbe: LeadingNasPartResult,
+    ): List<RecordingSegmentSlot> {
+        val hasNasLead = hasLeadingNasSlot(recording)
+        val out = ArrayList<RecordingSegmentSlot>(localFiles.size + if (hasNasLead) 1 else 0)
+        if (hasNasLead) {
+            val rel = recording.smbRelativePath!!.trim()
+            val name = rel.substringAfterLast('/').substringAfterLast('\\')
+            val (status, sizeBytes) = when (nasProbe) {
+                is LeadingNasPartResult.Present -> RecordingSegmentStatus.PRESENT to nasProbe.sizeBytes
+                is LeadingNasPartResult.Unreachable -> RecordingSegmentStatus.UNREACHABLE to 0L
+                LeadingNasPartResult.Absent -> RecordingSegmentStatus.ABSENT to 0L
+            }
+            out.add(
+                RecordingSegmentSlot(
+                    segmentId = NAS_LEAD_SEGMENT_ID,
+                    slotIndex = 0,
+                    storage = "nas",
+                    status = status,
+                    fileName = name,
+                    sizeBytes = sizeBytes,
+                    localFile = null,
+                    smbRelativePath = rel,
+                ),
+            )
+        }
+        val offset = if (hasNasLead) 1 else 0
+        for ((idx, file) in localFiles.withIndex()) {
+            out.add(
+                RecordingSegmentSlot(
+                    segmentId = localSegmentId(file, localFiles),
+                    slotIndex = idx + offset,
+                    storage = "local",
+                    status = RecordingSegmentStatus.PRESENT,
+                    fileName = file.name,
+                    sizeBytes = runCatching { file.length() }.getOrDefault(0L),
+                    localFile = file,
+                    smbRelativePath = null,
+                ),
+            )
+        }
+        return out
+    }
+
+    /** Deterministic 16-hex manifest revision over immutable segment IDs, slot indices, storage, and status (D04). */
+    fun computeSegmentManifestRevision(rec: Recording, slots: List<RecordingSegmentSlot>): String {
+        val canonical = buildString {
+            append(rec.id).append('|').append(rec.status).append('|')
+            for (slot in slots) {
+                append(slot.segmentId).append(':')
+                    .append(slot.slotIndex).append(':')
+                    .append(slot.storage).append(':')
+                    .append(slot.availabilityString).append(';')
+            }
+        }
+        val digest = PlatformCrypto.sha256(canonical.encodeToByteArray())
+        val hex = "0123456789abcdef"
+        return buildString(16) {
+            for (i in 0 until 8) {
+                val b = digest[i].toInt() and 0xFF
+                append(hex[b ushr 4])
+                append(hex[b and 0x0F])
+            }
+        }
+    }
 
     /** Returns an immutable segment identifier for a local continuation file (D04). */
     fun localSegmentId(file: File, allLocalFiles: List<File> = emptyList()): String {

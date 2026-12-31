@@ -290,6 +290,40 @@ internal object MpvStreamSecurity {
         return false
     }
 
+    /**
+     * Checks whether a SAF directory tree root URI (`/tree/<treeId>`) itself has a persisted read-only
+     * grant, keeping [isContentUriCoveredByPersistedGrants] strictly child-only for media playback URIs.
+     */
+    internal fun isTreeRootGrantCoveredByPersistedGrants(
+        rawTreeUri: String,
+        grants: Collection<PersistedUriGrant>,
+    ): Boolean {
+        if (grants.isEmpty()) return false
+        val target = parseContentUriStructure(rawTreeUri) ?: return false
+        if (target.segments.size != 2 || target.segments[0] != "tree" || target.rawQuery != null || target.rawFragment != null) {
+            return false
+        }
+        return grants.any { grant ->
+            if (!grant.isReadPermission) return@any false
+            val granted = parseContentUriStructure(grant.uriString) ?: return@any false
+            granted.authority.equals(target.authority, ignoreCase = true) &&
+                granted.segments == target.segments &&
+                granted.rawQuery == null &&
+                granted.rawFragment == null
+        }
+    }
+
+    fun isGrantedSafTreeRoot(context: Context, rawTreeUri: String): Boolean {
+        val persisted = runCatching { context.contentResolver?.persistedUriPermissions }.getOrNull().orEmpty()
+        if (persisted.isEmpty()) return false
+        val grants = persisted.mapNotNull { perm ->
+            val uriStr = runCatching { perm.uri?.toString() }.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            PersistedUriGrant(uriString = uriStr, isReadPermission = perm.isReadPermission)
+        }
+        return isTreeRootGrantCoveredByPersistedGrants(rawTreeUri, grants)
+    }
+
     fun isAppOwnedContentUri(context: Context, rawUrl: String): Boolean {
         val parsed = parseLocalUriParts(rawUrl.trim()) ?: return false
         if (parsed.scheme != "content") return false

@@ -20,6 +20,7 @@ import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.SeekableRangeMs
+import com.dialbird.app.player.api.SlotLeaseState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.StreamCapacity
@@ -545,6 +546,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     private val handles = LinkedHashMap<Int, AndroidMpvSlotHandle>()
     private val pendingOpens = mutableMapOf<Int, AndroidMpvPendingOpen>()
     private val slotHolders = LinkedHashMap<Int, AndroidMpvSlotHolder>()
+    private val tuneTimings = LinkedHashMap<Int, TuneTimingBreakdown>()
     private val nextPrepGen = AtomicLong(1L)
     private val engineRef = WeakReference(this)
 
@@ -955,6 +957,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         synchronized(stateLock) {
             handles.remove(slotId)
             pendingOpens.remove(slotId)
+            tuneTimings.remove(slotId)
             holder = slotHolders.remove(slotId)
             token = lifecycleCoordinator.beginReleaseSlot(slotId)
         }
@@ -988,6 +991,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             handles.clear()
             holders = slotHolders.values.toList()
             pendingOpens.clear()
+            tuneTimings.clear()
             slotHolders.clear()
             releaseSurfaceBindings = surfaceCoordinator.clearAttachedSurfacesLocked()
             token = lifecycleCoordinator.beginReleaseAll()
@@ -1034,6 +1038,44 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         if (holder.isDisposedOrDestroying()) return
         val isActive = synchronized(stateLock) { slotHolders[holder.slotId] === holder && !holder.released }
         if (!isActive) return
+        val nowMs = System.currentTimeMillis()
+        synchronized(stateLock) {
+            tuneTimings[holder.slotId]?.let { cur ->
+                var next = cur
+                val hasHeaders = holder.lastObservedHttpStatus != null ||
+                    holder.lastKnownBufferSec > 0.0 ||
+                    holder.hasMediaItem ||
+                    holder.status == SlotPlaybackStatus.READY
+                val hasPacket = holder.lastKnownBufferSec > 0.0 ||
+                    holder.hasMediaItem ||
+                    holder.status == SlotPlaybackStatus.READY
+                val hasDecoded = (holder.videoWidth > 0 && holder.videoHeight > 0) ||
+                    holder.status == SlotPlaybackStatus.READY
+                if (hasHeaders && next.responseHeadersMs == null) {
+                    next = next.copy(responseHeadersMs = nowMs)
+                }
+                if (hasPacket && next.firstPacketMs == null) {
+                    if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
+                    next = next.copy(firstPacketMs = nowMs)
+                }
+                if (hasDecoded && next.firstDecodedFrameMs == null) {
+                    if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
+                    if (next.firstPacketMs == null) next = next.copy(firstPacketMs = nowMs)
+                    if (next.firstKeyframeMs == null) next = next.copy(firstKeyframeMs = nowMs)
+                    next = next.copy(firstDecodedFrameMs = nowMs)
+                }
+                if (holder.firstFrameRendered && next.firstRenderedFrameMs == null) {
+                    if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
+                    if (next.firstPacketMs == null) next = next.copy(firstPacketMs = nowMs)
+                    if (next.firstKeyframeMs == null) next = next.copy(firstKeyframeMs = nowMs)
+                    if (next.firstDecodedFrameMs == null) next = next.copy(firstDecodedFrameMs = nowMs)
+                    next = next.copy(firstRenderedFrameMs = nowMs)
+                }
+                if (next !== cur) {
+                    tuneTimings[holder.slotId] = next
+                }
+            }
+        }
         val state = holder.toSlotState()
         _slots.update { cur -> cur + (holder.slotId to state) }
         holder.sessionPlayer?.publishSnapshot(holder.toSessionSnapshot())
@@ -1065,6 +1107,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
         override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
             val pending = synchronized(stateLock) {
+                tuneTimings[slotId] = TuneTimingBreakdown(requestStartMs = System.currentTimeMillis())
                 AndroidMpvPendingOpen(lifecycleCoordinator.beginOpen(slotId), config.playWhenReady)
                     .also { pendingOpens[slotId] = it }
             }
@@ -1319,6 +1362,16 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         override fun ownsCapacityLease(): Boolean {
             val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return false
             return !holder.requiresLease || StreamCapacity.device.owns(holder)
+        }
+
+        override fun capacityLeaseState(): SlotLeaseState {
+            val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return SlotLeaseState.UNMETERED
+            if (!holder.requiresLease) return SlotLeaseState.UNMETERED
+            return if (StreamCapacity.device.owns(holder)) SlotLeaseState.HELD else SlotLeaseState.LOST
+        }
+
+        override fun tuneTimingBreakdown(): TuneTimingBreakdown? = synchronized(stateLock) {
+            tuneTimings[slotId]
         }
 
         override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot {

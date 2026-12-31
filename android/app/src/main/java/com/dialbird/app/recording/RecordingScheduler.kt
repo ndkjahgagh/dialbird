@@ -34,6 +34,13 @@ data class PaddedRecordingWindow(
     val postPaddingMinutes: Int,
 )
 
+/** Structured per-booking result of attempting to arm an Android OS alarm (D05/D07). */
+data class ScheduleAlarmOutcome(
+    val scheduled: Boolean,
+    val exact: Boolean,
+    val error: Throwable? = null,
+)
+
 /**
  * Who is asking [RecordingScheduler] to schedule a recording. [BACKGROUND] callers (e.g. the
  * PeriodicSyncWorker's Auto-DVR pass) must not call startForegroundService directly for an
@@ -678,6 +685,8 @@ object RecordingScheduler {
         val quota = ProviderQuota.forSource(item.sourceId, sources, groups)
         val recordToInsert = item.copy(
             detailCode = item.detailCode ?: if (future) RecordingDetailCodes.SCHEDULED else RecordingDetailCodes.ACTIVE,
+            alarmRevision = if (future) maxOf(item.alarmRevision, 1L) else item.alarmRevision,
+            appliedAlarmRevision = if (future) 0L else item.appliedAlarmRevision,
         )
         val trimmedToRearm = ArrayList<Recording>()
         val priorTrimSnapshots = ArrayList<Recording>()
@@ -700,6 +709,7 @@ object RecordingScheduler {
                                     endMs = effEnd,
                                     prePaddingMinutes = effPre,
                                     postPaddingMinutes = effPost,
+                                    alarmRevision = cur.alarmRevision + 1L,
                                 )
                             )
                         }
@@ -739,13 +749,21 @@ object RecordingScheduler {
                 ExistingSlotAction.CONFLICT -> throw IllegalArgumentException(loc.getString(R.string.recordings_err_duplicate_time))
             }
             dao.insert(recordToInsert)
-            if (future) arm(context, recordToInsert)
+            if (future) {
+                arm(context, recordToInsert)
+                dao.markAlarmRevisionApplied(recordToInsert.id, recordToInsert.alarmRevision)
+            }
         }
         val postCommitNow = System.currentTimeMillis()
         for (trimmedRec in trimmedToRearm) {
             if (trimmedRec.startMs > postCommitNow) {
-                // M129: Always call rearm() so its setAndAllowWhileIdle fallback is reachable when exact access was revoked.
-                rearm(context, trimmedRec)
+                // M129 / D05: Propagate outcome and record appliedAlarmRevision only when arming succeeded.
+                val outcome = rearm(context, trimmedRec)
+                if (outcome.scheduled) {
+                    runSuspendCatching { dao.markAlarmRevisionApplied(trimmedRec.id, trimmedRec.alarmRevision) }
+                } else {
+                    markNeedsRecordingReconcile(context)
+                }
             } else if (trimmedRec.endMs > postCommitNow) {
                 // Same background FGS restriction as below: a background caller hands the start to the
                 // exempt exact-alarm path when it can, and only falls back to a direct start otherwise.
@@ -1003,40 +1021,207 @@ object RecordingScheduler {
         alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
     }
 
-    internal fun rearmPublic(context: Context, item: Recording) = rearm(context, item)
+    internal fun rearmPublic(context: Context, item: Recording): ScheduleAlarmOutcome = rearm(context, item)
 
     internal fun rearmWithFallback(
         hasExactAccess: () -> Boolean,
         exact: () -> Unit,
         inexact: () -> Unit,
-    ) {
+    ): ScheduleAlarmOutcome {
         if (hasExactAccess()) {
             try {
                 exact()
-                return
+                return ScheduleAlarmOutcome(scheduled = true, exact = true)
             } catch (e: SecurityException) {
-                if (hasExactAccess()) throw e
+                if (hasExactAccess()) {
+                    return ScheduleAlarmOutcome(scheduled = false, exact = false, error = e)
+                }
             } catch (e: IllegalStateException) {
-                if (hasExactAccess()) throw e
+                if (hasExactAccess()) {
+                    return ScheduleAlarmOutcome(scheduled = false, exact = false, error = e)
+                }
+            } catch (e: RuntimeException) {
+                return ScheduleAlarmOutcome(scheduled = false, exact = false, error = e)
             }
         }
-        runCatching { inexact() }
+        return try {
+            inexact()
+            ScheduleAlarmOutcome(scheduled = true, exact = false)
+        } catch (e: Throwable) {
+            if (e is VirtualMachineError) throw e
+            ScheduleAlarmOutcome(scheduled = false, exact = false, error = e)
+        }
     }
 
-    private fun rearm(context: Context, item: Recording) = rearmWithFallback(
+    private fun rearm(context: Context, item: Recording): ScheduleAlarmOutcome = rearmWithFallback(
         hasExactAccess = { hasExactAccess(context) },
         exact = { arm(context, item) },
         inexact = {
-            context.getSystemService(AlarmManager::class.java)
-                ?.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.startMs, alarm(context, item.id))
+            val alarms = context.getSystemService(AlarmManager::class.java)
+                ?: throw IllegalStateException("AlarmManager unavailable")
+            alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.startMs, alarm(context, item.id))
         },
     )
 
-    /** Restore future alarms and continue interrupted windows without replacing any saved media. */
-    suspend fun reconcile(context: Context, systemAction: String? = null) = withContext(Dispatchers.IO) {
+    /**
+     * D07: ID-based Auto-DVR guide-shift retiming for an existing scheduled recording.
+     * Updates Room by ID via [RecordingDao.updateScheduledWindow] (which increments `alarmRevision`
+     * and enforces `status='Scheduled' AND userOverridden=0`), never rejects overlap against itself,
+     * cancels the previous alarm PendingIntent, re-arms the OS alarm for [newStartMs], and marks
+     * `appliedAlarmRevision` ONLY when the OS alarm actually succeeded.
+     */
+    suspend fun retimeScheduledRecording(
+        context: Context,
+        recordingId: String,
+        newStartMs: Long,
+        newEndMs: Long,
+        newTitle: String,
+        programUid: String,
+        startMode: RecordingStartMode = RecordingStartMode.BACKGROUND,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!isDvrModuleEnabled(context)) return@withContext false
+        val db = DialbirdDatabase.getInstance(context)
+        val dao = db.recordingDao()
+        retimeScheduledRecordingWithDao(
+            dao = dao,
+            runInWriteTx = { block -> db.runInWriteTransaction { block() } },
+            recordingId = recordingId,
+            newStartMs = newStartMs,
+            newEndMs = newEndMs,
+            newTitle = newTitle,
+            programUid = programUid,
+            nowMs = System.currentTimeMillis(),
+            cancelOldAlarm = { id -> cancelAlarmForRecording(context, id) },
+            armFutureAlarm = { rec -> rearm(context, rec) },
+            startDueNow = { rec ->
+                val path = RecordingStartPolicy.immediateStartPath(false, startMode, hasExactAccess(context))
+                if (path == ImmediateStartPath.EXACT_ALARM && armImmediateAlarm(context, rec)) {
+                    ScheduleAlarmOutcome(scheduled = true, exact = true)
+                } else {
+                    startDue(context, rec.id)
+                    val after = runSuspendCatching { dao.find(rec.id) }.getOrNull()
+                    if (after == null || after.status != Recording.SCHEDULED || RecordingService.isRunning(rec.id)) {
+                        ScheduleAlarmOutcome(scheduled = true, exact = false)
+                    } else {
+                        rearm(context, rec)
+                    }
+                }
+            },
+            onAlarmFailure = {
+                RecordingReconcileWorker.enqueue(context)
+            },
+        )
+    }
+
+    internal suspend fun retimeScheduledRecordingWithDao(
+        dao: RecordingDao,
+        runInWriteTx: suspend (suspend () -> Recording?) -> Recording?,
+        recordingId: String,
+        newStartMs: Long,
+        newEndMs: Long,
+        newTitle: String,
+        programUid: String,
+        nowMs: Long = System.currentTimeMillis(),
+        cancelOldAlarm: (String) -> Unit,
+        armFutureAlarm: (Recording) -> ScheduleAlarmOutcome,
+        startDueNow: suspend (Recording) -> ScheduleAlarmOutcome = { armFutureAlarm(it) },
+        onAlarmFailure: () -> Unit = {},
+    ): Boolean {
+        if (recordingId.isBlank() || newEndMs <= newStartMs || newEndMs <= nowMs) return false
+        val updated = runInWriteTx {
+            val existing = dao.find(recordingId) ?: return@runInWriteTx null
+            if (existing.status != Recording.SCHEDULED || existing.userOverridden) {
+                return@runInWriteTx null
+            }
+            val alreadyAtTarget = existing.startMs == newStartMs &&
+                existing.endMs == newEndMs &&
+                existing.title == newTitle &&
+                existing.programUid == programUid
+            if (alreadyAtTarget) {
+                return@runInWriteTx existing
+            }
+            // D07: Exclude [recordingId] itself when checking same-channel overlap so shifting a booking
+            // onto an overlapping interval (e.g. 20:00 -> 19:40 or 20:00 -> 20:20) is never rejected.
+            val otherPending = dao.pending().filter { it.id != existing.id }
+            if (otherPending.any { it.channelId == existing.channelId && it.startMs < newEndMs && newStartMs < it.endMs }) {
+                return@runInWriteTx null
+            }
+            if (newStartMs != existing.startMs) {
+                dao.deleteDismissedAtSlot(existing.channelId, newStartMs)
+                val occupant = dao.findBySlot(existing.channelId, newStartMs)
+                if (occupant != null && occupant.id != existing.id) {
+                    when (RecordingStartPolicy.existingSlotAction(occupant.status, occupant.detailCode, occupant.detail)) {
+                        ExistingSlotAction.INSERT -> Unit
+                        ExistingSlotAction.REPLACE_RETRYABLE -> {
+                            if (dao.deleteIdle(occupant.id) != 1) return@runInWriteTx null
+                        }
+                        ExistingSlotAction.CONFLICT -> return@runInWriteTx null
+                    }
+                }
+            }
+            val rows = dao.updateScheduledWindow(
+                id = recordingId,
+                startTimeMs = newStartMs,
+                endTimeMs = newEndMs,
+                title = newTitle,
+                programUid = programUid,
+            )
+            if (rows == 1) dao.find(recordingId) else null
+        } ?: return false
+
+        cancelOldAlarm(updated.id)
+        val outcome = if (updated.startMs > nowMs) {
+            armFutureAlarm(updated)
+        } else {
+            startDueNow(updated)
+        }
+        if (outcome.scheduled) {
+            if (updated.alarmRevision > 0L) {
+                runSuspendCatching { dao.markAlarmRevisionApplied(updated.id, updated.alarmRevision) }
+            }
+            return true
+        }
+        onAlarmFailure()
+        return false
+    }
+
+    internal suspend fun reconcileFutureAlarmsWithDao(
+        pendingItems: List<Recording>,
+        dao: RecordingDao,
+        systemAction: String?,
+        nowMs: Long,
+        rearmFuture: (Recording) -> ScheduleAlarmOutcome,
+    ): Pair<Boolean, List<Pair<Recording, BootOrAlarmRecoveryAction>>> {
+        var allFutureArmed = true
+        val deferredItems = ArrayList<Pair<Recording, BootOrAlarmRecoveryAction>>()
+        for (item in pendingItems) {
+            val action = decideRecoveryAction(systemAction, item.startMs, item.endMs, nowMs, isAfterBoot(item))
+            if (action == BootOrAlarmRecoveryAction.REARM_FUTURE) {
+                // D05 / M129: Propagate per-booking outcome and record appliedAlarmRevision ONLY on success.
+                val outcome = rearmFuture(item)
+                if (outcome.scheduled) {
+                    if (item.alarmRevision > 0L) {
+                        runSuspendCatching { dao.markAlarmRevisionApplied(item.id, item.alarmRevision) }
+                    }
+                } else {
+                    allFutureArmed = false
+                }
+            } else {
+                deferredItems.add(item to action)
+            }
+        }
+        return allFutureArmed to deferredItems
+    }
+
+    /**
+     * Restore future alarms and continue interrupted windows without replacing any saved media.
+     * Returns `true` when every scheduled booking reconciled cleanly (and the pending recovery marker
+     * was cleared), or `false` when ANY booking failed to arm so recovery stays pending (D05).
+     */
+    suspend fun reconcile(context: Context, systemAction: String? = null): Boolean = withContext(Dispatchers.IO) {
         if (!isDvrModuleEnabled(context)) {
             clearNeedsRecordingReconcile(context)
-            return@withContext
+            return@withContext true
         }
         val isBootAction = isBootSystemAction(systemAction)
         val exactAccessNow = hasExactAccess(context)
@@ -1055,16 +1240,13 @@ object RecordingScheduler {
                 runCatching { nm?.cancel(item.id, RESUME_HINT) }
             }
         }
-        val deferredItems = ArrayList<Pair<Recording, BootOrAlarmRecoveryAction>>()
-        for (item in pendingItems) {
-            val action = decideRecoveryAction(systemAction, item.startMs, item.endMs, now, isAfterBoot(item))
-            if (action == BootOrAlarmRecoveryAction.REARM_FUTURE) {
-                // M129: Always call rearm() so setAndAllowWhileIdle arms an inexact fallback when exact access is revoked.
-                rearm(context, item)
-            } else {
-                deferredItems.add(item to action)
-            }
-        }
+        val (allFutureArmed, deferredItems) = reconcileFutureAlarmsWithDao(
+            pendingItems = pendingItems,
+            dao = dao,
+            systemAction = systemAction,
+            nowMs = now,
+            rearmFuture = { item -> rearm(context, item) },
+        )
         if (!exactAccessNow) {
             val firstScheduled = pendingItems.firstOrNull { it.status == Recording.SCHEDULED && it.endMs > now }
             if (firstScheduled != null) {
@@ -1143,8 +1325,14 @@ object RecordingScheduler {
                 }
             }
         }
-        // D05: Clear durable reconcile marker ONLY after all pending recordings completed without exception.
+        if (!allFutureArmed) {
+            // D05: Retain durable reconcile marker whenever ANY booking failed to arm its OS alarm.
+            markNeedsRecordingReconcile(context, systemAction)
+            return@withContext false
+        }
+        // D05: Clear durable reconcile marker ONLY after all pending recordings completed without failure.
         clearNeedsRecordingReconcile(context)
+        return@withContext true
     }
 
     @Volatile
@@ -1352,8 +1540,15 @@ class RecordingAlarmReceiver : BroadcastReceiver() {
                     )
                 ) {
                     RecordingScheduler.RecordingAlarmAction.REARM_FUTURE -> {
-                        // M129: Always call rearmPublic so setAndAllowWhileIdle fallback is reachable.
-                        RecordingScheduler.rearmPublic(appContext, item)
+                        // M129 / D05: Always propagate outcome and mark appliedAlarmRevision only on success.
+                        val outcome = RecordingScheduler.rearmPublic(appContext, item)
+                        if (outcome.scheduled) {
+                            if (item.alarmRevision > 0L) {
+                                runSuspendCatching { dao.markAlarmRevisionApplied(item.id, item.alarmRevision) }
+                            }
+                        } else {
+                            RecordingReconcileWorker.enqueue(appContext)
+                        }
                     }
                     RecordingScheduler.RecordingAlarmAction.REARM_FINALIZATION -> {
                         RecordingScheduler.armFinalizationAlarm(appContext, item, now)
@@ -1373,7 +1568,10 @@ class RecordingAlarmReceiver : BroadcastReceiver() {
                     }
                 }
             } else {
-                RecordingScheduler.reconcile(appContext, systemAction = intent.action)
+                val allReconciled = RecordingScheduler.reconcile(appContext, systemAction = intent.action)
+                if (!allReconciled) {
+                    RecordingReconcileWorker.enqueue(appContext, intent.action)
+                }
             }
         }
     }

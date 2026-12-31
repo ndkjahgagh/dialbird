@@ -313,6 +313,7 @@ internal class DesktopAppServices(
     val prefs: WindowsPreferencesStore,
     val appScope: CoroutineScope,
     val localMediaAccessRegistry: DesktopLocalMediaAccessRegistry,
+    val localMediaPlatform: DesktopLocalMediaPlatform,
     val rawPlaybackEngine: LibMpvPlaybackEngine,
     val playbackEngine: DesktopPlaybackEngine,
     val initialNativeHdrSurface: Boolean,
@@ -434,6 +435,21 @@ internal class DesktopAppServices(
             }
             return ProviderQuota.forSource(rec.sourceId, sources, accountBySource)
         }
+
+        /** G01: Constructs the production Desktop read-only Local Media platform adapter (never NoOp). */
+        internal fun createDesktopLocalMediaPlatform(
+            prefs: com.dialbird.app.data.config.PreferencesStore,
+            accessRegistry: DesktopLocalMediaAccessRegistry,
+            dbProvider: (() -> DialbirdDatabase)? = null,
+            folderPicker: (() -> File?)? = null,
+            singleFilePicker: (() -> File?)? = null,
+        ): DesktopLocalMediaPlatform = DesktopLocalMediaPlatform(
+            prefs = prefs,
+            accessRegistry = accessRegistry,
+            dbProvider = dbProvider,
+            folderPicker = folderPicker,
+            singleFilePicker = singleFilePicker,
+        )
 
         /**
          * Creates all desktop services, returning `null` if an already-running instance was raised and
@@ -598,6 +614,14 @@ internal class DesktopAppServices(
 
             val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
             val localMediaAccessRegistry = DesktopLocalMediaAccessRegistry()
+            val uiBridgeRef = AtomicReference<WindowsPlatformUiBridge?>(null)
+            val localMediaPlatform = createDesktopLocalMediaPlatform(
+                prefs = prefs,
+                accessRegistry = localMediaAccessRegistry,
+                dbProvider = ::getDb,
+                folderPicker = { uiBridgeRef.get()?.pickLocalMediaFolder(null) },
+                singleFilePicker = { uiBridgeRef.get()?.pickLocalMediaFile(null) },
+            )
             val rawPlaybackEngine = LibMpvPlaybackEngine(
                 paths = paths,
                 plexConfigProvider = { plexSecretStore.getPlexConfig() },
@@ -732,6 +756,7 @@ internal class DesktopAppServices(
                 ),
                 plexSecretStore = plexSecretStore,
                 plexPlatform = plexPlatform,
+                localMediaPlatform = localMediaPlatform,
                 dbProvider = ::getDb,
                 playbackEngine = playbackEngine,
                 storePlatform = storePlatform,
@@ -822,6 +847,7 @@ internal class DesktopAppServices(
                 demoRoot = paths.downloadsDir,
                 prefs = prefs,
             )
+            uiBridgeRef.set(uiBridge)
             // VP2-DSK-05: syncSlotVolume(0) sets default volume without eagerly allocating slot 0.
             uiBridge.syncSlotVolume(0)
             val volumeSyncListener = object : PlaybackEngineListener {
@@ -873,6 +899,7 @@ internal class DesktopAppServices(
                 prefs = prefs,
                 appScope = appScope,
                 localMediaAccessRegistry = localMediaAccessRegistry,
+                localMediaPlatform = localMediaPlatform,
                 rawPlaybackEngine = rawPlaybackEngine,
                 playbackEngine = playbackEngine,
                 initialNativeHdrSurface = initialNativeHdrSurface,

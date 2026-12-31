@@ -1,5 +1,6 @@
 ﻿package com.dialbird.app.jellyfin
 
+import com.dialbird.app.player.ConversionEvidence
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -69,6 +70,8 @@ data class JellyfinItem(
     val lastPlayedEpochMs: Long = 0L,
     val dateCreatedEpochMs: Long = 0L,
     val primaryMediaSourceId: String = "",
+    /** G02: Normalized lowercase external provider IDs (e.g. "imdb", "tmdb", "tvdb"). */
+    val providerIds: Map<String, String> = emptyMap(),
 ) {
     val durationMs: Long get() = if (runTimeTicks > 0L) runTimeTicks / 10_000L else 0L
     val resumePositionMs: Long get() = if (playbackPositionTicks > 0L) playbackPositionTicks / 10_000L else 0L
@@ -98,6 +101,8 @@ data class JellyfinExternalSubtitle(
     val deliveryUrl: String = "",
     val isDefault: Boolean = false,
     val isForced: Boolean = false,
+    val isAvailableForDownload: Boolean = deliveryUrl.isNotBlank(),
+    val unavailableReason: String = "",
 )
 
 enum class JellyfinPlayMethod(val wireValue: String) {
@@ -139,6 +144,7 @@ data class JellyfinPlaybackPlan(
     val mediaStreams: List<JellyfinMediaStream> = emptyList(),
     val videoCodecCopied: Boolean = false,
     val confirmedVideoTranscode: Boolean = false,
+    val conversionEvidence: ConversionEvidence = ConversionEvidence.UNKNOWN,
 ) {
     fun effectiveStreamUrl(forceTranscode: Boolean = false): String = when {
         forceTranscode || playMethod == JellyfinPlayMethod.TRANSCODE ->

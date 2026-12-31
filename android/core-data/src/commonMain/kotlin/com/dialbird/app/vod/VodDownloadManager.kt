@@ -309,15 +309,6 @@ class VodDownloadManager(
                 )
             else -> part?.key.orEmpty()
         }
-        val resolvedMarkersJson = OfflineDownloadMetadataCodec.encode(
-            markersJsonOrEmpty = markersJson,
-            markers = item.markers,
-            plexVersionKey = plexVersionKey(item.primaryMedia),
-            contentRating = item.contentRating,
-            ratingKnown = true,
-            serverIdentity = plexServerMachineId,
-            userIdentity = plexUserUuid,
-        )
         val resolvedSidecarsJson = if (subtitleSidecarsJson.trim().let { it.isEmpty() || it == "[]" } &&
             part != null &&
             baseUrl.isNotBlank()
@@ -327,6 +318,20 @@ class VodDownloadManager(
         } else {
             sanitizeSubtitleSidecarsJson(subtitleSidecarsJson.ifBlank { "[]" })
         }
+        val decodedSidecars = OfflineSidecarCodec.decode(resolvedSidecarsJson)
+        val initialFailedCount = decodedSidecars.count { it.isFailed || it.isUnavailableForDownload }
+        val initialHasFailedMandatory = OfflineSidecarCodec.missingMandatorySubtitles(decodedSidecars).isNotEmpty()
+        val resolvedMarkersJson = OfflineDownloadMetadataCodec.encode(
+            markersJsonOrEmpty = markersJson,
+            markers = item.markers,
+            plexVersionKey = plexVersionKey(item.primaryMedia),
+            contentRating = item.contentRating,
+            ratingKnown = true,
+            serverIdentity = plexServerMachineId,
+            userIdentity = plexUserUuid,
+            hasFailedMandatorySidecars = initialHasFailedMandatory,
+            failedSidecarCount = initialFailedCount,
+        )
         return enqueue(
             downloadId = downloadId,
             profileId = profileId,
@@ -379,6 +384,9 @@ class VodDownloadManager(
         val safeStreamRef = stripAuthFromUrl(rawRef)
         val safePoster = stripAuthFromUrl(posterUrl)
         val safeSidecarsJson = sanitizeSubtitleSidecarsJson(subtitleSidecarsJson.ifBlank { "[]" })
+        val decodedSidecars = OfflineSidecarCodec.decode(safeSidecarsJson)
+        val initialFailedCount = decodedSidecars.count { it.isFailed || it.isUnavailableForDownload }
+        val initialHasFailedMandatory = OfflineSidecarCodec.missingMandatorySubtitles(decodedSidecars).isNotEmpty()
         val metadataEnvelope = OfflineDownloadMetadataCodec.encode(
             markersJsonOrEmpty = markersJson.ifBlank { "[]" },
             contentRating = item.officialRating,
@@ -386,6 +394,8 @@ class VodDownloadManager(
             serverIdentity = OfflineDownloadMetadataCodec.canonicalizeServerUrl(serverUrl),
             userIdentity = userId.trim(),
             jellyfinServerId = jellyfinServerId.trim(),
+            hasFailedMandatorySidecars = initialHasFailedMandatory,
+            failedSidecarCount = initialFailedCount,
         )
         val enqueued = enqueue(
             downloadId = downloadId,
@@ -853,6 +863,25 @@ class VodDownloadManager(
 
         fun sanitizeSubtitleSidecarsJson(rawJson: String): String =
             OfflineSidecarFetcher.sanitizeSubtitleSidecarsJson(rawJson)
+
+        /**
+         * Returns a warning when mandatory (forced or explicitly selected) offline subtitles are
+         * missing or unavailable, or `null` when all mandatory tracks are available/acquired (P04).
+         */
+        fun missingMandatorySubtitleWarning(sidecars: List<OfflineSubtitleSidecar>): String? =
+            OfflineSidecarCodec.missingMandatorySubtitleWarning(sidecars)
+
+        fun missingMandatorySubtitleWarning(entry: VodDownloadEntity): String? =
+            OfflineSidecarCodec.missingMandatorySubtitleWarning(entry.subtitleSidecarsJson)
+
+        /**
+         * True only when the download media completed AND all mandatory subtitles were acquired
+         * locally (optional default tracks never block readiness) (P04).
+         */
+        fun isOfflineDownloadReadyWithMandatorySubtitles(entry: VodDownloadEntity): Boolean =
+            entry.status == VodDownloadEntity.STATUS_COMPLETED &&
+                OfflineSidecarCodec.evaluateReadiness(OfflineSidecarCodec.decode(entry.subtitleSidecarsJson)) ==
+                OfflineSubtitleReadiness.READY
 
         internal fun isStrictSameOrigin(candidateUrl: String, referenceUrl: String): Boolean =
             OfflineSidecarFetcher.isStrictSameOrigin(candidateUrl, referenceUrl)

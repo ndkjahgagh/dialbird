@@ -372,4 +372,209 @@ class S03S04OutboxConflictRegressionTest {
             db.close()
         }
     }
+
+    @Test
+    fun s03_retryBlockedPreservesUserEventClockYieldsServerWinsAgainstNewerRemoteAndRestoresTimelineSent() = runBlocking {
+        // Direct asserting conversion of diagnostic probe RecheckRetryClock.retryAfterNewerRemotePlayback.
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        val requests = CopyOnWriteArrayList<Request>()
+        val okClient = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            requests.add(req)
+            val body = when (req.url.encodedPath) {
+                "/library/metadata/film" ->
+                    """{"MediaContainer":{"Metadata":[{"type":"movie","ratingKey":"film","title":"Film","viewCount":0,"viewOffset":900000,"lastViewedAt":20}]}}"""
+                else -> "{}"
+            }
+            Response.Builder().request(req).code(200).message("OK").protocol(Protocol.HTTP_1_1)
+                .body(body.toResponseBody()).build()
+        }.build()
+        val client = PlexClient(IptvHttpClient(okClient))
+        try {
+            val dao = db.plexOfflineProgressOutboxDao()
+            val blocked = PlexOfflineProgressOutboxEntity(
+                profileId = "p",
+                plexUserUuid = "owner",
+                serverMachineId = "B",
+                ratingKey = "film",
+                positionMs = 60_000L,
+                durationMs = 5_000_000L,
+                updatedAtEpochMs = 10_000L,
+                syncState = PlexOfflineProgressOutboxEntity.SYNC_STATE_BLOCKED,
+                failedOperation = PlexOfflineProgressOutboxEntity.OP_REPORT_PROGRESS,
+                lastHttpStatus = 404,
+            )
+            dao.upsert(blocked)
+            val server = PlexOfflineOutboxSyncer.RemoteProgressSnapshot(
+                watched = false,
+                lastPlayedMs = 20_000L,
+                positionMs = 900_000L,
+            )
+            assertEquals(PlexOfflineOutboxSyncer.ConflictResolution.SERVER_WINS, PlexOfflineOutboxSyncer.resolveConflict(blocked, server))
+            assertTrue(PlexOfflineOutboxSyncer.retryBlocked(db, blocked, nowMs = 30_000L))
+
+            val after = dao.getPending().single()
+            assertEquals(10_000L, after.updatedAtEpochMs, "Manual retry must NOT advance user-event updatedAtEpochMs")
+            assertEquals(30_000L, after.lastAttemptEpochMs, "Manual retry must record attempt time separately")
+            assertEquals(blocked.queueRevision + 1L, after.queueRevision)
+            assertEquals(PlexOfflineProgressOutboxEntity.SYNC_STATE_PENDING, after.syncState)
+            assertEquals(PlexOfflineOutboxSyncer.ConflictResolution.SERVER_WINS, PlexOfflineOutboxSyncer.resolveConflict(after, server))
+
+            // Replaying the stale blocked snapshot with the old queueRevision must be rejected.
+            assertFalse(PlexOfflineOutboxSyncer.retryBlocked(db, blocked, nowMs = 31_000L))
+
+            // End-to-end flush after retry evaluates SERVER_WINS and sends ZERO /:/timeline overwrite!
+            val flushed = PlexOfflineOutboxSyncer.flushPending(db, client, config, base, "Test TV", { 35_000L })
+            assertEquals(1, flushed)
+            assertTrue(requests.none { it.url.encodedPath == "/:/timeline" })
+            assertEquals(PlexOfflineProgressOutboxEntity.SYNC_STATE_SYNCED, dao.getByKey("p", "owner", "B", "film")?.syncState)
+
+            // Retrying a BLOCKED row after a partial timeline acknowledgement restores TIMELINE_SENT and sends only /:/scrobble.
+            requests.clear()
+            val blockedAfterTimeline = PlexOfflineProgressOutboxEntity(
+                profileId = "p",
+                plexUserUuid = "owner",
+                serverMachineId = "B",
+                ratingKey = "partial-watched",
+                positionMs = 4_900_000L,
+                durationMs = 5_000_000L,
+                markedWatched = true,
+                updatedAtEpochMs = 15_000L,
+                timelineSyncedAtEpochMs = 18_000L,
+                syncState = PlexOfflineProgressOutboxEntity.SYNC_STATE_BLOCKED,
+                failedOperation = PlexOfflineProgressOutboxEntity.OP_MARK_WATCHED,
+                lastHttpStatus = 404,
+            )
+            dao.upsert(blockedAfterTimeline)
+            assertTrue(PlexOfflineOutboxSyncer.retryBlocked(db, blockedAfterTimeline, nowMs = 40_000L))
+            val restored = assertNotNull(dao.getByKey("p", "owner", "B", "partial-watched"))
+            assertEquals(PlexOfflineProgressOutboxEntity.SYNC_STATE_TIMELINE_SENT, restored.syncState)
+            assertEquals(15_000L, restored.updatedAtEpochMs)
+            assertEquals(40_000L, restored.lastAttemptEpochMs)
+            assertEquals(1, PlexOfflineOutboxSyncer.flushPending(db, client, config, base, "Test TV", { 41_000L }))
+            assertEquals(listOf("/:/scrobble"), requests.map { it.url.encodedPath })
+        } finally {
+            okClient.closeForTest()
+            db.close()
+        }
+    }
+
+    @Test
+    fun s04_staleConflictCardAndQueueRevisionRejectedAndProfileServerScopedQueriesIsolateEntries() = runBlocking {
+        // Direct asserting conversion of diagnostic probe RecheckProgressIdentity.oldCardShouldNotAcceptReplacementConflict.
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val dao = db.plexOfflineProgressOutboxDao()
+            val legacy = PlexOfflineOutboxSyncer.jellyfinServerId("https://screen.example.com")
+            val card = PlexOfflineProgressOutboxEntity(
+                profileId = "p",
+                plexUserUuid = "u",
+                serverMachineId = legacy,
+                ratingKey = "stale",
+                positionMs = 60_000L,
+                durationMs = 5_000_000L,
+                updatedAtEpochMs = 10_000L,
+                syncState = PlexOfflineProgressOutboxEntity.SYNC_STATE_CONFLICT,
+                conflictRemotePositionMs = 90_000L,
+            )
+            dao.upsert(card)
+            val shown = dao.listConflicts().single()
+
+            // Replacement conflict arrives at updatedAtEpochMs = 30_000L.
+            val replacement = card.copy(
+                positionMs = 500_000L,
+                updatedAtEpochMs = 30_000L,
+                conflictRemotePositionMs = 900_000L,
+            )
+            dao.upsert(replacement)
+
+            // Old UI conflict card MUST be rejected by both Use Server and Use Local!
+            assertFalse(PlexOfflineOutboxSyncer.resolveConflictUseServer(db, shown, nowMs = 40_000L))
+            assertFalse(PlexOfflineOutboxSyncer.resolveConflictUseLocal(db, shown, nowMs = 40_000L))
+
+            val latest = assertNotNull(dao.getByKey("p", "u", legacy, "stale"))
+            assertEquals(30_000L, latest.updatedAtEpochMs)
+            assertEquals(500_000L, latest.positionMs)
+            assertEquals(900_000L, latest.conflictRemotePositionMs)
+            assertEquals(PlexOfflineProgressOutboxEntity.SYNC_STATE_CONFLICT, latest.syncState)
+            assertNull(latest.syncedAtEpochMs)
+            assertEquals(1, dao.listConflicts().size)
+
+            // Same updatedAtEpochMs with a bumped queueRevision must ALSO reject stale cards.
+            dao.upsert(latest.copy(queueRevision = latest.queueRevision + 1L))
+            assertFalse(PlexOfflineOutboxSyncer.resolveConflictUseServer(db, latest, nowMs = 41_000L))
+            assertFalse(PlexOfflineOutboxSyncer.resolveConflictUseLocal(db, latest, nowMs = 41_000L))
+
+            // Accepting the fresh replacement card succeeds once, then rejects duplicate clicks.
+            val fresh = assertNotNull(dao.getByKey("p", "u", legacy, "stale"))
+            assertTrue(PlexOfflineOutboxSyncer.resolveConflictUseServer(db, fresh, nowMs = 42_000L))
+            assertFalse(PlexOfflineOutboxSyncer.resolveConflictUseServer(db, fresh, nowMs = 43_000L))
+
+            // Profile + verified-server + provider-user scoped queries isolate Plex & Jellyfin entries cleanly.
+            val jfServer = PlexOfflineOutboxSyncer.jellyfinServerId("https://screen.example.com", "JF1")
+            dao.upsert(
+                PlexOfflineProgressOutboxEntity(
+                    profileId = "p1", plexUserUuid = "plex-u1", serverMachineId = "srv-plex", ratingKey = "plex-p1",
+                    positionMs = 10_000L, durationMs = 100_000L, updatedAtEpochMs = 50_000L,
+                    syncState = PlexOfflineProgressOutboxEntity.SYNC_STATE_CONFLICT,
+                ),
+            )
+            dao.upsert(
+                PlexOfflineProgressOutboxEntity(
+                    profileId = "p1", plexUserUuid = "plex-other", serverMachineId = "srv-plex", ratingKey = "plex-p1-other-user",
+                    positionMs = 10_000L, durationMs = 100_000L, updatedAtEpochMs = 50_500L,
+                    syncState = PlexOfflineProgressOutboxEntity.SYNC_STATE_CONFLICT,
+                ),
+            )
+            dao.upsert(
+                PlexOfflineProgressOutboxEntity(
+                    profileId = "p1", plexUserUuid = "jf-u1", serverMachineId = jfServer, ratingKey = "jf-p1",
+                    positionMs = 20_000L, durationMs = 100_000L, updatedAtEpochMs = 51_000L,
+                    syncState = PlexOfflineProgressOutboxEntity.SYNC_STATE_BLOCKED,
+                    providerServerId = "JF1",
+                ),
+            )
+            dao.upsert(
+                PlexOfflineProgressOutboxEntity(
+                    profileId = "p2", plexUserUuid = "plex-u2", serverMachineId = "srv-plex", ratingKey = "plex-p2",
+                    positionMs = 30_000L, durationMs = 100_000L, updatedAtEpochMs = 52_000L,
+                    syncState = PlexOfflineProgressOutboxEntity.SYNC_STATE_CONFLICT,
+                ),
+            )
+            dao.upsert(
+                PlexOfflineProgressOutboxEntity(
+                    profileId = "p1", plexUserUuid = "plex-u1", serverMachineId = "srv-other", ratingKey = "other-srv",
+                    positionMs = 40_000L, durationMs = 100_000L, updatedAtEpochMs = 53_000L,
+                    syncState = PlexOfflineProgressOutboxEntity.SYNC_STATE_CONFLICT,
+                ),
+            )
+
+            val scopedAll = PlexOfflineOutboxSyncer.getActionableForProfileAndServers(
+                db = db,
+                profileId = "p1",
+                serverMachineIds = listOf("srv-plex", jfServer),
+            )
+            assertEquals(setOf("plex-p1", "plex-p1-other-user", "jf-p1"), scopedAll.map { it.ratingKey }.toSet())
+
+            val allowedUsers = mapOf("srv-plex" to setOf("plex-u1"), jfServer to setOf("jf-u1"))
+            val scopedAuthorized = PlexOfflineOutboxSyncer.getActionableForProfileAndServers(
+                db = db,
+                profileId = "p1",
+                serverMachineIds = listOf("srv-plex", jfServer),
+                allowedUsersByServer = allowedUsers,
+            )
+            assertEquals(setOf("plex-p1", "jf-p1"), scopedAuthorized.map { it.ratingKey }.toSet())
+            assertEquals(
+                listOf("plex-p1"),
+                PlexOfflineOutboxSyncer.getConflictsForProfileAndServers(db, "p1", listOf("srv-plex", jfServer), allowedUsers).map { it.ratingKey },
+            )
+            assertEquals(
+                listOf("jf-p1"),
+                PlexOfflineOutboxSyncer.getBlockedForProfileAndServers(db, "p1", listOf("srv-plex", jfServer), allowedUsers).map { it.ratingKey },
+            )
+            assertTrue(PlexOfflineOutboxSyncer.getActionableForProfileAndServers(db, "p1", emptyList()).isEmpty())
+        } finally {
+            db.close()
+        }
+    }
 }

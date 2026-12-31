@@ -139,6 +139,7 @@ internal class PlaylistIngestContext(
         hashInt(ch.fpsTier)
         hashInt(ch.heightPx)
         hashBool(ch.hasCatchup)
+        hashBool(ch.catchupDisabled)
         hashUtf8(ch.catchupType)
         hashInt(ch.catchupDays)
         hashUtf8(ch.catchupSource)
@@ -230,7 +231,7 @@ internal class PlaylistIngestContext(
         repeatedIds.clear()
         hashScratch.clear()
         lineupHasher = HashingSink.sha256(blackholeSink())
-        hashUtf8("v2")
+        hashUtf8("v3")
         hashUtf8(streamKey)
         hashUtf8(source.classificationMode)
         for (g in allowedGroupKeys) hashUtf8(g)
@@ -751,6 +752,7 @@ internal class SourcePlaylistIngest(
             scratch.writeInt(c.channelNumber ?: 0)
             add(c.logoUrl)
             scratch.writeByte(if (c.hasCatchup) 1 else 0)
+            scratch.writeByte(if (c.catchupDisabled) 1 else 0)
             add(c.catchupType)
             scratch.writeInt(c.catchupDays)
             add(c.catchupSource)
@@ -1352,7 +1354,7 @@ internal class SourcePlaylistIngest(
             fun add(s: String) {
                 scratch.writeUtf8(s).writeByte(0)
             }
-            add("m3u-raw-v1")
+            add("m3u-raw-v2")
             add(sourceId)
             add(streamStorageKey)
             add(classificationMode)

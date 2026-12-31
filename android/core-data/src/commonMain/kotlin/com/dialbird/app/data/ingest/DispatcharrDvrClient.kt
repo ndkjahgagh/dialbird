@@ -11,6 +11,7 @@ import com.dialbird.app.data.config.jsonLongOrNull
 import com.dialbird.app.data.config.jsonNonBlankStringOrNull
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.mapping.SmartChannelMapper
+import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
@@ -359,6 +360,75 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         private val ISO_FLEX_RE = Regex(
             """^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([zZ])|([+-])(\d{2}):?(\d{2}))?$""",
         )
+        private val SCHEME_PREFIX_RE = Regex("""^[A-Za-z][A-Za-z0-9+.\-]*://""")
+
+        /**
+         * Computes a deterministic, credential-free SHA-256 hex destination binding key (D01)
+         * from the normalized Dispatcharr server origin (`scheme`, `host`, effective `port`,
+         * trimmed base `path`) plus normalized `accountIdentity` and `profileId`.
+         *
+         * Strips userinfo, query parameters, fragments, and trailing slashes; never embeds
+         * tokens, passwords, or raw credentials in the digest input or output.
+         * Returns `""` when [baseUrl] is blank or not a valid HTTP(S) URL.
+         */
+        fun computeDestinationBindingKey(
+            baseUrl: String,
+            accountIdentity: String = "",
+            profileId: String = "",
+        ): String {
+            val trimmed = baseUrl.trim()
+            if (trimmed.isEmpty()) return ""
+            val candidate = if (SCHEME_PREFIX_RE.containsMatchIn(trimmed)) trimmed else "http://$trimmed"
+            val rawParsed = candidate.toParsedHttpUrlOrNull() ?: return ""
+
+            val strippedParsed = ParsedHttpUrl.Builder()
+                .scheme(rawParsed.scheme)
+                .host(rawParsed.host)
+                .port(rawParsed.port)
+                .apply {
+                    for (seg in rawParsed.pathSegments) {
+                        if (seg.isNotEmpty()) addPathSegment(seg)
+                    }
+                }
+                .build()
+
+            val normalizedInput = DispatcharrUrls.normalizeBaseUrl(strippedParsed.toString())
+            val effectiveParsed = normalizedInput?.baseUrl?.toParsedHttpUrlOrNull() ?: strippedParsed
+
+            val scheme = effectiveParsed.scheme.lowercase()
+            val host = effectiveParsed.host.lowercase()
+            val effectivePort = effectiveParsed.port
+            val trimmedPath = effectiveParsed.encodedPath
+                .trimEnd('/')
+                .let { if (it == "/") "" else it }
+            val normAccount = accountIdentity.trim().lowercase()
+            val normProfile = profileId.trim()
+                .ifEmpty { normalizedInput?.profileFromPath.orEmpty().trim() }
+                .lowercase()
+
+            val canonical = buildString {
+                append("dsp-dest-v1:")
+                append(scheme.length).append(':').append(scheme).append('|')
+                append(host.length).append(':').append(host).append('|')
+                append(effectivePort).append('|')
+                append(trimmedPath.length).append(':').append(trimmedPath).append('|')
+                append(normAccount.length).append(':').append(normAccount).append('|')
+                append(normProfile.length).append(':').append(normProfile)
+            }
+            return sha256Hex(canonical)
+        }
+
+        private fun sha256Hex(input: String): String {
+            val digest = PlatformCrypto.sha256(input.encodeToByteArray())
+            val hex = "0123456789abcdef"
+            return buildString(digest.size * 2) {
+                for (b in digest) {
+                    val v = b.toInt() and 0xFF
+                    append(hex[v ushr 4])
+                    append(hex[v and 0x0F])
+                }
+            }
+        }
 
         fun formatIsoUtc(epochSec: Long): String {
             val dt = Instant.fromEpochSeconds(epochSec).toLocalDateTime(TimeZone.UTC)

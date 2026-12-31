@@ -31,6 +31,7 @@ import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.i18n.AndroidStrings
+import com.dialbird.app.localmedia.AndroidLocalMediaPlatform
 import com.dialbird.app.player.AndroidDualPlaybackEngine
 import com.dialbird.app.player.AndroidMedia3PlaybackEngine
 import com.dialbird.app.player.AndroidMpvPlaybackEngine
@@ -177,6 +178,7 @@ class MainViewModel(
         vodDownloadPlatform = AndroidVodDownloadPlatformHost(app),
         plexSecretStore = CredentialPlexSecretStore { secretStore },
         plexPlatform = AndroidPlexPlatform(app),
+        localMediaPlatform = createLocalMediaPlatform(app),
         initialCustomSeedPresent = initialCustomSeedPending,
         runCustomSeedBootstrap = if (!initialCustomSeedPending) null else {
             {
@@ -795,6 +797,10 @@ class MainViewModel(
 
     companion object {
         private const val PLEX_CONNECTIVITY_DEBOUNCE_MS = 500L
+
+        /** G01: Constructs the production Android read-only Local Media platform adapter (never NoOp). */
+        internal fun createLocalMediaPlatform(app: Context): com.dialbird.app.vm.core.LocalMediaPlatform =
+            AndroidLocalMediaPlatform(app)
 
         internal fun handleNetworkCallbackEvent(
             hasInternetCapability: Boolean,

@@ -172,55 +172,24 @@ internal class CompanionScheduleHandler(
         } else {
             val effectiveRoots = precomputedRoots ?: WindowsRecordingStorage.computeStorageRootPaths(paths, prefs)
             val localFiles = WindowsRecordingStorage.resolveLocalPlayableFiles(rec, paths, effectiveRoots)
-            val builtSegments = ArrayList<CompanionSegmentDto>(localFiles.size + 1)
-            var nasSlotReserved = false
             val rawSmbRel = rec.smbRelativePath?.takeIf { it.isNotBlank() }
-            if (rawSmbRel != null) {
+            val nasProbe = if (rawSmbRel != null) {
                 val smbConfig = precomputedSmbConfig ?: creds.getSmbDvrConfig()
-                when (val probe = probeCachedLeadingNasPart(rec, localFiles, smbConfig)) {
-                    is WindowsRecordingStorage.LeadingNasPartResult.Present -> {
-                        nasSlotReserved = true
-                        builtSegments.add(
-                            CompanionSegmentDto(
-                                segmentId = WindowsRecordingStorage.NAS_LEAD_SEGMENT_ID,
-                                partIndex = 0,
-                                storage = "nas",
-                                availability = "available",
-                                fileName = probe.relativePath.substringAfterLast('/').substringAfterLast('\\'),
-                                sizeBytes = probe.sizeBytes,
-                            ),
-                        )
-                    }
-                    is WindowsRecordingStorage.LeadingNasPartResult.Unreachable -> {
-                        // D04: Keep slot 0 reserved during transient NAS outage so local continuations never shift!
-                        nasSlotReserved = true
-                        builtSegments.add(
-                            CompanionSegmentDto(
-                                segmentId = WindowsRecordingStorage.NAS_LEAD_SEGMENT_ID,
-                                partIndex = 0,
-                                storage = "nas",
-                                availability = "unavailable",
-                                fileName = probe.relativePath.substringAfterLast('/').substringAfterLast('\\'),
-                                sizeBytes = 0L,
-                            ),
-                        )
-                    }
-                    WindowsRecordingStorage.LeadingNasPartResult.Absent -> {
-                        nasSlotReserved = false
-                    }
-                }
+                probeCachedLeadingNasPart(rec, localFiles, smbConfig)
+            } else {
+                WindowsRecordingStorage.LeadingNasPartResult.Absent
             }
-            for ((idx, file) in localFiles.withIndex()) {
-                val partIdx = if (nasSlotReserved) idx + 1 else idx
-                builtSegments.add(
-                    CompanionSegmentDto(
-                        segmentId = WindowsRecordingStorage.localSegmentId(file, localFiles),
-                        partIndex = partIdx,
-                        storage = "local",
-                        availability = "available",
-                        fileName = file.name,
-                        sizeBytes = runCatching { file.length() }.getOrDefault(0L),
-                    ),
+            // D04: Preserve slot 0 as a PRESENT / UNREACHABLE / ABSENT descriptor whenever a leading NAS
+            // part existed so confirmed NAS deletion never renumbers local part1 into partIndex 0.
+            val stableSlots = WindowsRecordingStorage.resolveStableSegmentSlots(rec, localFiles, nasProbe)
+            val builtSegments = stableSlots.map { slot ->
+                CompanionSegmentDto(
+                    segmentId = slot.segmentId,
+                    partIndex = slot.slotIndex,
+                    storage = slot.storage,
+                    availability = slot.availabilityString,
+                    fileName = slot.fileName,
+                    sizeBytes = slot.sizeBytes,
                 )
             }
             segments = builtSegments

@@ -95,7 +95,7 @@ class LocalMediaRepository(
             root.scope == LocalMediaRootEntity.SCOPE_SINGLE_FILE &&
                 root.deviceId == platformFs.deviceId &&
                 root.platformAccessRef == trimmedRef &&
-                (root.volumeId.isBlank() || probe.volumeId.isBlank() || root.volumeId == probe.volumeId)
+                !isVolumeMismatch(root.volumeId, probe.volumeId)
         }
 
         val rootId = existingRoot?.rootId ?: "lmr:${PlatformCrypto.generateUuid()}"
@@ -109,7 +109,7 @@ class LocalMediaRepository(
             displayName = resolvedName,
             scope = LocalMediaRootEntity.SCOPE_SINGLE_FILE,
             permissionStatus = LocalMediaRootEntity.STATUS_GRANTED,
-            volumeId = existingRoot?.volumeId?.ifBlank { probe.volumeId } ?: probe.volumeId,
+            volumeId = existingRoot?.volumeId?.trim()?.ifBlank { probe.volumeId.trim() } ?: probe.volumeId.trim(),
             lastCompleteScanEpochMs = now,
             lastScanCount = 1,
             lastSkippedCount = 0,
@@ -143,7 +143,13 @@ class LocalMediaRepository(
         } else {
             null
         }
-        val parsed = LocalMultipartResolver.parseVideoIdentity(fileName)
+        val strippedFileName = LocalMediaExternalIdParser.stripExternalIdTokensFromFileName(fileName)
+        val parsed = LocalMultipartResolver.parseVideoIdentity(strippedFileName)
+        val externalIds = LocalMediaExternalIdParser.extractExternalIds(
+            fileName = fileName,
+            relativePath = normRelPath,
+            fallbackAccessRef = trimmedRef,
+        )
         val editionId = existingEdition?.editionId ?: "lme:${PlatformCrypto.generateUuid()}"
         val editionEntity = LocalMediaEditionEntity(
             editionId = editionId,
@@ -157,6 +163,7 @@ class LocalMediaRepository(
             matchConfidence = LocalMediaEditionEntity.CONFIDENCE_EXACT,
             availabilityStatus = LocalMediaAssetEntity.AVAILABILITY_AVAILABLE,
             updatedAtEpochMs = now,
+            externalIdsJson = encodeExternalIdsJson(externalIds),
         )
 
         db.runInWriteTransaction {
@@ -173,6 +180,7 @@ class LocalMediaRepository(
             parts = listOf(assetEntity),
             tracks = tracks,
             progress = progress,
+            externalIds = decodeExternalIdsJson(editionEntity.externalIdsJson),
         )
     }
 
@@ -196,14 +204,14 @@ class LocalMediaRepository(
             root.scope == LocalMediaRootEntity.SCOPE_DIRECTORY &&
                 root.deviceId == platformFs.deviceId &&
                 root.platformAccessRef == trimmedRef &&
-                (root.volumeId.isBlank() || probe.volumeId.isBlank() || root.volumeId == probe.volumeId)
+                !isVolumeMismatch(root.volumeId, probe.volumeId)
         }
 
         val entity = if (existing != null) {
             existing.copy(
                 displayName = displayName.trim().ifBlank { existing.displayName },
                 permissionStatus = probe.permissionStatus.name,
-                volumeId = existing.volumeId.ifBlank { probe.volumeId },
+                volumeId = existing.volumeId.trim().ifBlank { probe.volumeId.trim() },
                 updatedAtEpochMs = now,
             )
         } else {
@@ -214,7 +222,7 @@ class LocalMediaRepository(
                 displayName = displayName.trim().ifBlank { probe.displayName.ifBlank { trimmedRef } },
                 scope = LocalMediaRootEntity.SCOPE_DIRECTORY,
                 permissionStatus = probe.permissionStatus.name,
-                volumeId = probe.volumeId,
+                volumeId = probe.volumeId.trim(),
                 createdAtEpochMs = now,
                 updatedAtEpochMs = now,
             )
@@ -278,11 +286,8 @@ class LocalMediaRepository(
             return null
         }
 
-        // Reject unrelated drives mounted at the new or existing path.
-        if (existing.volumeId.isNotBlank() &&
-            probe.volumeId.isNotBlank() &&
-            probe.volumeId != existing.volumeId
-        ) {
+        // Reject unrelated drives mounted at the new or existing path (case-insensitive volume identity check).
+        if (isVolumeMismatch(existing.volumeId, probe.volumeId)) {
             markRootDisconnected(rootId, LocalPermissionStatus.DISCONNECTED)
             return null
         }
@@ -292,7 +297,7 @@ class LocalMediaRepository(
             platformAccessRef = trimmedRef,
             displayName = newDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: existing.displayName,
             permissionStatus = LocalMediaRootEntity.STATUS_GRANTED,
-            volumeId = existing.volumeId.ifBlank { probe.volumeId },
+            volumeId = existing.volumeId.trim().ifBlank { probe.volumeId.trim() },
             updatedAtEpochMs = now,
         )
         dao.upsertRoot(updated)
@@ -386,6 +391,7 @@ class LocalMediaRepository(
             parts = orderedParts,
             tracks = tracks,
             progress = progress,
+            externalIds = decodeExternalIdsJson(edition.externalIdsJson),
         )
     }
 
@@ -414,11 +420,21 @@ class LocalMediaRepository(
                     parts = parts,
                     tracks = tracks,
                     progress = progressByEditionId[edition.editionId],
+                    externalIds = decodeExternalIdsJson(edition.externalIdsJson),
                 ),
             )
         }
         return out
     }
+
+    /**
+     * Resolves a validated read-only [LocalMediaOpenRequest] for [editionId], enforcing live root permission
+     * and volume identity verification (rejecting unrelated drives mounted at the same path).
+     */
+    suspend fun resolvePlaybackRequest(
+        editionId: String,
+        profileId: String = UserProfileEntity.DEFAULT_ID,
+    ): LocalMediaOpenRequest? = buildOpenRequest(profileId = profileId, editionId = editionId)
 
     /**
      * Builds a validated read-only [LocalMediaOpenRequest] for [editionId], verifying live root permission,
@@ -447,10 +463,7 @@ class LocalMediaRepository(
             markRootDisconnected(root.rootId, probe.permissionStatus)
             return null
         }
-        if (root.volumeId.isNotBlank() &&
-            probe.volumeId.isNotBlank() &&
-            probe.volumeId != root.volumeId
-        ) {
+        if (isVolumeMismatch(root.volumeId, probe.volumeId)) {
             markRootDisconnected(root.rootId, LocalPermissionStatus.DISCONNECTED)
             return null
         }

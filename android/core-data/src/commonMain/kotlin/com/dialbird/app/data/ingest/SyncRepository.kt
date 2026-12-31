@@ -13,6 +13,7 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelGuideAliasRow
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.EpgProgramDepthRow
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runInWriteTransaction
@@ -420,11 +421,13 @@ class SyncRepository(
 
             suspend fun reconcilePass1Locked() {
                 if (pendingMetaUpdates.isEmpty()) return
+                val visibleCountsBySource = LinkedHashMap<String, Int>(pendingMetaUpdates.size)
                 db.runInWriteTransaction {
                     deduplicateLocked(publish = false)
                     for ((srcId, metaInfo) in pendingMetaUpdates) {
                         val updatedSrc = metaInfo.updatedSource
                         val pass1VisCount = db.channelDao().countVisibleForSource(srcId)
+                        visibleCountsBySource[srcId] = pass1VisCount
                         db.playlistSourceDao().updateSyncMeta(
                             id = updatedSrc.id,
                             epochSec = updatedSrc.lastSyncEpochSec,
@@ -442,6 +445,13 @@ class SyncRepository(
                     }
                 }
                 publishCatalogChangesLocked()
+                for ((srcId, metaInfo) in pendingMetaUpdates) {
+                    val pass1VisCount = visibleCountsBySource[srcId] ?: continue
+                    val prevDiag = effectiveGuideHealthStore.snapshot()[srcId]?.logoDiagnostics
+                    if (metaInfo.catalogChanged || prevDiag == null || prevDiag.totalVisibleChannels != pass1VisCount) {
+                        recordLogoDiagnosticsLocked(srcId, metaInfo.updatedSource.name)
+                    }
+                }
             }
 
             try {
@@ -790,6 +800,7 @@ class SyncRepository(
             deduplicateLocked(publish = false)
         }
         publishCatalogChangesLocked()
+        recordLogoDiagnosticsLocked(source.id, source.name)
         // The caller's EPG step persists sync meta (fingerprint, budget) from the returned source.
         return DispatcharrCatalogCheck(res.updatedSource, action, catalogRefreshed = true, warning = res.replayWarning.ifBlank { null })
     }
@@ -890,6 +901,37 @@ class SyncRepository(
         }
     }
 
+    private suspend fun recordLogoDiagnosticsLocked(sourceId: String, sourceName: String) {
+        var totalVisible = 0
+        var missingLogoUrl = 0
+        var afterRowId = Long.MIN_VALUE
+        while (true) {
+            val page = db.channelDao().getSourceChannelsPage(sourceId, afterRowId, 1024)
+            if (page.isEmpty()) break
+            for (row in page) {
+                val ch = row.channel
+                if (ch.visibility == "visible") {
+                    totalVisible++
+                    if (ch.logoUrl.isBlank()) missingLogoUrl++
+                }
+            }
+            if (page.size < 1024) break
+            afterRowId = page.last().pageKey
+            kotlinx.coroutines.yield()
+        }
+        val prevLoadFailures = effectiveGuideHealthStore.snapshot()[sourceId]?.logoDiagnostics?.logoLoadFailureCount ?: 0
+        effectiveGuideHealthStore.recordLogoDiagnostics(
+            sourceId = sourceId,
+            sourceName = sourceName,
+            diagnostics = LogoDiagnosticsSummary(
+                totalVisibleChannels = totalVisible,
+                missingLogoUrlCount = missingLogoUrl,
+                logoLoadFailureCount = prevLoadFailures,
+            ),
+            nowMs = clockNowMs(),
+        )
+    }
+
     private suspend fun recordGuideHealthLocked(
         source: PlaylistSourceEntity,
         epgOutcome: EpgSyncOutcome,
@@ -932,6 +974,21 @@ class SyncRepository(
             guideChannels = visCount,
             mergedChannels = mergedCount,
         )
+        val depthNowMs = clockNowMs()
+        val depthNowSec = depthNowMs / 1000L
+        if (epgOutcome.committedNewPrograms || prevHealth == null || !prevHealth.depthMetrics.hasAnyMetrics) {
+            val depthRows = db.epgProgramDao().listLiveDepthRowsForSource(
+                sourceId = source.id,
+                windowStartSec = depthNowSec,
+                windowEndSec = depthNowSec + 7L * 86_400L,
+            )
+            effectiveGuideHealthStore.recordGuideDepthMetrics(
+                sourceId = source.id,
+                sourceName = source.name,
+                metrics = EpgSyncCoordinator.computeGuideDepthMetrics(depthRows, depthNowSec),
+                nowMs = depthNowMs,
+            )
+        }
     }
 
     /** Shared Pass-2 / single-source guide sync, source meta persistence, and health recording (`CR1`). */
@@ -1177,12 +1234,14 @@ class SyncRepository(
             return SingleSourceOutcome(playlistError = plRes.playlistError, warning = null)
         }
 
+        var singleVisCount = 0
         db.runInWriteTransaction {
             deduplicateLocked(publish = false)
+            singleVisCount = db.channelDao().countVisibleForSource(source.id)
             db.playlistSourceDao().updateSyncMeta(
                 id = source.id,
                 epochSec = plRes.updatedSource.lastSyncEpochSec,
-                channelCount = db.channelDao().countVisibleForSource(source.id),
+                channelCount = singleVisCount,
                 epgCount = plRes.updatedSource.lastSyncEpgCount,
                 error = plRes.replayWarning,
                 maxConnections = plRes.updatedSource.maxConnections,
@@ -1195,6 +1254,10 @@ class SyncRepository(
             )
         }
         publishCatalogChangesLocked()
+        val prevDiag = effectiveGuideHealthStore.snapshot()[source.id]?.logoDiagnostics
+        if (catalogReplaced || prevDiag == null || prevDiag.totalVisibleChannels != singleVisCount) {
+            recordLogoDiagnosticsLocked(source.id, plRes.updatedSource.name)
+        }
 
         val guideCtx = loadActiveGuideContext()
         val latestSecrets = secretProvider.getSecrets(source.id)
@@ -1991,6 +2054,8 @@ class SyncRepository(
                                             candidateBodyDigest = incomingMetrics.bodyDigest,
                                             feedUrl = url,
                                             reason = coverageDecision.reason,
+                                            candidateStationDigest = incomingMetrics.stationDigest,
+                                            candidateStationIds = incomingMetrics.stationIds,
                                             nowMs = nowEpochMs,
                                         )
                                         ExtraEpgResult(
@@ -2029,6 +2094,18 @@ class SyncRepository(
                                             fingerprint = incomingMetrics.fingerprint,
                                             mappingSignature = extraMappingSignature,
                                             windowHours = futureHours,
+                                            stationDigest = incomingMetrics.stationDigest,
+                                            nowMs = nowEpochMs,
+                                        )
+                                        val extraDepthRows = db.epgProgramDao().listLiveDepthRowsForSource(
+                                            sourceId = src.id,
+                                            windowStartSec = nowSec,
+                                            windowEndSec = nowSec + 7L * 86_400L,
+                                        )
+                                        effectiveGuideHealthStore.recordGuideDepthMetrics(
+                                            sourceId = extraHealthKey,
+                                            sourceName = src.name,
+                                            metrics = EpgSyncCoordinator.computeGuideDepthMetrics(extraDepthRows, nowSec),
                                             nowMs = nowEpochMs,
                                         )
                                         StreamUrlResolver.publishProgrammeIds(src.id, mapOf(feedKey to stats.catchupIdsByProgramKey))
@@ -2304,5 +2381,11 @@ class SyncRepository(
         fun bumpCatalogRevision() {
             catalogPublications.update { it + 1 }
         }
+
+        /** Pure schedule-depth, single-block, and inferred-end metrics calculator (Live Dispatcharr). */
+        fun computeGuideDepthMetrics(
+            rows: List<EpgProgramDepthRow>,
+            nowEpochSec: Long,
+        ): GuideDepthMetrics = EpgSyncCoordinator.computeGuideDepthMetrics(rows, nowEpochSec)
     }
 }

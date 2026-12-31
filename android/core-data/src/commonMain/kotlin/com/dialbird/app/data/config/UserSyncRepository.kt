@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.time.Clock
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -46,6 +47,24 @@ class SyncHouseholdLimitExceededException(
     val maxAllowed: Int,
     message: String,
 ) : IllegalStateException(message)
+
+/**
+ * Durable checkpoint document stored inside [SyncApplyCheckpointEntity.payloadJson] without any
+ * Room schema change, binding preferences replacement and crash recovery to the exact
+ * [PreferencesStore.personalizationRevision] captured during final validation (S02).
+ */
+@Serializable
+private data class SyncApplyCheckpointDocument(
+    val payload: UserSyncPayload,
+    val expectedPrefsRevision: Long = -1L,
+    val hasWatchlistUpdate: Boolean = false,
+    val hasFollowedUpdate: Boolean = false,
+    val baseWatchlistAtValidation: List<VodWatchlistItem>? = null,
+    val baseFollowedAtValidation: List<FollowedProgrammeRule>? = null,
+    val validProfileIds: List<String>? = null,
+    val deletedProfileIds: List<String> = emptyList(),
+    val blockedDeleteIds: List<String> = emptyList(),
+)
 
 /**
  * 100% user-owned, end-to-end encrypted cross-device sync repository.
@@ -112,23 +131,27 @@ class UserSyncRepository(
         }
         prefs.edit(commit = true) {
             putString(PREF_SYNC_TOMBSTONES, json.encodeToString(sanitized))
+            UxPreferencesStore.bumpPersonalizationRevisionLocked(prefs, this)
         }
     }
 
-    private inline fun updateTombstones(transform: (UserSyncTombstoneState) -> UserSyncTombstoneState): UserSyncTombstoneState {
+    private fun updateTombstones(transform: (UserSyncTombstoneState) -> UserSyncTombstoneState): UserSyncTombstoneState {
         val syncConfigured = isSyncConfiguredOutsideLock()
-        return synchronized(tombstoneLock) {
-            val cur = loadTombstonesLocked(syncConfigured)
-            val updated = transform(cur)
-            val next = sanitizeTombstones(
-                updated,
-                nowMs(),
-                protectUnsynced = syncConfigured || updated.lastSuccessfulUploadEpochMs > 0L,
-            )
-            if (next != cur) {
-                saveTombstonesLocked(next, protectUnsyncedHint = syncConfigured, alreadySanitized = true)
+        // Lock order is strictly UxPreferencesStore.lock -> tombstoneLock everywhere to prevent deadlock.
+        return UxPreferencesStore.withPersonalizationLock {
+            synchronized(tombstoneLock) {
+                val cur = loadTombstonesLocked(syncConfigured)
+                val updated = transform(cur)
+                val next = sanitizeTombstones(
+                    updated,
+                    nowMs(),
+                    protectUnsynced = syncConfigured || updated.lastSuccessfulUploadEpochMs > 0L,
+                )
+                if (next != cur) {
+                    saveTombstonesLocked(next, protectUnsyncedHint = syncConfigured, alreadySanitized = true)
+                }
+                next
             }
-            next
         }
     }
 
@@ -141,8 +164,10 @@ class UserSyncRepository(
 
     fun saveTombstones(state: UserSyncTombstoneState) {
         val syncConfigured = isSyncConfiguredOutsideLock()
-        synchronized(tombstoneLock) {
-            saveTombstonesLocked(state, protectUnsyncedHint = syncConfigured)
+        UxPreferencesStore.withPersonalizationLock {
+            synchronized(tombstoneLock) {
+                saveTombstonesLocked(state, protectUnsyncedHint = syncConfigured)
+            }
         }
     }
 
@@ -538,6 +563,8 @@ class UserSyncRepository(
         validProfileIds: Set<String>?,
         blockedDeleteIds: Set<String>,
         strictlyAfterSnapshot: Boolean = false,
+        forceComputeWatchlist: Boolean = false,
+        forceComputeFollowed: Boolean = false,
     ): EffectivePersonalizationLists {
         fun isProfileAllowed(pid: String): Boolean {
             if (pid in deletedProfileSet) return false
@@ -545,7 +572,7 @@ class UserSyncRepository(
             return true
         }
 
-        val finalWatchlist = if (localRows.vodWatchlist.isNotEmpty() || deletedProfileSet.isNotEmpty()) {
+        val finalWatchlist = if (forceComputeWatchlist || localRows.vodWatchlist.isNotEmpty() || deletedProfileSet.isNotEmpty()) {
             val currentLocal = UxPreferencesStore.readVodWatchlist(localPrefs, includeDeleted = true)
             val before = preSyncLocal?.vodWatchlist?.associateBy { it.profileId to it.itemKey }
             val localPreserved = currentLocal.filter { item ->
@@ -587,7 +614,7 @@ class UserSyncRepository(
             }
         }
 
-        val finalFollowed = if (localRows.followedProgrammes.isNotEmpty() || deletedProfileSet.isNotEmpty()) {
+        val finalFollowed = if (forceComputeFollowed || localRows.followedProgrammes.isNotEmpty() || deletedProfileSet.isNotEmpty()) {
             val currentLocal = UxPreferencesStore.readFollowedProgrammes(localPrefs, includeDeleted = true)
             val before = preSyncLocal?.followedProgrammes?.associateBy { it.profileId to it.id }
             val localPreserved = currentLocal.filter { rule ->
@@ -635,6 +662,79 @@ class UserSyncRepository(
         )
     }
 
+    private fun decodeCheckpointDocument(rawJson: String): SyncApplyCheckpointDocument? {
+        runCatching { syncPayloadJson.decodeFromString<SyncApplyCheckpointDocument>(rawJson) }
+            .getOrNull()
+            ?.let { return it }
+        val legacyPayload = runCatching { syncPayloadJson.decodeFromString<UserSyncPayload>(rawJson) }
+            .getOrNull()
+            ?: return null
+        return SyncApplyCheckpointDocument(
+            payload = legacyPayload,
+            expectedPrefsRevision = -1L,
+            hasWatchlistUpdate = legacyPayload.vodWatchlist.isNotEmpty(),
+            hasFollowedUpdate = legacyPayload.followedProgrammes.isNotEmpty(),
+        )
+    }
+
+    private fun reconcilePersonalizationForCommitLocked(
+        localPrefs: PreferencesStore,
+        resolvedPayload: UserSyncPayload,
+        initialWatchlist: List<VodWatchlistItem>?,
+        initialFollowed: List<FollowedProgrammeRule>?,
+        hasWatchlistUpdate: Boolean,
+        hasFollowedUpdate: Boolean,
+        expectedPrefsRevision: Long?,
+        baseWatchlistAtValidation: List<VodWatchlistItem>?,
+        baseFollowedAtValidation: List<FollowedProgrammeRule>?,
+        snapshotTimestampMs: Long?,
+        deletedProfileSet: Set<String>,
+        validProfileIds: Set<String>?,
+        blockedDeleteIds: Set<String>,
+    ): EffectivePersonalizationLists {
+        Companion.validatePersonalizationStoreHealth(localPrefs)
+        val currentRev = localPrefs.personalizationRevision()
+        if (expectedPrefsRevision != null && expectedPrefsRevision >= 0L && currentRev == expectedPrefsRevision) {
+            return EffectivePersonalizationLists(
+                watchlist = if (hasWatchlistUpdate) initialWatchlist ?: resolvedPayload.vodWatchlist else null,
+                followedProgrammes = if (hasFollowedUpdate) initialFollowed ?: resolvedPayload.followedProgrammes else null,
+            )
+        }
+        // S02: A local personalization write committed after final validation (or checkpoint lacks
+        // revision metadata). Re-merge newly committed local edits under the personalization lock
+        // while enforcing household limits instead of blind-overwriting prefs with a stale snapshot.
+        val mergedWatchlistBase = initialWatchlist ?: resolvedPayload.vodWatchlist
+        val mergedFollowedBase = initialFollowed ?: resolvedPayload.followedProgrammes
+        val mergedRows = resolvedPayload.copy(
+            vodWatchlist = if (hasWatchlistUpdate) mergedWatchlistBase else emptyList(),
+            followedProgrammes = if (hasFollowedUpdate) mergedFollowedBase else emptyList(),
+        )
+        val validationBaseline = if (baseWatchlistAtValidation != null || baseFollowedAtValidation != null) {
+            UserSyncPayload(
+                vodWatchlist = baseWatchlistAtValidation.orEmpty(),
+                followedProgrammes = baseFollowedAtValidation.orEmpty(),
+            )
+        } else {
+            null
+        }
+        val recomputed = computeAndValidateEffectivePersonalizationLocked(
+            localPrefs = localPrefs,
+            localRows = mergedRows,
+            preSyncLocal = validationBaseline,
+            snapshotTimestampMs = snapshotTimestampMs,
+            deletedProfileSet = deletedProfileSet,
+            validProfileIds = validProfileIds,
+            blockedDeleteIds = blockedDeleteIds,
+            strictlyAfterSnapshot = true,
+            forceComputeWatchlist = hasWatchlistUpdate,
+            forceComputeFollowed = hasFollowedUpdate,
+        )
+        return EffectivePersonalizationLists(
+            watchlist = if (hasWatchlistUpdate) recomputed.watchlist else null,
+            followedProgrammes = if (hasFollowedUpdate) recomputed.followedProgrammes else null,
+        )
+    }
+
     /**
      * Completes any interrupted cross-store sync apply whose Room transaction committed before
      * PreferencesStore finished writing (S02). Safe to call on startup and before any sync/export.
@@ -649,37 +749,44 @@ class UserSyncRepository(
             db.syncApplyCheckpointDao().deleteById(CHECKPOINT_ID)
             return false
         }
-        val payload = runCatching { syncPayloadJson.decodeFromString<UserSyncPayload>(checkpoint.payloadJson) }.getOrNull()
-        if (payload == null) {
+        val doc = decodeCheckpointDocument(checkpoint.payloadJson)
+        if (doc == null) {
             db.syncApplyCheckpointDao().deleteById(CHECKPOINT_ID)
             return false
         }
+        val payload = doc.payload
         val existingProfileIds = db.userProfileDao().getAll().mapTo(HashSet()) { it.id } + UserProfileEntity.DEFAULT_ID
-        val deletedProfileIds = payload.profiles.asSequence()
-            .filter { it.deleted && it.id.trim() != UserProfileEntity.DEFAULT_ID && it.id.trim() !in existingProfileIds }
-            .mapTo(HashSet()) { it.id.trim() }
-        val snapMs = checkpoint.snapshotTimestampMs.takeIf { it > 0L }
-        val effectivePersonalization = UxPreferencesStore.withPersonalizationLock {
-            Companion.validatePersonalizationStoreHealth(prefs)
-            computeAndValidateEffectivePersonalizationLocked(
-                localPrefs = prefs,
-                localRows = payload,
-                preSyncLocal = null,
-                snapshotTimestampMs = snapMs,
-                deletedProfileSet = deletedProfileIds,
-                validProfileIds = existingProfileIds,
-                blockedDeleteIds = emptySet(),
-                strictlyAfterSnapshot = true,
-            )
+        val validProfileIds = doc.validProfileIds?.mapTo(HashSet()) { it }?.apply {
+            addAll(existingProfileIds)
+            add(UserProfileEntity.DEFAULT_ID)
+        } ?: existingProfileIds
+        val deletedProfileIds = if (doc.deletedProfileIds.isNotEmpty()) {
+            doc.deletedProfileIds.filterNotTo(HashSet()) { it == UserProfileEntity.DEFAULT_ID || it in existingProfileIds }
+        } else {
+            payload.profiles.asSequence()
+                .filter { it.deleted && it.id.trim() != UserProfileEntity.DEFAULT_ID && it.id.trim() !in existingProfileIds }
+                .mapTo(HashSet()) { it.id.trim() }
         }
+        val blockedDeleteIds = doc.blockedDeleteIds.toHashSet()
+        val snapMs = checkpoint.snapshotTimestampMs.takeIf { it > 0L }
+        val hasWatchlistUpdate = doc.hasWatchlistUpdate || payload.vodWatchlist.isNotEmpty() || deletedProfileIds.isNotEmpty()
+        val hasFollowedUpdate = doc.hasFollowedUpdate || payload.followedProgrammes.isNotEmpty() || deletedProfileIds.isNotEmpty()
         applyPreferencesAtomically(
             resolvedPayload = payload,
-            effectiveWatchlist = effectivePersonalization.watchlist,
-            effectiveFollowed = effectivePersonalization.followedProgrammes,
+            effectiveWatchlist = if (hasWatchlistUpdate) payload.vodWatchlist else null,
+            effectiveFollowed = if (hasFollowedUpdate) payload.followedProgrammes else null,
+            hasWatchlistUpdate = hasWatchlistUpdate,
+            hasFollowedUpdate = hasFollowedUpdate,
+            expectedPrefsRevision = doc.expectedPrefsRevision,
+            baseWatchlistAtValidation = doc.baseWatchlistAtValidation,
+            baseFollowedAtValidation = doc.baseFollowedAtValidation,
             preSyncLocal = null,
             snapshotTimestampMs = snapMs,
+            deletedProfileSet = deletedProfileIds,
+            validProfileIds = validProfileIds,
+            blockedDeleteIds = blockedDeleteIds,
             latestTombstonesBeforeTx = loadTombstones(),
-            tombstonesOverride = buildTombstoneMapsFromPayload(payload, deletedProfileIds),
+            tombstonesOverride = buildTombstoneMapsFromPayload(payload, deletedProfileIds, validProfileIds),
         )
         db.syncApplyCheckpointDao().deleteById(CHECKPOINT_ID)
         return true
@@ -707,7 +814,10 @@ class UserSyncRepository(
     private fun buildTombstoneMapsFromPayload(
         payload: UserSyncPayload,
         deletedProfileSet: Set<String>,
+        validProfileIds: Set<String>? = null,
     ): ComputedTombstoneMaps {
+        fun isAllowedOwner(profileId: String): Boolean =
+            profileId !in deletedProfileSet && (validProfileIds == null || profileId in validProfileIds)
         val nextFavTomb = LinkedHashMap<String, Long>()
         val nextFavUpd = LinkedHashMap<String, Long>()
         val nextFavPub = LinkedHashMap<String, Long>()
@@ -736,7 +846,7 @@ class UserSyncRepository(
             }
         }
         for (f in payload.favorites) {
-            if (f.profileId in deletedProfileSet) continue
+            if (!isAllowedOwner(f.profileId)) continue
             val k = scopedKey(f.profileId, f.channelId)
             if (f.deleted) {
                 nextFavTomb[k] = f.updatedAtEpochMs
@@ -746,7 +856,7 @@ class UserSyncRepository(
             }
         }
         for (w in payload.watchProgress) {
-            if (w.profileId in deletedProfileSet) continue
+            if (!isAllowedOwner(w.profileId)) continue
             if (w.itemType == "dispatcharr_dvr" || w.itemKey.startsWith("dispatcharr_dvr:")) continue
             val k = scopedKey(w.profileId, w.itemKey)
             if (w.deleted) {
@@ -771,12 +881,12 @@ class UserSyncRepository(
             }
         }
         for (w in payload.vodWatchlist) {
-            if (w.deleted && w.profileId !in deletedProfileSet && w.deletionPublishedAtEpochMs > 0L) {
+            if (w.deleted && isAllowedOwner(w.profileId) && w.deletionPublishedAtEpochMs > 0L) {
                 nextWlPub[scopedKey(w.profileId, w.itemKey)] = w.deletionPublishedAtEpochMs
             }
         }
         for (r in payload.followedProgrammes) {
-            if (r.deleted && r.profileId !in deletedProfileSet && r.deletionPublishedAtEpochMs > 0L) {
+            if (r.deleted && isAllowedOwner(r.profileId) && r.deletionPublishedAtEpochMs > 0L) {
                 nextFpPub[scopedKey(r.profileId, r.id)] = r.deletionPublishedAtEpochMs
             }
         }
@@ -804,202 +914,234 @@ class UserSyncRepository(
         resolvedPayload: UserSyncPayload,
         effectiveWatchlist: List<VodWatchlistItem>?,
         effectiveFollowed: List<FollowedProgrammeRule>?,
+        hasWatchlistUpdate: Boolean,
+        hasFollowedUpdate: Boolean,
+        expectedPrefsRevision: Long?,
+        baseWatchlistAtValidation: List<VodWatchlistItem>?,
+        baseFollowedAtValidation: List<FollowedProgrammeRule>?,
         preSyncLocal: UserSyncPayload?,
         snapshotTimestampMs: Long?,
+        deletedProfileSet: Set<String>,
+        validProfileIds: Set<String>?,
+        blockedDeleteIds: Set<String>,
         latestTombstonesBeforeTx: UserSyncTombstoneState,
         tombstonesOverride: ComputedTombstoneMaps,
     ) {
         val syncConfigured = isSyncConfiguredOutsideLock()
-        val effectiveUxToApply: SyncedUxSettings? = resolvedPayload.uxSettings?.let { incomingUx ->
-            val currentUx = if (UxPreferencesStore.hasPersistedUxSettings(prefs)) {
-                UxPreferencesStore.readUxSettings(prefs)
+        val hasSpeedTests = resolvedPayload.speedTestHistory.isNotEmpty() || resolvedPayload.speedTestClearedAtEpochMs > 0L
+        val dohUx: SyncedUxSettings? = UxPreferencesStore.withPersonalizationLock {
+            val currentRev = prefs.personalizationRevision()
+            val finalPersonalization = reconcilePersonalizationForCommitLocked(
+                localPrefs = prefs,
+                resolvedPayload = resolvedPayload,
+                initialWatchlist = effectiveWatchlist,
+                initialFollowed = effectiveFollowed,
+                hasWatchlistUpdate = hasWatchlistUpdate,
+                hasFollowedUpdate = hasFollowedUpdate,
+                expectedPrefsRevision = expectedPrefsRevision,
+                baseWatchlistAtValidation = baseWatchlistAtValidation,
+                baseFollowedAtValidation = baseFollowedAtValidation,
+                snapshotTimestampMs = snapshotTimestampMs,
+                deletedProfileSet = deletedProfileSet,
+                validProfileIds = validProfileIds,
+                blockedDeleteIds = blockedDeleteIds,
+            )
+            val finalWatchlist = finalPersonalization.watchlist
+            val finalFollowed = finalPersonalization.followedProgrammes
+            val effectiveUxToApply: SyncedUxSettings? = resolvedPayload.uxSettings?.let { incomingUx ->
+                val currentUx = if (UxPreferencesStore.hasPersistedUxSettings(prefs)) {
+                    UxPreferencesStore.readUxSettings(prefs)
+                } else {
+                    null
+                }
+                val revisionAdvanced = expectedPrefsRevision != null && expectedPrefsRevision >= 0L && currentRev != expectedPrefsRevision
+                val keepLocalUx = currentUx != null && (
+                    (snapshotTimestampMs != null &&
+                        currentUx.updatedAtEpochMs > snapshotTimestampMs &&
+                        currentUx.updatedAtEpochMs >= incomingUx.updatedAtEpochMs) ||
+                        (revisionAdvanced && currentUx.updatedAtEpochMs > incomingUx.updatedAtEpochMs)
+                    )
+                if (keepLocalUx) null else incomingUx.normalized()
+            }
+            val resolvedDohUx = resolvedPayload.uxSettings?.let {
+                effectiveUxToApply ?: UxPreferencesStore.readUxSettings(prefs)
+            }
+            val incomingModules = resolvedPayload.enabledAppModules
+            val currentModules = if (incomingModules != null) {
+                ModuleGatingPolicy.readPersistedModulesOrNull(prefs)?.ensureValidSelection()
             } else {
                 null
             }
-            val keepLocalUx = snapshotTimestampMs != null &&
-                currentUx != null &&
-                currentUx.updatedAtEpochMs > snapshotTimestampMs &&
-                currentUx.updatedAtEpochMs >= incomingUx.updatedAtEpochMs
-            if (keepLocalUx) null else incomingUx.normalized()
-        }
-        val dohUx = resolvedPayload.uxSettings?.let { incomingUx ->
-            effectiveUxToApply ?: UxPreferencesStore.readUxSettings(prefs)
-        }
-        val incomingModules = resolvedPayload.enabledAppModules
-        val currentModules = if (incomingModules != null) {
-            ModuleGatingPolicy.readPersistedModulesOrNull(prefs)?.ensureValidSelection()
-        } else {
-            null
-        }
-        val modifiedModulesInFlight = incomingModules != null &&
-            preSyncLocal != null &&
-            currentModules != preSyncLocal.enabledAppModules?.ensureValidSelection()
-        val modulesToPersist = if (incomingModules != null && !modifiedModulesInFlight) {
-            incomingModules.ensureValidSelection()
-        } else {
-            null
-        }
-        val hasSpeedTests = resolvedPayload.speedTestHistory.isNotEmpty() || resolvedPayload.speedTestClearedAtEpochMs > 0L
+            val modifiedModulesInFlight = incomingModules != null &&
+                preSyncLocal != null &&
+                currentModules != preSyncLocal.enabledAppModules?.ensureValidSelection()
+            val modulesToPersist = if (incomingModules != null && !modifiedModulesInFlight) {
+                incomingModules.ensureValidSelection()
+            } else {
+                null
+            }
 
-        UxPreferencesStore.commitAtomicPersonalizationBatch(
-            prefs = prefs,
-            watchlist = effectiveWatchlist,
-            followedProgrammes = effectiveFollowed,
-            uxSettings = effectiveUxToApply,
-            speedTestEntries = if (hasSpeedTests) resolvedPayload.speedTestHistory else null,
-            speedTestRemoteClear = if (hasSpeedTests) resolvedPayload.speedTestClearedAtEpochMs else 0L,
-            extraWrites = {
-                if (modulesToPersist != null) {
-                    ModuleGatingPolicy.writeModulesToEditor(this, modulesToPersist)
-                }
-                synchronized(tombstoneLock) {
-                    val latestNow = loadTombstonesLocked(syncConfigured)
-                    val nextFavTombstones = LinkedHashMap(tombstonesOverride.favoriteTombstones)
-                    val nextFavUpdatedAt = LinkedHashMap(tombstonesOverride.favoriteUpdatedAt)
-                    val nextProgTombstones = LinkedHashMap(tombstonesOverride.progressTombstones)
-                    val nextProfileTombstones = LinkedHashMap(tombstonesOverride.profileTombstones)
-                    val nextProfileUpdatedAt = LinkedHashMap(tombstonesOverride.profileUpdatedAt)
-                    val nextCpTombstones = LinkedHashMap(tombstonesOverride.channelPrefTombstones)
-                    val nextCpUpdatedAt = LinkedHashMap(tombstonesOverride.channelPrefUpdatedAt)
-                    val nextGpTombstones = LinkedHashMap(tombstonesOverride.groupPrefTombstones)
-                    val nextGpUpdatedAt = LinkedHashMap(tombstonesOverride.groupPrefUpdatedAt)
-                    val nextFavPub = LinkedHashMap(tombstonesOverride.favoriteDeletionPublishedAt)
-                    val nextProgPub = LinkedHashMap(tombstonesOverride.progressDeletionPublishedAt)
-                    val nextProfPub = LinkedHashMap(tombstonesOverride.profileDeletionPublishedAt)
-                    val nextCpPub = LinkedHashMap(tombstonesOverride.channelPrefDeletionPublishedAt)
-                    val nextGpPub = LinkedHashMap(tombstonesOverride.groupPrefDeletionPublishedAt)
-                    val nextWlPub = LinkedHashMap(latestNow.watchlistDeletionPublishedAt).apply {
-                        putAll(tombstonesOverride.watchlistDeletionPublishedAt)
-                        effectiveWatchlist?.filterNot { it.deleted }?.forEach { remove(scopedKey(it.profileId, it.itemKey)) }
+            UxPreferencesStore.commitAtomicPersonalizationBatch(
+                prefs = prefs,
+                watchlist = finalWatchlist,
+                followedProgrammes = finalFollowed,
+                uxSettings = effectiveUxToApply,
+                speedTestEntries = if (hasSpeedTests) resolvedPayload.speedTestHistory else null,
+                speedTestRemoteClear = if (hasSpeedTests) resolvedPayload.speedTestClearedAtEpochMs else 0L,
+                extraWrites = {
+                    if (modulesToPersist != null) {
+                        ModuleGatingPolicy.writeModulesToEditor(this, modulesToPersist)
                     }
-                    val nextFpPub = LinkedHashMap(latestNow.followedDeletionPublishedAt).apply {
-                        putAll(tombstonesOverride.followedDeletionPublishedAt)
-                        effectiveFollowed?.filterNot { it.deleted }?.forEach { remove(scopedKey(it.profileId, it.id)) }
-                    }
+                    synchronized(tombstoneLock) {
+                        val latestNow = loadTombstonesLocked(syncConfigured)
+                        val nextFavTombstones = LinkedHashMap(tombstonesOverride.favoriteTombstones)
+                        val nextFavUpdatedAt = LinkedHashMap(tombstonesOverride.favoriteUpdatedAt)
+                        val nextProgTombstones = LinkedHashMap(tombstonesOverride.progressTombstones)
+                        val nextProfileTombstones = LinkedHashMap(tombstonesOverride.profileTombstones)
+                        val nextProfileUpdatedAt = LinkedHashMap(tombstonesOverride.profileUpdatedAt)
+                        val nextCpTombstones = LinkedHashMap(tombstonesOverride.channelPrefTombstones)
+                        val nextCpUpdatedAt = LinkedHashMap(tombstonesOverride.channelPrefUpdatedAt)
+                        val nextGpTombstones = LinkedHashMap(tombstonesOverride.groupPrefTombstones)
+                        val nextGpUpdatedAt = LinkedHashMap(tombstonesOverride.groupPrefUpdatedAt)
+                        val nextFavPub = LinkedHashMap(tombstonesOverride.favoriteDeletionPublishedAt)
+                        val nextProgPub = LinkedHashMap(tombstonesOverride.progressDeletionPublishedAt)
+                        val nextProfPub = LinkedHashMap(tombstonesOverride.profileDeletionPublishedAt)
+                        val nextCpPub = LinkedHashMap(tombstonesOverride.channelPrefDeletionPublishedAt)
+                        val nextGpPub = LinkedHashMap(tombstonesOverride.groupPrefDeletionPublishedAt)
+                        val nextWlPub = LinkedHashMap(latestNow.watchlistDeletionPublishedAt).apply {
+                            putAll(tombstonesOverride.watchlistDeletionPublishedAt)
+                            finalWatchlist?.filterNot { it.deleted }?.forEach { remove(scopedKey(it.profileId, it.itemKey)) }
+                        }
+                        val nextFpPub = LinkedHashMap(latestNow.followedDeletionPublishedAt).apply {
+                            putAll(tombstonesOverride.followedDeletionPublishedAt)
+                            finalFollowed?.filterNot { it.deleted }?.forEach { remove(scopedKey(it.profileId, it.id)) }
+                        }
 
-                    // Merge any concurrent tombstone/timestamp mutations recorded while db.runInWriteTransaction was executing.
-                    for ((k, ts) in latestNow.favoriteTombstones) {
-                        val changedDuringApply = ts != latestTombstonesBeforeTx.favoriteTombstones[k]
-                        val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
-                        if ((changedDuringApply || afterSnap) && ts >= (nextFavUpdatedAt[k] ?: 0L)) {
-                            nextFavTombstones[k] = maxOf(nextFavTombstones[k] ?: 0L, ts)
-                            nextFavUpdatedAt.remove(k)
-                            latestNow.favoriteDeletionPublishedAt[k]?.let { nextFavPub[k] = it } ?: nextFavPub.remove(k)
+                        // Merge any concurrent tombstone/timestamp mutations recorded while db.runInWriteTransaction was executing.
+                        for ((k, ts) in latestNow.favoriteTombstones) {
+                            val changedDuringApply = ts != latestTombstonesBeforeTx.favoriteTombstones[k]
+                            val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
+                            if ((changedDuringApply || afterSnap) && ts >= (nextFavUpdatedAt[k] ?: 0L)) {
+                                nextFavTombstones[k] = maxOf(nextFavTombstones[k] ?: 0L, ts)
+                                nextFavUpdatedAt.remove(k)
+                                latestNow.favoriteDeletionPublishedAt[k]?.let { nextFavPub[k] = it } ?: nextFavPub.remove(k)
+                            }
                         }
-                    }
-                    for ((k, ts) in latestNow.favoriteUpdatedAt) {
-                        val changedDuringApply = ts != latestTombstonesBeforeTx.favoriteUpdatedAt[k]
-                        val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
-                        if ((changedDuringApply || afterSnap) && ts > (nextFavTombstones[k] ?: 0L)) {
-                            nextFavUpdatedAt[k] = maxOf(nextFavUpdatedAt[k] ?: 0L, ts)
-                            nextFavTombstones.remove(k)
-                            nextFavPub.remove(k)
+                        for ((k, ts) in latestNow.favoriteUpdatedAt) {
+                            val changedDuringApply = ts != latestTombstonesBeforeTx.favoriteUpdatedAt[k]
+                            val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
+                            if ((changedDuringApply || afterSnap) && ts > (nextFavTombstones[k] ?: 0L)) {
+                                nextFavUpdatedAt[k] = maxOf(nextFavUpdatedAt[k] ?: 0L, ts)
+                                nextFavTombstones.remove(k)
+                                nextFavPub.remove(k)
+                            }
                         }
-                    }
-                    for ((k, ts) in latestNow.profileTombstones) {
-                        val changedDuringApply = ts != latestTombstonesBeforeTx.profileTombstones[k]
-                        val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
-                        if ((changedDuringApply || afterSnap) && ts >= (nextProfileUpdatedAt[k] ?: 0L)) {
-                            nextProfileTombstones[k] = maxOf(nextProfileTombstones[k] ?: 0L, ts)
-                            nextProfileUpdatedAt.remove(k)
-                            latestNow.profileDeletionPublishedAt[k]?.let { nextProfPub[k] = it } ?: nextProfPub.remove(k)
+                        for ((k, ts) in latestNow.profileTombstones) {
+                            val changedDuringApply = ts != latestTombstonesBeforeTx.profileTombstones[k]
+                            val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
+                            if ((changedDuringApply || afterSnap) && ts >= (nextProfileUpdatedAt[k] ?: 0L)) {
+                                nextProfileTombstones[k] = maxOf(nextProfileTombstones[k] ?: 0L, ts)
+                                nextProfileUpdatedAt.remove(k)
+                                latestNow.profileDeletionPublishedAt[k]?.let { nextProfPub[k] = it } ?: nextProfPub.remove(k)
+                            }
                         }
-                    }
-                    for ((k, ts) in latestNow.profileUpdatedAt) {
-                        val changedDuringApply = ts != latestTombstonesBeforeTx.profileUpdatedAt[k]
-                        val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
-                        if ((changedDuringApply || afterSnap) && ts > (nextProfileTombstones[k] ?: 0L)) {
-                            nextProfileUpdatedAt[k] = maxOf(nextProfileUpdatedAt[k] ?: 0L, ts)
-                            nextProfileTombstones.remove(k)
-                            nextProfPub.remove(k)
+                        for ((k, ts) in latestNow.profileUpdatedAt) {
+                            val changedDuringApply = ts != latestTombstonesBeforeTx.profileUpdatedAt[k]
+                            val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
+                            if ((changedDuringApply || afterSnap) && ts > (nextProfileTombstones[k] ?: 0L)) {
+                                nextProfileUpdatedAt[k] = maxOf(nextProfileUpdatedAt[k] ?: 0L, ts)
+                                nextProfileTombstones.remove(k)
+                                nextProfPub.remove(k)
+                            }
                         }
-                    }
-                    for ((k, ts) in latestNow.progressTombstones) {
-                        val changedDuringApply = ts != latestTombstonesBeforeTx.progressTombstones[k]
-                        val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
-                        if (changedDuringApply || afterSnap) {
-                            nextProgTombstones[k] = maxOf(nextProgTombstones[k] ?: 0L, ts)
-                            latestNow.progressDeletionPublishedAt[k]?.let { nextProgPub[k] = it } ?: nextProgPub.remove(k)
+                        for ((k, ts) in latestNow.progressTombstones) {
+                            val changedDuringApply = ts != latestTombstonesBeforeTx.progressTombstones[k]
+                            val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
+                            if (changedDuringApply || afterSnap) {
+                                nextProgTombstones[k] = maxOf(nextProgTombstones[k] ?: 0L, ts)
+                                latestNow.progressDeletionPublishedAt[k]?.let { nextProgPub[k] = it } ?: nextProgPub.remove(k)
+                            }
                         }
-                    }
-                    for ((k, ts) in latestNow.channelPrefTombstones) {
-                        val changedDuringApply = ts != latestTombstonesBeforeTx.channelPrefTombstones[k]
-                        val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
-                        if ((changedDuringApply || afterSnap) && ts >= (nextCpUpdatedAt[k] ?: 0L)) {
-                            nextCpTombstones[k] = maxOf(nextCpTombstones[k] ?: 0L, ts)
-                            nextCpUpdatedAt.remove(k)
-                            latestNow.channelPrefDeletionPublishedAt[k]?.let { nextCpPub[k] = it } ?: nextCpPub.remove(k)
+                        for ((k, ts) in latestNow.channelPrefTombstones) {
+                            val changedDuringApply = ts != latestTombstonesBeforeTx.channelPrefTombstones[k]
+                            val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
+                            if ((changedDuringApply || afterSnap) && ts >= (nextCpUpdatedAt[k] ?: 0L)) {
+                                nextCpTombstones[k] = maxOf(nextCpTombstones[k] ?: 0L, ts)
+                                nextCpUpdatedAt.remove(k)
+                                latestNow.channelPrefDeletionPublishedAt[k]?.let { nextCpPub[k] = it } ?: nextCpPub.remove(k)
+                            }
                         }
-                    }
-                    for ((k, ts) in latestNow.channelPrefUpdatedAt) {
-                        val changedDuringApply = ts != latestTombstonesBeforeTx.channelPrefUpdatedAt[k]
-                        val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
-                        if ((changedDuringApply || afterSnap) && ts > (nextCpTombstones[k] ?: 0L)) {
-                            nextCpUpdatedAt[k] = maxOf(nextCpUpdatedAt[k] ?: 0L, ts)
-                            nextCpTombstones.remove(k)
-                            nextCpPub.remove(k)
+                        for ((k, ts) in latestNow.channelPrefUpdatedAt) {
+                            val changedDuringApply = ts != latestTombstonesBeforeTx.channelPrefUpdatedAt[k]
+                            val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
+                            if ((changedDuringApply || afterSnap) && ts > (nextCpTombstones[k] ?: 0L)) {
+                                nextCpUpdatedAt[k] = maxOf(nextCpUpdatedAt[k] ?: 0L, ts)
+                                nextCpTombstones.remove(k)
+                                nextCpPub.remove(k)
+                            }
                         }
-                    }
-                    for ((k, ts) in latestNow.groupPrefTombstones) {
-                        val changedDuringApply = ts != latestTombstonesBeforeTx.groupPrefTombstones[k]
-                        val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
-                        if ((changedDuringApply || afterSnap) && ts >= (nextGpUpdatedAt[k] ?: 0L)) {
-                            nextGpTombstones[k] = maxOf(nextGpTombstones[k] ?: 0L, ts)
-                            nextGpUpdatedAt.remove(k)
-                            latestNow.groupPrefDeletionPublishedAt[k]?.let { nextGpPub[k] = it } ?: nextGpPub.remove(k)
+                        for ((k, ts) in latestNow.groupPrefTombstones) {
+                            val changedDuringApply = ts != latestTombstonesBeforeTx.groupPrefTombstones[k]
+                            val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
+                            if ((changedDuringApply || afterSnap) && ts >= (nextGpUpdatedAt[k] ?: 0L)) {
+                                nextGpTombstones[k] = maxOf(nextGpTombstones[k] ?: 0L, ts)
+                                nextGpUpdatedAt.remove(k)
+                                latestNow.groupPrefDeletionPublishedAt[k]?.let { nextGpPub[k] = it } ?: nextGpPub.remove(k)
+                            }
                         }
-                    }
-                    for ((k, ts) in latestNow.groupPrefUpdatedAt) {
-                        val changedDuringApply = ts != latestTombstonesBeforeTx.groupPrefUpdatedAt[k]
-                        val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
-                        if ((changedDuringApply || afterSnap) && ts > (nextGpTombstones[k] ?: 0L)) {
-                            nextGpUpdatedAt[k] = maxOf(nextGpUpdatedAt[k] ?: 0L, ts)
-                            nextGpTombstones.remove(k)
-                            nextGpPub.remove(k)
+                        for ((k, ts) in latestNow.groupPrefUpdatedAt) {
+                            val changedDuringApply = ts != latestTombstonesBeforeTx.groupPrefUpdatedAt[k]
+                            val afterSnap = snapshotTimestampMs != null && ts > snapshotTimestampMs
+                            if ((changedDuringApply || afterSnap) && ts > (nextGpTombstones[k] ?: 0L)) {
+                                nextGpUpdatedAt[k] = maxOf(nextGpUpdatedAt[k] ?: 0L, ts)
+                                nextGpTombstones.remove(k)
+                                nextGpPub.remove(k)
+                            }
                         }
-                    }
 
-                    val nextModulesKnown = when {
-                        modulesToPersist != null -> modulesToPersist
-                        modifiedModulesInFlight && currentModules != null -> currentModules
-                        else -> latestNow.lastKnownEnabledModules
-                    }
-                    val nextModulesUpdatedAt = when {
-                        modulesToPersist != null -> maxOf(latestNow.enabledModulesUpdatedAtMs, resolvedPayload.enabledAppModulesUpdatedAtEpochMs)
-                        modifiedModulesInFlight && currentModules != null -> maxOf(latestNow.enabledModulesUpdatedAtMs, (snapshotTimestampMs ?: 0L) + 1L)
-                        else -> latestNow.enabledModulesUpdatedAtMs
-                    }
+                        val nextModulesKnown = when {
+                            modulesToPersist != null -> modulesToPersist
+                            modifiedModulesInFlight && currentModules != null -> currentModules
+                            else -> latestNow.lastKnownEnabledModules
+                        }
+                        val nextModulesUpdatedAt = when {
+                            modulesToPersist != null -> maxOf(latestNow.enabledModulesUpdatedAtMs, resolvedPayload.enabledAppModulesUpdatedAtEpochMs)
+                            modifiedModulesInFlight && currentModules != null -> maxOf(latestNow.enabledModulesUpdatedAtMs, (snapshotTimestampMs ?: 0L) + 1L)
+                            else -> latestNow.enabledModulesUpdatedAtMs
+                        }
 
-                    val mergedState = UserSyncTombstoneState(
-                        favoriteTombstones = nextFavTombstones,
-                        progressTombstones = nextProgTombstones,
-                        profileTombstones = nextProfileTombstones,
-                        favoriteUpdatedAt = nextFavUpdatedAt,
-                        channelPrefUpdatedAt = nextCpUpdatedAt,
-                        groupPrefUpdatedAt = nextGpUpdatedAt,
-                        profileUpdatedAt = nextProfileUpdatedAt,
-                        lastKnownEnabledModules = nextModulesKnown,
-                        enabledModulesUpdatedAtMs = nextModulesUpdatedAt,
-                        channelPrefTombstones = nextCpTombstones,
-                        groupPrefTombstones = nextGpTombstones,
-                        lastSuccessfulUploadEpochMs = latestNow.lastSuccessfulUploadEpochMs,
-                        favoriteDeletionPublishedAt = nextFavPub,
-                        progressDeletionPublishedAt = nextProgPub,
-                        profileDeletionPublishedAt = nextProfPub,
-                        channelPrefDeletionPublishedAt = nextCpPub,
-                        groupPrefDeletionPublishedAt = nextGpPub,
-                        watchlistDeletionPublishedAt = nextWlPub,
-                        followedDeletionPublishedAt = nextFpPub,
-                    )
-                    val sanitized = sanitizeTombstones(
-                        mergedState,
-                        nowMs(),
-                        protectUnsynced = syncConfigured || mergedState.lastSuccessfulUploadEpochMs > 0L,
-                    )
-                    putString(PREF_SYNC_TOMBSTONES, json.encodeToString(sanitized))
-                }
-            },
-        )
+                        val mergedState = UserSyncTombstoneState(
+                            favoriteTombstones = nextFavTombstones,
+                            progressTombstones = nextProgTombstones,
+                            profileTombstones = nextProfileTombstones,
+                            favoriteUpdatedAt = nextFavUpdatedAt,
+                            channelPrefUpdatedAt = nextCpUpdatedAt,
+                            groupPrefUpdatedAt = nextGpUpdatedAt,
+                            profileUpdatedAt = nextProfileUpdatedAt,
+                            lastKnownEnabledModules = nextModulesKnown,
+                            enabledModulesUpdatedAtMs = nextModulesUpdatedAt,
+                            channelPrefTombstones = nextCpTombstones,
+                            groupPrefTombstones = nextGpTombstones,
+                            lastSuccessfulUploadEpochMs = latestNow.lastSuccessfulUploadEpochMs,
+                            favoriteDeletionPublishedAt = nextFavPub,
+                            progressDeletionPublishedAt = nextProgPub,
+                            profileDeletionPublishedAt = nextProfPub,
+                            channelPrefDeletionPublishedAt = nextCpPub,
+                            groupPrefDeletionPublishedAt = nextGpPub,
+                            watchlistDeletionPublishedAt = nextWlPub,
+                            followedDeletionPublishedAt = nextFpPub,
+                        )
+                        val sanitized = sanitizeTombstones(
+                            mergedState,
+                            nowMs(),
+                            protectUnsynced = syncConfigured || mergedState.lastSuccessfulUploadEpochMs > 0L,
+                        )
+                        putString(PREF_SYNC_TOMBSTONES, json.encodeToString(sanitized))
+                    }
+                },
+            )
+            resolvedDohUx
+        }
         if (dohUx != null) {
             IptvHttpClient.configureDoh(dohUx.dohEnabled, dohUx.dohProvider)
         }
@@ -1132,7 +1274,7 @@ class UserSyncRepository(
         for ((key, delTs) in state.favoriteTombstones) {
             if (key !in activeFavKeys) {
                 val (pid, cid) = splitScopedKey(key)
-                if (pid in deletedProfileIds) continue
+                if (pid !in validLocalProfileIds) continue
                 favs.add(
                     SyncedFavorite(
                         profileId = pid,
@@ -1168,7 +1310,7 @@ class UserSyncRepository(
         for ((key, delTs) in state.progressTombstones) {
             if (key !in activeProgKeys) {
                 val (pid, itemKey) = splitScopedKey(key)
-                if (pid in deletedProfileIds) continue
+                if (pid !in validLocalProfileIds) continue
                 if (itemKey.startsWith("dispatcharr_dvr:")) continue
                 progress.add(
                     SyncedWatchProgress(
@@ -1263,7 +1405,7 @@ class UserSyncRepository(
         // filter to valid local profiles, and carry publication timestamps on tombstones.
         val watchlistRead = UxPreferencesStore.readVodWatchlistResult(prefs)
         val vodWatchlist = watchlistRead.readableItems
-            .filter { if (it.deleted) it.profileId !in deletedProfileIds else it.profileId in validLocalProfileIds }
+            .filter { it.profileId in validLocalProfileIds }
             .map { item ->
                 if (!item.deleted) {
                     item
@@ -1276,7 +1418,7 @@ class UserSyncRepository(
             }
         val followedRead = UxPreferencesStore.readFollowedProgrammesResult(prefs)
         val followedProgrammes = followedRead.readableItems
-            .filter { if (it.deleted) it.profileId !in deletedProfileIds else it.profileId in validLocalProfileIds }
+            .filter { it.profileId in validLocalProfileIds }
             .map { rule ->
                 if (!rule.deleted) {
                     rule
@@ -1476,9 +1618,14 @@ class UserSyncRepository(
 
         var latestTombstonesBeforeTx = UserSyncTombstoneState()
         val deletedProfileSet = HashSet<String>()
+        val finalValidProfileSet = HashSet<String>()
+        val finalBlockedDeleteSet = HashSet<String>()
         val removedFiles = mutableSetOf<String>()
         val downloadsToPurge = linkedSetOf<String>()
         var committedPersonalization = EffectivePersonalizationLists(watchlist = null, followedProgrammes = null)
+        var basePrefsRevisionAtValidation = -1L
+        var baseWatchlistAtValidation: List<VodWatchlistItem> = emptyList()
+        var baseFollowedAtValidation: List<FollowedProgrammeRule> = emptyList()
         var resolvedCheckpointPayload = localRows
         db.runInWriteTransaction {
             // Read tombstones INSIDE the write transaction so concurrent local mutations right before tx lock are captured (P1-41).
@@ -1895,9 +2042,16 @@ class UserSyncRepository(
             }
 
             // S01 & S02: Re-verify personalization health & limits with the exact post-reconciliation
-            // profile set BEFORE committing Room, so any concurrent overflow rolls back Room atomically.
+            // profile set BEFORE committing Room, and bind the validation result to prefs.personalizationRevision().
+            finalValidProfileSet.clear()
+            finalValidProfileSet.addAll(validProfileIds)
+            finalBlockedDeleteSet.clear()
+            finalBlockedDeleteSet.addAll(blockedDeleteIds)
             committedPersonalization = UxPreferencesStore.withPersonalizationLock {
                 Companion.validatePersonalizationStoreHealth(prefs)
+                basePrefsRevisionAtValidation = prefs.personalizationRevision()
+                baseWatchlistAtValidation = UxPreferencesStore.readVodWatchlist(prefs, includeDeleted = true)
+                baseFollowedAtValidation = UxPreferencesStore.readFollowedProgrammes(prefs, includeDeleted = true)
                 computeAndValidateEffectivePersonalizationLocked(
                     localPrefs = prefs,
                     localRows = localRows,
@@ -1993,13 +2147,24 @@ class UserSyncRepository(
                 followedProgrammes = committedPersonalization.followedProgrammes.orEmpty(),
             )
             val checkpointNow = nowMs()
+            val checkpointDoc = SyncApplyCheckpointDocument(
+                payload = resolvedCheckpointPayload,
+                expectedPrefsRevision = basePrefsRevisionAtValidation,
+                hasWatchlistUpdate = committedPersonalization.watchlist != null,
+                hasFollowedUpdate = committedPersonalization.followedProgrammes != null,
+                baseWatchlistAtValidation = baseWatchlistAtValidation,
+                baseFollowedAtValidation = baseFollowedAtValidation,
+                validProfileIds = validProfileIds.toList(),
+                deletedProfileIds = effectiveDeleteSet.toList(),
+                blockedDeleteIds = blockedDeleteIds.toList(),
+            )
             db.syncApplyCheckpointDao().upsert(
                 SyncApplyCheckpointEntity(
                     id = CHECKPOINT_ID,
                     operationId = "sync-$checkpointNow-${merged.deviceId.take(24)}",
                     phase = SyncApplyCheckpointEntity.PHASE_ROOM_COMMITTED,
                     snapshotTimestampMs = snapshotTimestampMs ?: merged.exportedAtEpochMs,
-                    payloadJson = syncPayloadJson.encodeToString(resolvedCheckpointPayload),
+                    payloadJson = syncPayloadJson.encodeToString(checkpointDoc),
                     updatedAtEpochMs = checkpointNow,
                 ),
             )
@@ -2016,13 +2181,22 @@ class UserSyncRepository(
         }
 
         // S02: Commit ALL PreferencesStore updates in a single atomic prefs.edit(commit = true) block,
+        // reconciling any concurrent local personalization edits committed after validation,
         // then clear the crash-recovery checkpoint only after PreferencesStore succeeds.
         applyPreferencesAtomically(
             resolvedPayload = resolvedCheckpointPayload,
             effectiveWatchlist = committedPersonalization.watchlist,
             effectiveFollowed = committedPersonalization.followedProgrammes,
+            hasWatchlistUpdate = committedPersonalization.watchlist != null,
+            hasFollowedUpdate = committedPersonalization.followedProgrammes != null,
+            expectedPrefsRevision = basePrefsRevisionAtValidation,
+            baseWatchlistAtValidation = baseWatchlistAtValidation,
+            baseFollowedAtValidation = baseFollowedAtValidation,
             preSyncLocal = preSyncLocal,
             snapshotTimestampMs = snapshotTimestampMs,
+            deletedProfileSet = deletedProfileSet,
+            validProfileIds = finalValidProfileSet,
+            blockedDeleteIds = finalBlockedDeleteSet,
             latestTombstonesBeforeTx = latestTombstonesBeforeTx,
             tombstonesOverride = ComputedTombstoneMaps(
                 favoriteTombstones = nextFavTombstones,
@@ -2159,7 +2333,11 @@ class UserSyncRepository(
                                             syncPayloadJson.decodeFromString<UserSyncPayload>(sessionDec.plaintextJson)
                                         }
                                         val merged = if (remotePayload != null) {
-                                            mergeSyncPayloads(localPayload, remotePayload).copy(
+                                            mergeSyncPayloads(
+                                                local = localPayload,
+                                                remote = remotePayload,
+                                                preserveUnpublishedLocalDeletions = true,
+                                            ).copy(
                                                 exportedAtEpochMs = timestamp,
                                                 deviceId = deviceId,
                                             )
@@ -2240,7 +2418,11 @@ class UserSyncRepository(
                         }
 
                         val merged = if (remotePayload != null) {
-                            mergeSyncPayloads(localPayload, remotePayload).copy(
+                            mergeSyncPayloads(
+                                local = localPayload,
+                                remote = remotePayload,
+                                preserveUnpublishedLocalDeletions = true,
+                            ).copy(
                                 exportedAtEpochMs = timestamp,
                                 deviceId = deviceId,
                             )
@@ -2788,7 +2970,9 @@ class UserSyncRepository(
             localExportedAtMs: Long,
             remoteExportedAtMs: Long,
             mergedAtMs: Long,
+            preserveUnpublishedLocalDeletions: Boolean = false,
         ): Long {
+            val remoteIsFreshEmpty = !remotePresent && remoteExportedAtMs <= 0L
             val anchor = when {
                 remotePresent && remoteDeleted && remoteUpdatedAt == deletionUpdatedAt -> {
                     val rPub = remotePublishedAt.takeIf { it > 0L } ?: remoteUpdatedAt
@@ -2801,7 +2985,11 @@ class UserSyncRepository(
                 }
                 localPresent && localDeleted && localPublishedAt > 0L ->
                     localPublishedAt
-                localPresent && localDeleted && remotePresent && !remoteDeleted ->
+                localPresent && localDeleted && (
+                    (remotePresent && !remoteDeleted) ||
+                        remoteIsFreshEmpty ||
+                        preserveUnpublishedLocalDeletions
+                    ) ->
                     localExportedAtMs.takeIf { it > 0L } ?: mergedAtMs
                 remotePresent && remoteDeleted && remotePublishedAt > 0L ->
                     remotePublishedAt
@@ -2816,10 +3004,17 @@ class UserSyncRepository(
         /**
          * Deterministic, timestamp-based merge across profiles, scoped favorites (with tombstones),
          * watch progress (with tombstones), channel preferences, and group preferences.
+         *
+         * When [preserveUnpublishedLocalDeletions] is true (used by [syncNow] and callers merging an
+         * offline device against a fresh empty remote), unconfirmed local tombstones are stamped with
+         * their first-publication timestamp instead of expiring against an empty remote (S05).
+         * Legacy 2-argument callers merging unstamped tombstones against a timestamped empty remote
+         * preserve compaction compatibility.
          */
         fun mergeSyncPayloads(
             local: UserSyncPayload,
             remote: UserSyncPayload,
+            preserveUnpublishedLocalDeletions: Boolean = false,
         ): UserSyncPayload {
             requireCompatiblePayload(local)
             requireCompatiblePayload(remote)
@@ -2843,10 +3038,12 @@ class UserSyncRepository(
                 } ?: return@map chosen
                 chosen.copy(plexHomeUserUuid = fallback.plexHomeUserUuid, plexHomeBindingKnown = true)
             }
-            // S06: Reconcile winning profile deletions BEFORE finalizing dependent child collections.
-            val deletedProfileIds = mergedProfiles.asSequence()
-                .filter { it.deleted && it.id != UserProfileEntity.DEFAULT_ID }
+            // S06: Reconcile winning profile deletions and quarantine children whose non-default
+            // owner does not exist in mergedProfiles before finalizing dependent child collections.
+            val survivingProfileIds = mergedProfiles.asSequence()
+                .filter { !it.deleted && it.id.isNotBlank() }
                 .mapTo(HashSet()) { it.id }
+                .apply { add(UserProfileEntity.DEFAULT_ID) }
 
             val mergedAtMs = maxOf(local.exportedAtEpochMs, aligned.exportedAtEpochMs)
             val tombstoneCutoffMs = if (mergedAtMs > TOMBSTONE_TTL_MS) mergedAtMs - TOMBSTONE_TTL_MS else 0L
@@ -2859,7 +3056,7 @@ class UserSyncRepository(
                 keyOf = { it.profileId to it.channelId },
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b -> if (a.deleted != b.deleted) (if (a.deleted) a else b) else if (a.sortOrder <= b.sortOrder) a else b },
-            ).filterNot { it.profileId in deletedProfileIds }.map { item ->
+            ).filter { it.profileId in survivingProfileIds }.map { item ->
                 if (!item.deleted) item else {
                     val key = item.profileId to item.channelId
                     val l = localFavByKey[key]
@@ -2877,6 +3074,7 @@ class UserSyncRepository(
                         localExportedAtMs = local.exportedAtEpochMs,
                         remoteExportedAtMs = aligned.exportedAtEpochMs,
                         mergedAtMs = mergedAtMs,
+                        preserveUnpublishedLocalDeletions = preserveUnpublishedLocalDeletions,
                     )
                     if (pub == item.deletionPublishedAtEpochMs) item else item.copy(deletionPublishedAtEpochMs = pub)
                 }
@@ -2897,7 +3095,7 @@ class UserSyncRepository(
                     else if (a.positionMs == b.positionMs) (if (a.contentRating >= b.contentRating) a else b)
                     else if (a.positionMs > b.positionMs) a else b
                 },
-            ).filterNot { it.profileId in deletedProfileIds }.map { item ->
+            ).filter { it.profileId in survivingProfileIds }.map { item ->
                 if (!item.deleted) item else {
                     val key = item.profileId to item.itemKey
                     val l = localProgByKey[key]
@@ -2915,6 +3113,7 @@ class UserSyncRepository(
                         localExportedAtMs = local.exportedAtEpochMs,
                         remoteExportedAtMs = aligned.exportedAtEpochMs,
                         mergedAtMs = mergedAtMs,
+                        preserveUnpublishedLocalDeletions = preserveUnpublishedLocalDeletions,
                     )
                     if (pub == item.deletionPublishedAtEpochMs) item else item.copy(deletionPublishedAtEpochMs = pub)
                 }
@@ -2962,6 +3161,7 @@ class UserSyncRepository(
                         localExportedAtMs = local.exportedAtEpochMs,
                         remoteExportedAtMs = aligned.exportedAtEpochMs,
                         mergedAtMs = mergedAtMs,
+                        preserveUnpublishedLocalDeletions = preserveUnpublishedLocalDeletions,
                     )
                     if (pub == pref.deletionPublishedAtEpochMs) pref else pref.copy(deletionPublishedAtEpochMs = pub)
                 }
@@ -2995,6 +3195,7 @@ class UserSyncRepository(
                         localExportedAtMs = local.exportedAtEpochMs,
                         remoteExportedAtMs = aligned.exportedAtEpochMs,
                         mergedAtMs = mergedAtMs,
+                        preserveUnpublishedLocalDeletions = preserveUnpublishedLocalDeletions,
                     )
                     if (pub == pref.deletionPublishedAtEpochMs) pref else pref.copy(deletionPublishedAtEpochMs = pub)
                 }
@@ -3025,7 +3226,7 @@ class UserSyncRepository(
                         if (a.isAdult == true || b.isAdult == null) a else b
                     } else if (a.addedAtEpochMs >= b.addedAtEpochMs) a else b
                 },
-            ).filterNot { it.profileId in deletedProfileIds }.map { item ->
+            ).filter { it.profileId in survivingProfileIds }.map { item ->
                 if (!item.deleted) item else {
                     val key = item.profileId to item.itemKey
                     val l = localWlByKey[key]
@@ -3043,6 +3244,7 @@ class UserSyncRepository(
                         localExportedAtMs = local.exportedAtEpochMs,
                         remoteExportedAtMs = aligned.exportedAtEpochMs,
                         mergedAtMs = mergedAtMs,
+                        preserveUnpublishedLocalDeletions = preserveUnpublishedLocalDeletions,
                     )
                     if (pub == item.deletionPublishedAtEpochMs) item else item.copy(deletionPublishedAtEpochMs = pub)
                 }
@@ -3058,7 +3260,7 @@ class UserSyncRepository(
                     if (a.deleted != b.deleted) (if (a.deleted) a else b)
                     else if (a.titleQuery <= b.titleQuery) a else b
                 },
-            ).filterNot { it.profileId in deletedProfileIds }.map { rule ->
+            ).filter { it.profileId in survivingProfileIds }.map { rule ->
                 if (!rule.deleted) rule else {
                     val key = rule.profileId to rule.id
                     val l = localFpByKey[key]
@@ -3076,6 +3278,7 @@ class UserSyncRepository(
                         localExportedAtMs = local.exportedAtEpochMs,
                         remoteExportedAtMs = aligned.exportedAtEpochMs,
                         mergedAtMs = mergedAtMs,
+                        preserveUnpublishedLocalDeletions = preserveUnpublishedLocalDeletions,
                     )
                     if (pub == rule.deletionPublishedAtEpochMs) rule else rule.copy(deletionPublishedAtEpochMs = pub)
                 }

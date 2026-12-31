@@ -33,9 +33,16 @@ class RecordingReconcileWorker(
         val systemAction = inputData.getString(EXTRA_SYSTEM_ACTION)?.takeIf { it.isNotBlank() }
             ?: RecordingScheduler.readPendingReconcileAction(applicationContext)
         runSuspendCatching {
-            RecordingScheduler.reconcile(applicationContext, systemAction = systemAction)
-            Result.success()
+            val allReconciled = RecordingScheduler.reconcile(applicationContext, systemAction = systemAction)
+            if (allReconciled) {
+                Result.success()
+            } else {
+                // D05: Retain pending recovery marker whenever ANY booking failed to arm its alarm.
+                RecordingScheduler.markNeedsRecordingReconcile(applicationContext, systemAction)
+                if (runAttemptCount < MAX_RETRY_ATTEMPTS) Result.retry() else Result.failure()
+            }
         }.getOrElse {
+            RecordingScheduler.markNeedsRecordingReconcile(applicationContext, systemAction)
             if (runAttemptCount < MAX_RETRY_ATTEMPTS) Result.retry() else Result.failure()
         }
     }

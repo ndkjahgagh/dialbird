@@ -208,9 +208,12 @@ object ModuleGatingPolicy {
         configured: Boolean = true,
         commit: Boolean = false,
     ) {
-        // P1-47: Write JSON + legacy boolean keys in a single atomic SharedPreferences edit block.
-        prefs.edit(commit = commit) {
-            writeModulesToEditor(this, modules, configured = configured)
+        // P1-47 & S02: Write JSON + legacy boolean keys + personalization revision in a single atomic edit block.
+        UxPreferencesStore.withPersonalizationLock {
+            prefs.edit(commit = commit) {
+                writeModulesToEditor(this, modules, configured = configured)
+                UxPreferencesStore.bumpPersonalizationRevisionLocked(prefs, this)
+            }
         }
     }
 
@@ -385,7 +388,20 @@ object UxPreferenceKeys {
     const val KEY_FOLLOWED_PROGRAMMES_JSON = "pref_followed_programmes_json"
     const val KEY_SPEED_TEST_CLEARED = "pref_speed_test_cleared_ms"
     const val KEY_SPEED_TEST_HISTORY_JSON = "pref_speed_test_history_json"
+    /** Monotonic revision incremented atomically on every personalization write (S02). */
+    const val KEY_PERSONALIZATION_REVISION = "personalization_revision"
 }
+
+/** Explicit health state of a persisted household personalization store (S01). */
+enum class PersonalizationStoreHealthState {
+    ABSENT,
+    VALID,
+    RECOVERABLE_BASE,
+    UNREADABLE_BASE,
+}
+
+/** Returns the monotonic personalization revision for this [PreferencesStore] (S02). */
+fun PreferencesStore.personalizationRevision(): Long = UxPreferencesStore.personalizationRevision(this)
 
 /**
  * Explicit four-state read outcome for persisted household personalization stores
@@ -406,8 +422,26 @@ sealed class PersonalizationReadResult<out T> {
         val rawEdits: String?,
     ) : PersonalizationReadResult<Nothing>()
 
+    val healthState: PersonalizationStoreHealthState
+        get() = when (this) {
+            Absent -> PersonalizationStoreHealthState.ABSENT
+            is Valid -> PersonalizationStoreHealthState.VALID
+            is RecoverableBase -> PersonalizationStoreHealthState.RECOVERABLE_BASE
+            is UnreadableBase -> PersonalizationStoreHealthState.UNREADABLE_BASE
+        }
+
     val isDamaged: Boolean
         get() = this is RecoverableBase || this is UnreadableBase
+
+    val recoverableItemCount: Int
+        get() = when (this) {
+            is RecoverableBase -> baseItems.size
+            Absent, is Valid, is UnreadableBase -> 0
+        }
+
+    /** True only when a valid base snapshot with at least one recoverable item exists (S01). */
+    val canKeepRecoverableBase: Boolean
+        get() = this is RecoverableBase && baseItems.isNotEmpty()
 
     val readableItems: List<T>
         get() = when (this) {
@@ -436,9 +470,22 @@ object UxPreferencesStore {
     private const val MAX_WATCHLIST_TOMBSTONES = MAX_ACTIVE_WATCHLIST_ITEMS
     private const val MAX_FOLLOWED_TOMBSTONES = 500
     const val DEFAULT_MAX_SPEED_TEST_ENTRIES = 50
-    private const val MAX_RECOVERY_COPY_CHARS = 512 * 1024
+    // Bounded recovery copy caps: large enough to round-trip near-limit (500 followed / 5,000 watchlist)
+    // bases without truncating recoverable entries while still bounding malformed blobs (S01).
+    private const val MAX_RECOVERY_BASE_CHARS = 4 * 1024 * 1024
+    private const val MAX_RECOVERY_EDITS_CHARS = 512 * 1024
 
     private val lock = SynchronizedObject()
+
+    fun personalizationRevision(prefs: PreferencesStore): Long = synchronized(lock) {
+        prefs.getLong(UxPreferenceKeys.KEY_PERSONALIZATION_REVISION, 0L)
+    }
+
+    internal fun bumpPersonalizationRevisionLocked(prefs: PreferencesStore, editor: PreferencesEditor): Long {
+        val next = prefs.getLong(UxPreferenceKeys.KEY_PERSONALIZATION_REVISION, 0L) + 1L
+        editor.putLong(UxPreferenceKeys.KEY_PERSONALIZATION_REVISION, next)
+        return next
+    }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -486,6 +533,7 @@ object UxPreferencesStore {
             putBoolean(UxPreferenceKeys.KEY_DOH_ENABLED, norm.dohEnabled)
             putString(UxPreferenceKeys.KEY_DOH_PROVIDER, norm.dohProvider)
             putLong(UxPreferenceKeys.KEY_UX_SETTINGS_UPDATED_AT_MS, norm.updatedAtEpochMs)
+            bumpPersonalizationRevisionLocked(prefs, this)
         }
         norm
     }
@@ -520,8 +568,8 @@ object UxPreferencesStore {
             if (prefs.contains(recoveryBaseKey) || prefs.contains(recoveryEditsKey)) return
             if (rawBase == null && rawEdits == null) return
             prefs.edit(commit = true) {
-                if (rawBase != null) putString(recoveryBaseKey, rawBase.take(MAX_RECOVERY_COPY_CHARS))
-                if (rawEdits != null) putString(recoveryEditsKey, rawEdits.take(MAX_RECOVERY_COPY_CHARS))
+                if (rawBase != null) putString(recoveryBaseKey, rawBase.take(MAX_RECOVERY_BASE_CHARS))
+                if (rawEdits != null) putString(recoveryEditsKey, rawEdits.take(MAX_RECOVERY_EDITS_CHARS))
             }
         }
 
@@ -616,7 +664,13 @@ object UxPreferencesStore {
         fun write(prefs: PreferencesStore, rows: List<T>, commit: Boolean, change: T?) {
             if (commit || change == null || edits.length >= 256 * 1024) {
                 val raw = encode(rows)
-                check(prefs.edit(commit = commit) { putString(key, raw); remove(editsKey) })
+                check(
+                    prefs.edit(commit = commit) {
+                        putString(key, raw)
+                        remove(editsKey)
+                        bumpPersonalizationRevisionLocked(prefs, this)
+                    },
+                )
                 base = raw
                 edits = ""
                 snapshot = null // A restore can contain legacy aliases. Normalize them before the next edit.
@@ -625,7 +679,12 @@ object UxPreferencesStore {
             val raw = base
             val entry = encode(listOf(change)).removeSurrounding("[", "]")
             val log = if (edits.isEmpty()) entry else entry + "," + edits
-            check(prefs.edit { putString(editsKey, log) })
+            check(
+                prefs.edit {
+                    putString(editsKey, log)
+                    bumpPersonalizationRevisionLocked(prefs, this)
+                },
+            )
             edits = log
             snapshot = rows
             writer.launch {
@@ -1075,6 +1134,7 @@ object UxPreferencesStore {
                     putLong(UxPreferenceKeys.KEY_SPEED_TEST_CLEARED, speedTestPayload.first)
                     putString(UxPreferenceKeys.KEY_SPEED_TEST_HISTORY_JSON, speedTestPayload.second)
                 }
+                bumpPersonalizationRevisionLocked(prefs, this)
                 extraWrites?.invoke(this)
             },
         )

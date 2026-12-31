@@ -164,7 +164,8 @@ internal class CompanionStreamHandler(
         headers: Map<String, String>,
         output: OutputStream,
     ) {
-        val segmentId = query["segmentId"]?.trim()?.takeIf { it.isNotEmpty() }
+        val segmentId = (query["segmentId"] ?: query["segment"])?.trim()?.takeIf { it.isNotEmpty() }
+        val requestedRev = query["rev"]?.trim()?.takeIf { it.isNotEmpty() }
         if (path.endsWith("/stream")) {
             val id = path.removePrefix("/api/dvr/recordings/").removeSuffix("/stream").trim('/')
             val partIdx = if (segmentId != null) {
@@ -179,6 +180,7 @@ internal class CompanionStreamHandler(
                 id = id,
                 partIndex = partIdx,
                 segmentId = segmentId,
+                requestedRev = requestedRev,
                 rangeHeader = headers["range"],
                 headOnly = method == "HEAD",
                 output = output,
@@ -207,6 +209,7 @@ internal class CompanionStreamHandler(
             id = id,
             partIndex = partIdx,
             segmentId = segmentId,
+            requestedRev = requestedRev,
             rawRelativePath = rawRelPath,
             alreadyDecoded = fromQueryParam,
             rangeHeader = headers["range"],
@@ -295,6 +298,7 @@ internal class CompanionStreamHandler(
         id: String,
         partIndex: Int,
         segmentId: String?,
+        requestedRev: String?,
         rangeHeader: String?,
         headOnly: Boolean,
         output: OutputStream,
@@ -314,71 +318,80 @@ internal class CompanionStreamHandler(
         val smbConfig = creds.getSmbDvrConfig()
         val rel = rec.smbRelativePath?.takeIf { it.isNotBlank() }
         val nasProbe = if (rel != null) probeLeadingNas(rec, localFiles, smbConfig) else WindowsRecordingStorage.LeadingNasPartResult.Absent
-        // D04: Slot 0 remains reserved whenever the leading NAS part is Present OR Unreachable.
-        val nasSlotReserved = nasProbe is WindowsRecordingStorage.LeadingNasPartResult.Present ||
-            nasProbe is WindowsRecordingStorage.LeadingNasPartResult.Unreachable
+        // D04: Preserve stable slot indices even when the leading NAS part is confirmed ABSENT so
+        // a previously issued `?part=0` URL never silently serves `part1_local`.
+        val stableSlots = WindowsRecordingStorage.resolveStableSegmentSlots(rec, localFiles, nasProbe)
+        val currentRev = WindowsRecordingStorage.computeSegmentManifestRevision(rec, stableSlots)
 
-        if (segmentId != null) {
-            if (segmentId == WindowsRecordingStorage.NAS_LEAD_SEGMENT_ID) {
-                if (rel == null || !nasSlotReserved) {
-                    CompanionHttpCodec.writeErrorJson(json, output, 404, "Recording segment not found")
-                    return
-                }
-                streamNasLeadPart(rec, rel, smbConfig, nasProbe, rangeHeader, headOnly, output)
-                return
-            }
-            val matchedLocalIdx = localFiles.indexOfFirst {
-                WindowsRecordingStorage.localSegmentId(it, localFiles) == segmentId
-            }
-            val targetFile = localFiles.getOrNull(matchedLocalIdx)
-            if (targetFile == null || !targetFile.isFile) {
+        if (requestedRev != null && segmentId == null && requestedRev != currentRev) {
+            CompanionHttpCodec.writeErrorJson(json, output, 409, "Manifest revision mismatch")
+            return
+        }
+
+        if (stableSlots.isEmpty()) {
+            CompanionHttpCodec.writeErrorJson(json, output, 404, "No recorded media available")
+            return
+        }
+
+        val slot = if (segmentId != null) {
+            stableSlots.firstOrNull { it.segmentId == segmentId } ?: run {
                 CompanionHttpCodec.writeErrorJson(json, output, 404, "Recording segment not found")
                 return
             }
-            val effectivePartIdx = if (nasSlotReserved) matchedLocalIdx + 1 else matchedLocalIdx
-            serveLocalStreamTarget(rec, id, targetFile, effectivePartIdx, rangeHeader, headOnly, output)
-            return
-        }
-
-        // Legacy numeric ?part=N addressing: preserve slot 0 for NAS across transient outages!
-        if (nasSlotReserved && partIndex == 0 && rel != null) {
-            streamNasLeadPart(rec, rel, smbConfig, nasProbe, rangeHeader, headOnly, output)
-            return
-        }
-
-        if (localFiles.isNotEmpty()) {
-            val localIdx = if (nasSlotReserved) partIndex - 1 else partIndex
-            val targetFile = localFiles.getOrNull(localIdx)
-            if (targetFile == null || !targetFile.isFile) {
+        } else {
+            stableSlots.firstOrNull { it.slotIndex == partIndex } ?: run {
                 CompanionHttpCodec.writeErrorJson(json, output, 404, "Recording part not found")
                 return
             }
-            serveLocalStreamTarget(rec, id, targetFile, partIndex, rangeHeader, headOnly, output)
-            return
         }
 
-        if (rel != null) {
+        if (slot.storage == "nas") {
+            val smbRel = slot.smbRelativePath ?: run {
+                CompanionHttpCodec.writeErrorJson(json, output, 404, "Recording segment not found")
+                return
+            }
             if (!smbConfig.isConfigured) {
                 CompanionHttpCodec.writeErrorJson(json, output, 404, "SMB NAS storage is not configured")
-                return
-            }
-            if (partIndex != 0) {
-                CompanionHttpCodec.writeErrorJson(json, output, 404, "Recording part not found")
                 return
             }
             if (!rec.matchesSmbConfig(smbConfig)) {
                 CompanionHttpCodec.writeErrorJson(json, output, 409, "Recording belongs to a different or unverified NAS share")
                 return
             }
-            if (nasProbe is WindowsRecordingStorage.LeadingNasPartResult.Absent) {
-                CompanionHttpCodec.writeErrorJson(json, output, 404, "Recording part not found")
-                return
+            when (slot.status) {
+                WindowsRecordingStorage.RecordingSegmentStatus.ABSENT -> {
+                    CompanionHttpCodec.writeErrorJson(json, output, 404, "Recording segment not found")
+                    return
+                }
+                WindowsRecordingStorage.RecordingSegmentStatus.UNREACHABLE -> {
+                    writeServiceUnavailableJson(output, "NAS storage temporarily unavailable")
+                    return
+                }
+                WindowsRecordingStorage.RecordingSegmentStatus.PRESENT -> {
+                    streamNasLeadPart(rec, smbRel, smbConfig, nasProbe, rangeHeader, headOnly, output)
+                    return
+                }
             }
-            streamNasLeadPart(rec, rel, smbConfig, nasProbe, rangeHeader, headOnly, output)
-            return
         }
 
-        CompanionHttpCodec.writeErrorJson(json, output, 404, "No recorded media available")
+        val targetFile = slot.localFile
+        if (targetFile == null || !targetFile.isFile) {
+            CompanionHttpCodec.writeErrorJson(json, output, 404, "Recording part not found")
+            return
+        }
+        val rewriteSegmentId = if (segmentId != null) slot.segmentId else null
+        val rewriteManifestRev = if (segmentId != null) currentRev else null
+        serveLocalStreamTarget(
+            rec = rec,
+            id = id,
+            targetFile = targetFile,
+            partIndex = slot.slotIndex,
+            segmentId = rewriteSegmentId,
+            manifestRevision = rewriteManifestRev,
+            rangeHeader = rangeHeader,
+            headOnly = headOnly,
+            output = output,
+        )
     }
 
     private fun serveLocalStreamTarget(
@@ -386,6 +399,8 @@ internal class CompanionStreamHandler(
         id: String,
         targetFile: File,
         partIndex: Int,
+        segmentId: String? = null,
+        manifestRevision: String? = null,
         rangeHeader: String?,
         headOnly: Boolean,
         output: OutputStream,
@@ -402,6 +417,8 @@ internal class CompanionStreamHandler(
                 currentPlaylistDirRel = "",
                 recordingId = id,
                 partIndex = partIndex,
+                segmentId = segmentId,
+                manifestRevision = manifestRevision,
                 rangeHeader = rangeHeader,
                 headOnly = headOnly,
                 output = output,
@@ -415,6 +432,7 @@ internal class CompanionStreamHandler(
         id: String,
         partIndex: Int,
         segmentId: String?,
+        requestedRev: String?,
         rawRelativePath: String,
         alreadyDecoded: Boolean,
         rangeHeader: String?,
@@ -438,30 +456,25 @@ internal class CompanionStreamHandler(
         } else {
             WindowsRecordingStorage.LeadingNasPartResult.Absent
         }
-        // D-24 / D04: Part indexes count a leading NAS slot (even while Unreachable); NAS parts are single files without HLS siblings.
-        val nasSlotReserved = nasProbe is WindowsRecordingStorage.LeadingNasPartResult.Present ||
-            nasProbe is WindowsRecordingStorage.LeadingNasPartResult.Unreachable
-        val effectivePartIndex: Int
-        val targetFile: File?
-        if (segmentId != null) {
-            if (segmentId == WindowsRecordingStorage.NAS_LEAD_SEGMENT_ID) {
-                CompanionHttpCodec.writeErrorJson(json, output, 404, "No recorded media available")
-                return
-            }
-            val matchedLocalIdx = localFiles.indexOfFirst {
-                WindowsRecordingStorage.localSegmentId(it, localFiles) == segmentId
-            }
-            targetFile = localFiles.getOrNull(matchedLocalIdx)
-            effectivePartIndex = if (nasSlotReserved) matchedLocalIdx + 1 else matchedLocalIdx
-        } else {
-            val localIndex = if (nasSlotReserved) partIndex - 1 else partIndex
-            targetFile = localFiles.getOrNull(localIndex)
-            effectivePartIndex = partIndex
+        // D-24 / D04: Preserve slot 0 for any leading NAS slot (Present, Unreachable, or Absent);
+        // NAS parts are single files without HLS siblings.
+        val stableSlots = WindowsRecordingStorage.resolveStableSegmentSlots(rec, localFiles, nasProbe)
+        val currentRev = WindowsRecordingStorage.computeSegmentManifestRevision(rec, stableSlots)
+        if (requestedRev != null && segmentId == null && requestedRev != currentRev) {
+            CompanionHttpCodec.writeErrorJson(json, output, 409, "Manifest revision mismatch")
+            return
         }
+        val matchedSlot = if (segmentId != null) {
+            stableSlots.firstOrNull { it.segmentId == segmentId }
+        } else {
+            stableSlots.firstOrNull { it.slotIndex == partIndex }
+        }
+        val targetFile = matchedSlot?.takeIf { it.storage == "local" }?.localFile
         if (targetFile == null || !targetFile.isFile) {
             CompanionHttpCodec.writeErrorJson(json, output, 404, "No recorded media available")
             return
         }
+        val effectivePartIndex = matchedSlot.slotIndex
         val baseDir = WindowsRecordingStorage.resolveOwnedMediaBaseDir(rec, targetFile, paths, prefs)
         if (baseDir == null) {
             CompanionHttpCodec.writeErrorJson(json, output, 403, "Sibling media access is forbidden for single-file recordings")
@@ -491,6 +504,8 @@ internal class CompanionStreamHandler(
                 currentPlaylistDirRel = subDirRel,
                 recordingId = id,
                 partIndex = effectivePartIndex,
+                segmentId = if (segmentId != null) matchedSlot.segmentId else null,
+                manifestRevision = if (segmentId != null) currentRev else null,
                 rangeHeader = rangeHeader,
                 headOnly = headOnly,
                 output = output,
@@ -506,6 +521,8 @@ internal class CompanionStreamHandler(
         currentPlaylistDirRel: String,
         recordingId: String,
         partIndex: Int,
+        segmentId: String? = null,
+        manifestRevision: String? = null,
         rangeHeader: String?,
         headOnly: Boolean,
         output: OutputStream,
@@ -521,6 +538,8 @@ internal class CompanionStreamHandler(
             recordingId = recordingId,
             partIndex = partIndex,
             allowLoopback = allowLoopback,
+            segmentId = segmentId,
+            manifestRevision = manifestRevision,
         )
         val bytes = rewritten.toByteArray(Charsets.UTF_8)
         val range = CompanionHttpCodec.parseByteRange(rangeHeader, bytes.size.toLong())
@@ -736,6 +755,8 @@ internal class CompanionStreamHandler(
             recordingId: String,
             partIndex: Int,
             allowLoopback: Boolean = false,
+            segmentId: String? = null,
+            manifestRevision: String? = null,
         ): String {
             val encodedId = java.net.URLEncoder.encode(recordingId, Charsets.UTF_8).replace("+", "%20")
             val baseCanonical = runCatching { baseDir.canonicalFile }.getOrNull() ?: baseDir.absoluteFile
@@ -749,6 +770,8 @@ internal class CompanionStreamHandler(
                     encodedId = encodedId,
                     partIndex = partIndex,
                     allowLoopback = allowLoopback,
+                    segmentId = segmentId,
+                    manifestRevision = manifestRevision,
                 )
             }
         }
@@ -794,6 +817,8 @@ internal class CompanionStreamHandler(
             encodedId: String,
             partIndex: Int,
             allowLoopback: Boolean,
+            segmentId: String? = null,
+            manifestRevision: String? = null,
         ): String? {
             val trimmed = rawUri.trim()
             if (trimmed.isEmpty() || trimmed.any { it.code < 0x20 || it == '\u007F' }) return null
@@ -813,6 +838,15 @@ internal class CompanionStreamHandler(
             ) ?: return null
             val encodedPath = canonicalRel.split('/').joinToString("/") { seg ->
                 java.net.URLEncoder.encode(seg, Charsets.UTF_8).replace("+", "%20")
+            }
+            val cleanSeg = segmentId?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanSeg != null) {
+                val encodedSeg = java.net.URLEncoder.encode(cleanSeg, Charsets.UTF_8).replace("+", "%20")
+                val revQuery = manifestRevision?.trim()?.takeIf { it.isNotEmpty() }?.let { rev ->
+                    val encodedRev = java.net.URLEncoder.encode(rev, Charsets.UTF_8).replace("+", "%20")
+                    "&rev=$encodedRev"
+                }.orEmpty()
+                return "/api/dvr/recordings/$encodedId/stream/$encodedPath?segment=$encodedSeg$revQuery"
             }
             return "/api/dvr/recordings/$encodedId/stream/$encodedPath?part=$partIndex"
         }

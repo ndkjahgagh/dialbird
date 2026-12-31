@@ -18,6 +18,7 @@ import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.SeekableRangeMs
 import com.dialbird.app.player.api.SlotErrorEvent
+import com.dialbird.app.player.api.SlotLeaseState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.StreamCapacity
@@ -174,6 +175,7 @@ class AndroidMedia3PlaybackEngine(
     private val lastRequests = LinkedHashMap<Int, ResolvedPlaybackRequest>()
     private val decoderOverrides = LinkedHashMap<Int, VideoDecoderMode?>()
     private val cachedDiagnostics = LinkedHashMap<Int, StreamDiagnosticsSnapshot>()
+    private val tuneTimings = LinkedHashMap<Int, TuneTimingBreakdown>()
     private val tracksDirty = HashSet<Int>()
     private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
 
@@ -204,6 +206,7 @@ class AndroidMedia3PlaybackEngine(
         override fun onSlotRemoved(slotIndex: Int) {
             synchronized(stateLock) {
                 cachedDiagnostics.remove(slotIndex)
+                tuneTimings.remove(slotIndex)
                 tracksDirty.remove(slotIndex)
             }
             _slots.update { it - slotIndex }
@@ -219,11 +222,15 @@ class AndroidMedia3PlaybackEngine(
             listeners.forEach { it.onPlaybackActivityChanged() }
         }
         pool.onVideoFormatChanged = { slotIdx, w, h, fps, fpsFloat, dar ->
+            if (w > 0 && h > 0) {
+                recordTuneTimingStage(slotIdx, firstKeyframe = true, firstDecoded = true)
+            }
             val hdrFmt = pool.getSlot(slotIdx)?.player?.videoFormat?.let { IptvPlayerPool.detectHdrFormat(it) } ?: "SDR"
             refreshSlotState(slotIdx)
             listeners.forEach { it.onVideoFormatChanged(slotIdx, w, h, fps, fpsFloat, dar, hdrFmt) }
         }
         pool.onFirstVideoFrame = { slotIdx, url ->
+            recordTuneTimingStage(slotIdx, firstRendered = true)
             listeners.forEach { it.onFirstVideoFrame(slotIdx, url) }
         }
         pool.onVideoStall = { index, channelId ->
@@ -234,6 +241,14 @@ class AndroidMedia3PlaybackEngine(
             listeners.forEach { it.onPlayWhenReadyChanged(slotIdx, playWhenReady) }
         }
         pool.onPlaybackStateChanged = { slotIdx, state ->
+            val managed = pool.getSlot(slotIdx)
+            if (state == Player.STATE_READY) {
+                recordTuneTimingStage(slotIdx, headers = true, firstPacket = true, firstKeyframe = true, firstDecoded = true)
+            } else if (state == Player.STATE_BUFFERING && managed != null &&
+                (managed.mediaBytes.get() > 0L || managed.player.bufferedPosition > 0L)
+            ) {
+                recordTuneTimingStage(slotIdx, headers = true, firstPacket = true)
+            }
             refreshSlotState(slotIdx)
             val mapped = toSlotPlaybackStatus(state, hasError = pool.getSlot(slotIdx)?.player?.playerError != null)
             listeners.forEach { it.onPlaybackStatusChanged(slotIdx, mapped) }
@@ -340,6 +355,7 @@ class AndroidMedia3PlaybackEngine(
             lastRequests.clear()
             decoderOverrides.clear()
             cachedDiagnostics.clear()
+            tuneTimings.clear()
             tracksDirty.clear()
         }
         _slots.value = emptyMap()
@@ -487,6 +503,7 @@ class AndroidMedia3PlaybackEngine(
             lastRequests.remove(slotId)
             decoderOverrides.remove(slotId)
             cachedDiagnostics.remove(slotId)
+            tuneTimings.remove(slotId)
             tracksDirty.remove(slotId)
             token = lifecycleCoordinator.beginReleaseSlot(slotId)
         }
@@ -509,6 +526,7 @@ class AndroidMedia3PlaybackEngine(
             lastRequests.clear()
             decoderOverrides.clear()
             cachedDiagnostics.clear()
+            tuneTimings.clear()
             tracksDirty.clear()
             token = lifecycleCoordinator.beginReleaseAll()
         }
@@ -638,10 +656,69 @@ class AndroidMedia3PlaybackEngine(
         )
     }
 
+    private fun beginTuneTiming(slotId: Int, nowMs: Long = System.currentTimeMillis()) {
+        synchronized(stateLock) {
+            tuneTimings[slotId] = TuneTimingBreakdown(requestStartMs = nowMs)
+        }
+    }
+
+    private fun recordTuneTimingStage(
+        slotId: Int,
+        headers: Boolean = false,
+        firstPacket: Boolean = false,
+        firstKeyframe: Boolean = false,
+        firstDecoded: Boolean = false,
+        firstRendered: Boolean = false,
+    ) {
+        val nowMs = System.currentTimeMillis()
+        synchronized(stateLock) {
+            val cur = tuneTimings[slotId] ?: return
+            var next = cur
+            if (headers && next.responseHeadersMs == null) {
+                next = next.copy(responseHeadersMs = nowMs)
+            }
+            if (firstPacket && next.firstPacketMs == null) {
+                if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
+                next = next.copy(firstPacketMs = nowMs)
+            }
+            if (firstKeyframe && next.firstKeyframeMs == null) {
+                if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
+                if (next.firstPacketMs == null) next = next.copy(firstPacketMs = nowMs)
+                next = next.copy(firstKeyframeMs = nowMs)
+            }
+            if (firstDecoded && next.firstDecodedFrameMs == null) {
+                if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
+                if (next.firstPacketMs == null) next = next.copy(firstPacketMs = nowMs)
+                if (next.firstKeyframeMs == null) next = next.copy(firstKeyframeMs = nowMs)
+                next = next.copy(firstDecodedFrameMs = nowMs)
+            }
+            if (firstRendered && next.firstRenderedFrameMs == null) {
+                if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
+                if (next.firstPacketMs == null) next = next.copy(firstPacketMs = nowMs)
+                if (next.firstKeyframeMs == null) next = next.copy(firstKeyframeMs = nowMs)
+                if (next.firstDecodedFrameMs == null) next = next.copy(firstDecodedFrameMs = nowMs)
+                next = next.copy(firstRenderedFrameMs = nowMs)
+            }
+            if (next !== cur) tuneTimings[slotId] = next
+        }
+    }
+
     private fun refreshSlotState(slotId: Int) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post { refreshSlotState(slotId) }
             return
+        }
+        val managed = pool.getSlot(slotId)
+        if (managed != null) {
+            if (managed.mediaBytes.get() > 0L || managed.player.bufferedPosition > 0L) {
+                recordTuneTimingStage(slotId, headers = true, firstPacket = true)
+            }
+            if (managed.videoWidth > 0 && managed.videoHeight > 0) {
+                recordTuneTimingStage(slotId, firstKeyframe = true, firstDecoded = true)
+            }
+            if (managed.firstFrameRendered) {
+                recordTuneTimingStage(slotId, firstRendered = true)
+            }
         }
         val next = buildStateFromPool(slotId) ?: return
         _slots.update { it + (slotId to next) }
@@ -668,6 +745,7 @@ class AndroidMedia3PlaybackEngine(
     ) : PlayerSlotHandle {
 
         override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
+            beginTuneTiming(slotId)
             val openToken = synchronized(stateLock) {
                 lifecycleCoordinator.beginOpen(slotId)
             }
@@ -1003,6 +1081,21 @@ class AndroidMedia3PlaybackEngine(
         override fun ownsCapacityLease(): Boolean {
             val slot = pool.getSlot(slotId) ?: return false
             return slot.lastPlaybackRequest?.quota == null || StreamCapacity.device.owns(slot)
+        }
+
+        override fun capacityLeaseState(): SlotLeaseState {
+            val slot = pool.getSlot(slotId)
+            val req = slot?.lastPlaybackRequest ?: synchronized(stateLock) { lastRequests[slotId] }
+            if (req?.quota == null) return SlotLeaseState.UNMETERED
+            return if (slot != null && StreamCapacity.device.owns(slot)) {
+                SlotLeaseState.HELD
+            } else {
+                SlotLeaseState.LOST
+            }
+        }
+
+        override fun tuneTimingBreakdown(): TuneTimingBreakdown? = synchronized(stateLock) {
+            tuneTimings[slotId]
         }
 
         override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot {

@@ -5,6 +5,12 @@ import com.dialbird.app.data.db.LocalMediaEditionEntity
 import com.dialbird.app.data.db.LocalMediaProgressEntity
 import com.dialbird.app.data.db.LocalMediaRootEntity
 import com.dialbird.app.data.db.LocalMediaTrackEntity
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /** Access scope granted by the user for a local media root (G01). */
 enum class LocalRootScope {
@@ -95,16 +101,73 @@ data class LocalMediaScanProgress(
     val isCanceled: Boolean = false,
     val completed: Boolean = false,
     val errorMessage: String? = null,
+    val volumeMismatch: Boolean = false,
 )
 
-/** Hydrated playable local edition joined with its root, ordered parts, tracks, and profile progress. */
+/** Hydrated playable local edition joined with its root, ordered parts, tracks, profile progress, and external IDs. */
 data class LocalMediaEditionWithDetails(
     val root: LocalMediaRootEntity,
     val edition: LocalMediaEditionEntity,
     val parts: List<LocalMediaAssetEntity>,
     val tracks: List<LocalMediaTrackEntity>,
     val progress: LocalMediaProgressEntity?,
+    val externalIds: Map<String, String> = emptyMap(),
 )
+
+private val localMediaExternalIdJson = Json { ignoreUnknownKeys = true; isLenient = true }
+
+/**
+ * Deterministically encodes external metadata IDs (e.g. `imdb`, `tmdb`, `tvdb`) into a canonical
+ * JSON object string for [LocalMediaEditionEntity.externalIdsJson], or `""` when empty (G02).
+ */
+fun encodeExternalIdsJson(externalIds: Map<String, String>): String {
+    if (externalIds.isEmpty()) return ""
+    val normalized = LinkedHashMap<String, String>()
+    for ((rawKey, rawVal) in externalIds.entries.sortedBy { it.key.trim().lowercase() }) {
+        val key = rawKey.trim().lowercase()
+        val trimmedVal = rawVal.trim()
+        if (key.isEmpty() || trimmedVal.isEmpty()) continue
+        normalized[key] = if (key == "imdb") trimmedVal.lowercase() else trimmedVal
+    }
+    if (normalized.isEmpty()) return ""
+    return buildJsonObject {
+        for ((k, v) in normalized) {
+            put(k, v)
+        }
+    }.toString()
+}
+
+/**
+ * Decodes [LocalMediaEditionEntity.externalIdsJson] into a normalized map of provider key to ID value (G02).
+ * Returns an empty map for blank, empty-object, or malformed JSON values.
+ */
+fun decodeExternalIdsJson(raw: String): Map<String, String> {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || trimmed == "{}") return emptyMap()
+    val obj = runCatching { localMediaExternalIdJson.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
+        ?: return emptyMap()
+    if (obj.isEmpty()) return emptyMap()
+    val out = LinkedHashMap<String, String>(obj.size)
+    for ((rawKey, elem) in obj.entries.sortedBy { it.key.trim().lowercase() }) {
+        val prim = elem as? JsonPrimitive ?: continue
+        if (prim is JsonNull) continue
+        val key = rawKey.trim().lowercase()
+        val value = prim.content.trim()
+        if (key.isEmpty() || value.isEmpty()) continue
+        out[key] = if (key == "imdb") value.lowercase() else value
+    }
+    return out
+}
+
+/**
+ * Returns true when both [storedVolumeId] and [probedVolumeId] are non-blank and identify
+ * different volumes (case-insensitive comparison after trimming) (G01).
+ */
+internal fun isVolumeMismatch(storedVolumeId: String, probedVolumeId: String): Boolean {
+    val stored = storedVolumeId.trim()
+    val probed = probedVolumeId.trim()
+    return stored.isNotEmpty() && probed.isNotEmpty() && !probed.equals(stored, ignoreCase = true)
+}
 
 /** Validated, read-only local playback open request ready for platform players. */
 data class LocalMediaOpenRequest(

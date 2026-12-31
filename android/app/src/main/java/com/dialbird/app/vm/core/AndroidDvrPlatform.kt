@@ -75,6 +75,29 @@ class AndroidDvrPlatform(
         )
     }
 
+    override suspend fun retimeAutoDvrRecording(
+        recordingId: String,
+        newStartMs: Long,
+        newEndMs: Long,
+        newTitle: String,
+        programUid: String,
+    ): Boolean {
+        val mode = if (isAppForegroundProvider()) {
+            RecordingStartMode.FOREGROUND
+        } else {
+            RecordingStartMode.BACKGROUND
+        }
+        return RecordingScheduler.retimeScheduledRecording(
+            context = app,
+            recordingId = recordingId,
+            newStartMs = newStartMs,
+            newEndMs = newEndMs,
+            newTitle = newTitle,
+            programUid = programUid,
+            startMode = mode,
+        )
+    }
+
     override fun stopRecordingService(recordingId: String) {
         // Android 8+ rejects startService() when the app is in the background; signal the active
         // in-process RecordingService directly and only fall back to stopService() when safe.

@@ -106,20 +106,18 @@ class LocalMediaScanner(
         }
 
         // G01 USB / removable-drive swap protection: never substitute an unrelated drive on the same path/letter.
-        if (initialRoot.volumeId.isNotBlank() &&
-            probe.volumeId.isNotBlank() &&
-            probe.volumeId != initialRoot.volumeId
-        ) {
+        if (isVolumeMismatch(initialRoot.volumeId, probe.volumeId)) {
             markRootUnavailableLocked(initialRoot, LocalPermissionStatus.DISCONNECTED)
             return LocalMediaScanProgress(
                 rootId = rootId,
                 isRunning = false,
                 completed = false,
-                errorMessage = "Different volume mounted at ${initialRoot.displayName}; expected ${initialRoot.volumeId}, found ${probe.volumeId}",
+                volumeMismatch = true,
+                errorMessage = "Volume mismatch: different volume mounted at ${initialRoot.displayName}; expected ${initialRoot.volumeId.trim()}, found ${probe.volumeId.trim()}",
             ).also(onProgress)
         }
 
-        val effectiveVolumeId = initialRoot.volumeId.ifBlank { probe.volumeId }
+        val effectiveVolumeId = initialRoot.volumeId.trim().ifBlank { probe.volumeId.trim() }
         val activeRoot = initialRoot.copy(
             permissionStatus = LocalMediaRootEntity.STATUS_GRANTED,
             volumeId = effectiveVolumeId,
@@ -829,7 +827,12 @@ class LocalMediaScanner(
         }
         if (videos.isEmpty()) return emptyList<LocalMediaEditionEntity>() to emptyMap()
 
-        val resolvedEditions = LocalMultipartResolver.resolveDirectoryEditions(videos)
+        val videosById = videos.associateBy { it.assetId }
+        val sanitizedVideos = videos.map { video ->
+            val stripped = LocalMediaExternalIdParser.stripExternalIdTokensFromFileName(video.fileName)
+            if (stripped == video.fileName) video else video.copy(fileName = stripped)
+        }
+        val resolvedEditions = LocalMultipartResolver.resolveDirectoryEditions(sanitizedVideos)
         val builtEditions = ArrayList<LocalMediaEditionEntity>(resolvedEditions.size)
         val editionIdByVideoAssetId = HashMap<String, String>(videos.size)
 
@@ -837,6 +840,8 @@ class LocalMediaScanner(
             val partIds = resolved.orderedParts.map { it.assetId }
             val assigned = state.assignEditionId(partIds)
             val prevEdition = state.existingEditionsById[assigned]
+            val originalParts = partIds.mapNotNull { videosById[it] }
+            val externalIds = LocalMediaExternalIdParser.extractExternalIdsForParts(originalParts)
             val entity = LocalMediaEditionEntity(
                 editionId = assigned,
                 rootId = state.root.rootId,
@@ -849,6 +854,7 @@ class LocalMediaScanner(
                 matchConfidence = resolved.matchConfidence,
                 availabilityStatus = resolved.availabilityStatus,
                 updatedAtEpochMs = now,
+                externalIdsJson = encodeExternalIdsJson(externalIds),
             )
             builtEditions.add(entity)
             for (pid in partIds) {
@@ -1034,5 +1040,182 @@ class LocalMediaScanner(
     companion object {
         const val DEFAULT_BATCH_SIZE: Int = 64
         private const val MAX_BATCH_SIZE: Int = 256
+    }
+}
+
+/**
+ * Pure-Kotlin parser and stripper for standard media-library external ID tags
+ * (`{imdb-tt...}`, `[imdb-tt...]`, `[imdbid-tt...]`, `(imdb-tt...)`, `{tmdb-...}`, `[tmdb-...]`,
+ * `[tmdbid-...]`, `{tvdb-...}`, `[tvdb-...]`, `[tvdbid-...]`) in filenames and immediate parent
+ * directory names (G02).
+ */
+object LocalMediaExternalIdParser {
+    private val EXTERNAL_ID_TOKEN_RE = Regex(
+        """(?:\{\s*(imdb(?:id)?|tmdb(?:id)?|tvdb(?:id)?)\s*[-=:]\s*([A-Za-z0-9]+)\s*\}|\[\s*(imdb(?:id)?|tmdb(?:id)?|tvdb(?:id)?)\s*[-=:]\s*([A-Za-z0-9]+)\s*\]|\(\s*(imdb(?:id)?|tmdb(?:id)?|tvdb(?:id)?)\s*[-=:]\s*([A-Za-z0-9]+)\s*\))""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val IMDB_VALUE_RE = Regex("""^tt\d+$""", RegexOption.IGNORE_CASE)
+    private val NUMERIC_ID_RE = Regex("""^[1-9]\d*$""")
+    private val MULTI_SPACE_RE = Regex("""\s+""")
+    private val REPEATED_DASH_RE = Regex("""\s*-\s+-\s*""")
+
+    /** Parses valid external ID tags from a single filename or directory segment. */
+    fun parseTagsFromSegment(segment: String): Map<String, String> {
+        if (segment.isBlank()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (match in EXTERNAL_ID_TOKEN_RE.findAll(segment)) {
+            val pair = extractValidKeyValue(match) ?: continue
+            out[pair.first] = pair.second
+        }
+        return out
+    }
+
+    /**
+     * Extracts external IDs from both the immediate parent directory name (derived from [relativePath],
+     * or [fallbackAccessRef] for single-file opens when [relativePath] has no directory component)
+     * and [fileName]. Filename tags override parent-directory tags for the same provider key.
+     */
+    fun extractExternalIds(
+        fileName: String,
+        relativePath: String = "",
+        fallbackAccessRef: String = "",
+    ): Map<String, String> {
+        val merged = LinkedHashMap<String, String>()
+        val parentDirName = immediateParentDirName(relativePath = relativePath, fallbackAccessRef = fallbackAccessRef)
+        if (parentDirName.isNotEmpty()) {
+            merged.putAll(parseTagsFromSegment(parentDirName))
+        }
+        merged.putAll(parseTagsFromSegment(fileName))
+        if (merged.isEmpty()) return emptyMap()
+        return merged.entries
+            .sortedBy { it.key }
+            .associate { it.key to it.value }
+    }
+
+    /** Extracts and merges external IDs across all ordered video parts belonging to one edition. */
+    fun extractExternalIdsForParts(parts: List<LocalMediaAssetEntity>): Map<String, String> {
+        if (parts.isEmpty()) return emptyMap()
+        val merged = LinkedHashMap<String, String>()
+        val firstParent = immediateParentDirName(relativePath = parts.first().relativePath)
+        if (firstParent.isNotEmpty()) {
+            merged.putAll(parseTagsFromSegment(firstParent))
+        }
+        // Apply filename tags from parts (earlier part wins on duplicate provider key, while overriding parent folder).
+        val fromFilenames = LinkedHashMap<String, String>()
+        for (part in parts) {
+            for ((k, v) in parseTagsFromSegment(part.fileName)) {
+                if (k !in fromFilenames) fromFilenames[k] = v
+            }
+        }
+        merged.putAll(fromFilenames)
+        if (merged.isEmpty()) return emptyMap()
+        return merged.entries
+            .sortedBy { it.key }
+            .associate { it.key to it.value }
+    }
+
+    /**
+     * Removes valid external-ID tokens from [fileName] (preserving its file extension) so display title,
+     * release year, cut label, and multipart suffixes parse cleanly without trailing tag artifacts.
+     */
+    fun stripExternalIdTokensFromFileName(fileName: String): String {
+        val trimmed = fileName.trim()
+        if (trimmed.isEmpty()) return fileName
+        val ext = LocalMediaPathUtils.extensionOf(trimmed)
+        val stem = LocalMediaPathUtils.stemOf(trimmed).ifBlank { trimmed }
+
+        val validRanges = ArrayList<IntRange>()
+        for (match in EXTERNAL_ID_TOKEN_RE.findAll(stem)) {
+            if (extractValidKeyValue(match) != null) {
+                validRanges.add(match.range)
+            }
+        }
+        if (validRanges.isEmpty()) return fileName
+
+        val sb = StringBuilder(stem.length)
+        var cursor = 0
+        for (range in validRanges) {
+            if (range.first > cursor) {
+                sb.append(stem, cursor, range.first)
+            }
+            sb.append(' ')
+            cursor = range.last + 1
+        }
+        if (cursor < stem.length) {
+            sb.append(stem, cursor, stem.length)
+        }
+
+        val cleanedStem = sb.toString()
+            .replace(MULTI_SPACE_RE, " ")
+            .replace(REPEATED_DASH_RE, " - ")
+            .trim()
+            .trimStart(' ', '-', '_', '.')
+            .trimEnd(' ', '-', '_', '.')
+            .trim()
+        if (cleanedStem.isEmpty()) return fileName
+        return if (ext.isNotEmpty()) "$cleanedStem.$ext" else cleanedStem
+    }
+
+    private fun extractValidKeyValue(match: MatchResult): Pair<String, String>? {
+        val (rawKey, rawVal) = when {
+            match.groupValues[1].isNotEmpty() -> match.groupValues[1] to match.groupValues[2]
+            match.groupValues[3].isNotEmpty() -> match.groupValues[3] to match.groupValues[4]
+            match.groupValues[5].isNotEmpty() -> match.groupValues[5] to match.groupValues[6]
+            else -> return null
+        }
+        val provider = when (rawKey.lowercase()) {
+            "imdb", "imdbid" -> "imdb"
+            "tmdb", "tmdbid" -> "tmdb"
+            "tvdb", "tvdbid" -> "tvdb"
+            else -> return null
+        }
+        val value = when (provider) {
+            "imdb" -> rawVal.lowercase().takeIf { IMDB_VALUE_RE.matches(it) }
+            "tmdb", "tvdb" -> rawVal.takeIf { NUMERIC_ID_RE.matches(it) }
+            else -> null
+        } ?: return null
+        return provider to value
+    }
+
+    private fun immediateParentDirName(
+        relativePath: String,
+        fallbackAccessRef: String = "",
+    ): String {
+        val relParent = LocalMediaPathUtils.parentDirectoryOf(relativePath)
+        if (relParent.isNotEmpty()) {
+            return LocalMediaPathUtils.fileNameOf(relParent)
+        }
+        if (fallbackAccessRef.isBlank()) return ""
+        val cleanedRef = fallbackAccessRef
+            .trim()
+            .substringBefore('?')
+            .substringBefore('#')
+            .let { raw -> if ("://" in raw) raw.substringAfter("://") else raw }
+            .let(::safeDecodePercentAscii)
+        val refParent = LocalMediaPathUtils.parentDirectoryOf(cleanedRef)
+        return if (refParent.isNotEmpty()) LocalMediaPathUtils.fileNameOf(refParent) else ""
+    }
+
+    private fun safeDecodePercentAscii(raw: String): String {
+        if ('%' !in raw) return raw
+        val sb = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            if (raw[i] == '%' && i + 2 < raw.length) {
+                val hi = raw[i + 1].digitToIntOrNull(16)
+                val lo = raw[i + 2].digitToIntOrNull(16)
+                if (hi != null && lo != null) {
+                    val code = (hi shl 4) or lo
+                    if (code in 0x20..0x7E) {
+                        sb.append(code.toChar())
+                        i += 3
+                        continue
+                    }
+                }
+            }
+            sb.append(raw[i])
+            i++
+        }
+        return sb.toString()
     }
 }

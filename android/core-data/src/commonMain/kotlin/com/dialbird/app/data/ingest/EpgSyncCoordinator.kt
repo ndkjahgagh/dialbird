@@ -6,6 +6,7 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelGuideAliasRow
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramCoverageRow
+import com.dialbird.app.data.db.EpgProgramDepthRow
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
@@ -52,6 +53,8 @@ internal data class FeedCoverageMetrics(
     val programCount: Int,
     val fingerprint: String,
     val bodyDigest: String,
+    val stationDigest: String = "",
+    val stationIds: List<String> = emptyList(),
 )
 
 /**
@@ -94,12 +97,16 @@ internal class IncomingCoverageAccumulator(
         val tenths = (hours * 10.0).roundToLong()
         val fp = "$stations:$programCountInWindow:$tenths"
         val digest = "${xorHash.toULong().toString(16)}:${sumHash.toULong().toString(16)}:$totalProgramCount"
+        val sortedStations = perStationClampedSec.keys.sorted()
+        val stationDigest = GuideCoverageGuard.computeStationDigest(sortedStations)
         return FeedCoverageMetrics(
             distinctStations = stations,
             stationHours = hours,
             programCount = programCountInWindow,
             fingerprint = fp,
             bodyDigest = digest,
+            stationDigest = stationDigest,
+            stationIds = sortedStations.take(GuideCoverageGuard.MAX_TRACKED_STATION_IDS),
         )
     }
 
@@ -131,6 +138,7 @@ internal object GuideCoverageGuard {
     const val MIN_BASELINE_STATIONS: Int = 10
     const val MIN_BASELINE_STATION_HOURS: Double = 24.0
     const val HELD_CONFIRMATION_MIN_AGE_MS: Long = 6L * 3_600_000L
+    const val MAX_TRACKED_STATION_IDS: Int = 256
 
     sealed class Decision {
         data object Accept : Decision()
@@ -166,12 +174,15 @@ internal object GuideCoverageGuard {
         }
         val stations = perStationClampedSec.size
         val tenths = (hours * 10.0).roundToLong()
+        val sortedStations = perStationClampedSec.keys.sorted()
         return FeedCoverageMetrics(
             distinctStations = stations,
             stationHours = hours,
             programCount = countInWindow,
             fingerprint = "$stations:$countInWindow:$tenths",
             bodyDigest = "",
+            stationDigest = computeStationDigest(sortedStations),
+            stationIds = sortedStations.take(MAX_TRACKED_STATION_IDS),
         )
     }
 
@@ -206,6 +217,51 @@ internal object GuideCoverageGuard {
         return stationContraction || horizonContraction
     }
 
+    @OptIn(ExperimentalEncodingApi::class)
+    fun computeStationDigest(sortedDistinctStations: Collection<String>): String {
+        if (sortedDistinctStations.isEmpty()) return ""
+        val hashingSink = HashingSink.sha256(blackholeSink())
+        hashingSink.buffer().use { sink ->
+            sink.writeUtf8("t01-stations-v1")
+            sink.writeByte(0)
+            for (id in sortedDistinctStations) {
+                sink.writeUtf8(id)
+                sink.writeByte(0)
+            }
+            sink.flush()
+        }
+        return Base64.encode(hashingSink.hash.toByteArray())
+    }
+
+    /**
+     * T01: Requires non-empty tracked station identity and >= 50% station-set overlap between the
+     * newly proposed reduction and the previously held candidate so disjoint partial feeds (e.g.
+     * `news1` followed by `news2`) can never confirm each other.
+     */
+    fun hasMaterialStationOverlap(
+        held: FeedGuideBaseline,
+        incoming: FeedCoverageMetrics,
+    ): Boolean {
+        if (held.heldCandidateStations <= 0 || incoming.distinctStations <= 0) return false
+        val prevIds = held.heldCandidateStationIds
+        val currIds = incoming.stationIds
+        if (prevIds.isEmpty() || currIds.isEmpty()) return false
+        if (held.heldCandidateStationDigest.isNotBlank() &&
+            incoming.stationDigest.isNotBlank() &&
+            held.heldCandidateStationDigest == incoming.stationDigest
+        ) {
+            return true
+        }
+        val prevSet = prevIds.toHashSet()
+        val currBounded = if (currIds.size > MAX_TRACKED_STATION_IDS) currIds.take(MAX_TRACKED_STATION_IDS) else currIds
+        var overlapCount = 0
+        for (id in currBounded) {
+            if (id in prevSet) overlapCount++
+        }
+        val denom = maxOf(prevIds.size, currBounded.size)
+        return denom > 0 && overlapCount * 2 >= denom
+    }
+
     fun isCompatibleHeldConfirmation(
         held: FeedGuideBaseline,
         incoming: FeedCoverageMetrics,
@@ -213,6 +269,8 @@ internal object GuideCoverageGuard {
         nowMs: Long,
     ): Boolean {
         if (!held.isHeld || held.heldCandidateFingerprint.isBlank()) return false
+        if (held.heldCandidateStations > 0 && held.heldCandidateStationIds.isEmpty()) return false
+        if (!hasMaterialStationOverlap(held, incoming)) return false
         val ageElapsed = nowMs >= held.heldAtEpochMs && (nowMs - held.heldAtEpochMs) >= HELD_CONFIRMATION_MIN_AGE_MS
         val stationTol = maxOf(1, (held.heldCandidateStations * 0.10).toInt())
         val stationMatch = abs(incoming.distinctStations - held.heldCandidateStations) <= stationTol
@@ -305,6 +363,88 @@ internal object GuideCoverageGuard {
  * (`P3-1`, `P3-2`).
  */
 internal object EpgSyncCoordinator {
+
+    private const val GUIDE_SEAM_TOLERANCE_SEC: Long = 60L
+    private const val GUIDE_24H_HORIZON_SEC: Long = 86_400L
+    private const val GUIDE_7D_HORIZON_SEC: Long = 7L * 86_400L
+    private const val SINGLE_BLOCK_MIN_DURATION_SEC: Long = 12L * 3_600L
+
+    /**
+     * Pure schedule-depth, single-block, and inferred-end classifier for Live Dispatcharr diagnostics.
+     * Separates raw import row counts from on-now availability, immediate successor presence
+     * (bridging <= 60s broadcast seams like Ch 35/313 without excusing 2h holes like Ch 181),
+     * 24h continuous coverage, single-block placeholder stations, and inferred stop counts.
+     */
+    internal fun computeGuideDepthMetrics(
+        rows: List<EpgProgramDepthRow>,
+        nowEpochSec: Long,
+    ): GuideDepthMetrics {
+        if (rows.isEmpty()) return GuideDepthMetrics()
+        val windowEndSec = nowEpochSec + GUIDE_7D_HORIZON_SEC
+        val horizon24hSec = nowEpochSec + GUIDE_24H_HORIZON_SEC
+        val byStation = HashMap<String, MutableList<EpgProgramDepthRow>>()
+        var inferredEndCount = 0
+        for (row in rows) {
+            val station = row.tvgIdLower.trim()
+            if (station.isEmpty() || row.endEpochSec <= row.startEpochSec) continue
+            if (row.endEpochSec <= nowEpochSec || row.startEpochSec >= windowEndSec) continue
+            if (row.isEndTimeInferred) inferredEndCount++
+            byStation.getOrPut(station) { ArrayList(4) }.add(row)
+        }
+        var onNowCount = 0
+        var hasImmediateNextCount = 0
+        var continuous24hCount = 0
+        var singleBlockStationCount = 0
+        for (stationRows in byStation.values) {
+            val sorted = if (stationRows.size > 1) {
+                stationRows.sortedWith(compareBy<EpgProgramDepthRow> { it.startEpochSec }.thenBy { it.endEpochSec })
+            } else {
+                stationRows
+            }
+            val onNowRows = sorted.filter { it.startEpochSec <= nowEpochSec && nowEpochSec < it.endEpochSec }
+            if (onNowRows.isNotEmpty()) {
+                onNowCount++
+                val hasImmediateNext = onNowRows.any { cur ->
+                    val tEnd = cur.endEpochSec
+                    val minNextStart = tEnd - GUIDE_SEAM_TOLERANCE_SEC
+                    val maxNextStart = tEnd + GUIDE_SEAM_TOLERANCE_SEC
+                    sorted.any { next ->
+                        next !== cur &&
+                            next.startEpochSec > cur.startEpochSec &&
+                            next.endEpochSec > tEnd &&
+                            next.startEpochSec in minNextStart..maxNextStart
+                    }
+                }
+                if (hasImmediateNext) hasImmediateNextCount++
+            }
+            var coveredUntil = Long.MIN_VALUE
+            for (row in sorted) {
+                if (coveredUntil == Long.MIN_VALUE) {
+                    if (row.startEpochSec <= nowEpochSec && row.endEpochSec > nowEpochSec) {
+                        coveredUntil = row.endEpochSec
+                    }
+                } else if (row.startEpochSec <= coveredUntil + GUIDE_SEAM_TOLERANCE_SEC) {
+                    if (row.endEpochSec > coveredUntil) coveredUntil = row.endEpochSec
+                } else {
+                    break
+                }
+                if (coveredUntil >= horizon24hSec) break
+            }
+            if (coveredUntil >= horizon24hSec) continuous24hCount++
+
+            val isSingleBlock = sorted.size == 1 ||
+                sorted.all { (it.endEpochSec - it.startEpochSec) >= SINGLE_BLOCK_MIN_DURATION_SEC } ||
+                onNowRows.any { (it.endEpochSec - it.startEpochSec) >= SINGLE_BLOCK_MIN_DURATION_SEC }
+            if (isSingleBlock) singleBlockStationCount++
+        }
+        return GuideDepthMetrics(
+            onNowCount = onNowCount,
+            hasImmediateNextCount = hasImmediateNextCount,
+            continuous24hCount = continuous24hCount,
+            singleBlockStationCount = singleBlockStationCount,
+            inferredEndCount = inferredEndCount,
+        )
+    }
 
     private fun isXmltvLimitExceeded(t: Throwable): Boolean {
         var cur: Throwable? = t
@@ -569,6 +709,8 @@ internal object EpgSyncCoordinator {
                         candidateBodyDigest = incomingMetrics.bodyDigest,
                         feedUrl = "",
                         reason = decision.reason,
+                        candidateStationDigest = incomingMetrics.stationDigest,
+                        candidateStationIds = incomingMetrics.stationIds,
                         nowMs = nowEpochMs,
                     )
                     return EpgSyncOutcome(
@@ -595,6 +737,7 @@ internal object EpgSyncCoordinator {
                     fingerprint = incomingMetrics.fingerprint,
                     mappingSignature = mappingSignature,
                     windowHours = futureHours,
+                    stationDigest = incomingMetrics.stationDigest,
                     nowMs = nowEpochMs,
                 )
                 EpgSyncOutcome(
@@ -979,6 +1122,8 @@ internal object EpgSyncCoordinator {
                         candidateBodyDigest = heldCandidate.metrics.bodyDigest,
                         feedUrl = heldCandidate.feedUrl,
                         reason = heldCandidate.decision.reason,
+                        candidateStationDigest = heldCandidate.metrics.stationDigest,
+                        candidateStationIds = heldCandidate.metrics.stationIds,
                         nowMs = nowEpochMs,
                     )
                     throw GuideFeedHeldErrorException(guideShrankMessage())
@@ -1044,6 +1189,7 @@ internal object EpgSyncCoordinator {
                         fingerprint = metrics.fingerprint,
                         mappingSignature = mappingSignature,
                         windowHours = futureHours,
+                        stationDigest = metrics.stationDigest,
                         nowMs = nowEpochMs,
                     )
                 }
