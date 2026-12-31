@@ -18,7 +18,9 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -456,8 +458,11 @@ class ReminderController(
         deliveryAccessJob = scope.launch(ioDispatcher) {
             deliveryAccessMutex.withLock {
                 for (reminder in ui.value.reminders) {
+                    currentCoroutineContext().ensureActive()
                     val id = reminder.reminderId
-                    if (!allowsDelivery(reminder)) {
+                    val allowed = allowsDelivery(reminder)
+                    currentCoroutineContext().ensureActive()
+                    if (!allowed) {
                         withdrawDelivery(id)
                         continue
                     }
@@ -470,6 +475,7 @@ class ReminderController(
                         throw failure
                     }
                     // Access can change while the system authorization sheet is open.
+                    currentCoroutineContext().ensureActive()
                     if (!allowsDelivery(reminder)) withdrawDelivery(id)
                 }
             }
@@ -477,35 +483,40 @@ class ReminderController(
     }
 
     private suspend fun allowsDelivery(reminder: ReminderEntity): Boolean {
-        if (reminder.fired || !hasActiveFollow(reminder) || !visibleChannel(reminder)) return false
-        val st = ui.value
-        if (st.isProfileSelectionRequired) return false
-        val profile = st.activeProfile
-        val alarmParentRules = alarms.parentRules()
-        val baseParent = if (alarmParentRules.enabled) alarmParentRules else st.parent
-        val externalRules = ParentalGate.forExternalLauncher(
-            ParentalGate.effectiveRules(baseParent, profile),
-        )
-        val channel = host.enabledChannel(reminder.channelId) ?: store.channelById(reminder.channelId)
-        if (channel?.visibility == "hidden") return false
-        val customGroup = if (channel != null) {
-            st.channelPrefs[reminder.channelId]?.customGroup ?: store.customGroupFor(reminder.channelId)
-        } else {
-            null
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            if (reminder.fired || !hasActiveFollow(reminder) || !visibleChannel(reminder)) return false
+            val st = ui.value
+            if (st.isProfileSelectionRequired) return false
+            val profile = st.activeProfile
+            val alarmParentRules = alarms.parentRules()
+            val baseParent = if (alarmParentRules.enabled) alarmParentRules else st.parent
+            val externalRules = ParentalGate.forExternalLauncher(
+                ParentalGate.effectiveRules(baseParent, profile),
+            )
+            val channel = host.enabledChannel(reminder.channelId) ?: store.channelById(reminder.channelId)
+            if (channel?.visibility == "hidden") return false
+            val customGroup = if (channel != null) {
+                st.channelPrefs[reminder.channelId]?.customGroup ?: store.customGroupFor(reminder.channelId)
+            } else {
+                null
+            }
+            if (externalRules.restricted && reminder.channelId.isNotBlank()) {
+                if (channel == null) return false
+                if (!ParentalGate.allowsChannel(channel, externalRules, customGroup)) return false
+            }
+            val channelAllowed = host.allowsChannelId(reminder.channelId) ||
+                (channel != null && host.allowsStoredChannel(channel, customGroup))
+            if (!channelAllowed) return false
+            if (ReminderProgrammePolicy.needsRating(reminder, externalRules) &&
+                !host.allowsProgramme(reminder, externalRules)
+            ) {
+                return false
+            }
+            if (ui.value.activeProfile == profile) return true
+            // Active profile changed mid-evaluation: re-evaluate against the new profile
+            // rather than falsely classifying a permitted reminder as denied.
         }
-        if (externalRules.restricted && reminder.channelId.isNotBlank()) {
-            if (channel == null) return false
-            if (!ParentalGate.allowsChannel(channel, externalRules, customGroup)) return false
-        }
-        val channelAllowed = host.allowsChannelId(reminder.channelId) ||
-            (channel != null && host.allowsStoredChannel(channel, customGroup))
-        if (!channelAllowed) return false
-        if (ReminderProgrammePolicy.needsRating(reminder, externalRules) &&
-            !host.allowsProgramme(reminder, externalRules)
-        ) {
-            return false
-        }
-        return ui.value.activeProfile == profile
     }
 
     private fun withdrawDelivery(reminderId: String) {

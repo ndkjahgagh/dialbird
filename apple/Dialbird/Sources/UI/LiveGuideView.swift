@@ -188,6 +188,53 @@ struct LiveGuideView: View {
             castBusy: st.cast.isConnectingOrConnected
         )
 
+        let scaffold = guideContentScaffold(
+            state: st,
+            query: query,
+            displayed: displayed,
+            eligibleLiveNow: eligibleLiveNow,
+            eligiblePrograms: eligiblePrograms,
+            currentInspection: currentInspection,
+            selectedChannel: selectedChannel,
+            canShowPreview: canShowPreview,
+            previewFocus: previewFocus
+        )
+        let withFocus = applyGuideFocusObservers(
+            scaffold,
+            state: st,
+            filterKey: filterKey,
+            displayedCount: displayed.count,
+            canShowPreview: canShowPreview,
+            dwellKey: dwellKey
+        )
+        let withLifecycle = applyGuideLifecycleTasks(
+            withFocus,
+            state: st,
+            query: query,
+            filterKey: filterKey,
+            searchTaskKey: searchTaskKey,
+            currentInspection: currentInspection
+        )
+        applyGuideSheetsAndAlerts(
+            withLifecycle,
+            state: st,
+            query: query,
+            currentInspection: currentInspection
+        )
+    }
+
+    @ViewBuilder
+    private func guideContentScaffold(
+        state st: MainUiState,
+        query: String,
+        displayed: [ChannelEntity],
+        eligibleLiveNow: [LiveNowSearchHit],
+        eligiblePrograms: [EpgSearchResult],
+        currentInspection: ChannelEntity?,
+        selectedChannel: ChannelEntity?,
+        canShowPreview: Bool,
+        previewFocus: String?
+    ) -> some View {
         DialbirdHeaderLayout(reserved: guideRowHeight + 128) {
             guideToolbar(st, query: query, displayedCount: displayed.count)
 
@@ -243,300 +290,330 @@ struct LiveGuideView: View {
                 Color.clear.onChange(of: bounds.size.width, initial: true) { _, width in paneWidth = width }
             }
         }
-        .onChange(of: focusedChannelId) { previous, fid in
-            guard let fid else { return }
-            previewFocusChanged(to: fid)
-            let curSt = model.currentState
-            guard let ch = cachedChannel(fid) else { return }
-            if previous != nil, let request = replayReturn(curSt), fid != request.target.channelId {
-                cancelReplayReturn()
-            }
-            focusRestoreTask?.cancel()
-            lastChannelFocusRestoreId = fid
-            lastFocusRestoreKey = nil
-            if curSt.isTvDevice || (curSt.previewInGuide && curSt.autoPreviewInGuide) {
-                let nowSec = Int64(Date().timeIntervalSince1970)
-                let curProg = AppleModelBuilders.shared.nowAndNextProgram(state: curSt, channelId: ch.channelId, nowSec: nowSec).current
-                inspectedSearchKey = nil
-                inspectedChannel = ch
-                inspectedProgram = curProg
-            }
+    }
+
+    private func applyGuideFocusObservers<Content: View>(
+        _ content: Content,
+        state st: MainUiState,
+        filterKey: AppleGuideChannelListKey,
+        displayedCount: Int,
+        canShowPreview: Bool,
+        dwellKey: ApplePreviewDwellKey
+    ) -> some View {
+        let previewWatchKey: String? = st.guidePreviewChannelId.map {
+            "\($0)|\(canShowPreview)|\(displayedCount)|\(filterKey.query)|\(st.activeSection.name)|\(st.tvGuideFavoritesOnly)|\(st.tvGuideReplaysOnly)|\(st.selectedBucket ?? "")"
         }
-        .onChange(of: focusedProgramKey) { previous, pKey in
-            guard let pKey else { return }
-            let curSt = model.currentState
-            if previous != nil, let request = replayReturn(curSt), request.target != pKey {
-                cancelReplayReturn()
-            }
-            focusRestoreTask?.cancel()
-            previewFocusChanged(to: pKey.channelId)
-            if pKey.programStartEpochSec == AppleGuideProgramFocusKey.emptyRow {
-                inspectedSearchKey = nil
-                inspectedChannel = cachedChannel(pKey.channelId)
-                inspectedProgram = nil
+        return content
+            .onChange(of: focusedChannelId) { previous, fid in
+                guard let fid else { return }
+                previewFocusChanged(to: fid)
+                let curSt = model.currentState
+                guard let ch = cachedChannel(fid) else { return }
+                if previous != nil, let request = replayReturn(curSt), fid != request.target.channelId {
+                    cancelReplayReturn()
+                }
+                focusRestoreTask?.cancel()
+                lastChannelFocusRestoreId = fid
                 lastFocusRestoreKey = nil
-                lastChannelFocusRestoreId = pKey.channelId
-                // Keep focusAnchorSec so the next scheduled row stays at the same time.
-                return
+                if curSt.isTvDevice || (curSt.previewInGuide && curSt.autoPreviewInGuide) {
+                    let nowSec = Int64(Date().timeIntervalSince1970)
+                    let curProg = AppleModelBuilders.shared.nowAndNextProgram(state: curSt, channelId: ch.channelId, nowSec: nowSec).current
+                    inspectedSearchKey = nil
+                    inspectedChannel = ch
+                    inspectedProgram = curProg
+                }
             }
-            let geometry = activeGridGeometry
-            let nowSec = Int64(Date().timeIntervalSince1970)
-            let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: curSt.useDeviceLocalTimezone, manualId: curSt.manualTimezoneId)
-            let wStart = geometry.windowStart(nowSec: nowSec, offsetSteps: gridOffset(nowSec: nowSec, geometry: geometry, timeZone: tz), timeZone: tz)
-            let wEnd = wStart + geometry.windowDurationSeconds
-            let progList = windowPrograms[pKey.channelId]
-                ?? AppleModelBuilders.shared.programsInWindowForChannel(
-                    state: curSt, channelId: pKey.channelId, windowStartSec: wStart, windowEndSec: wEnd
-                )
-            if curSt.isTvDevice {
-                let move = Self.anchoredFocus(
-                    pKey, previous: pKey == lastFocusRestoreKey ? nil : previous, anchorSec: focusAnchorSec,
-                    programs: progList,
-                    windowStart: wStart,
-                    geometry: geometry
-                )
-                focusAnchorSec = move.anchorSec
-                if let redirect = move.redirect {
-                    focusedProgramKey = redirect
+            .onChange(of: focusedProgramKey) { previous, pKey in
+                guard let pKey else { return }
+                let curSt = model.currentState
+                if previous != nil, let request = replayReturn(curSt), request.target != pKey {
+                    cancelReplayReturn()
+                }
+                focusRestoreTask?.cancel()
+                previewFocusChanged(to: pKey.channelId)
+                if pKey.programStartEpochSec == AppleGuideProgramFocusKey.emptyRow {
+                    inspectedSearchKey = nil
+                    inspectedChannel = cachedChannel(pKey.channelId)
+                    inspectedProgram = nil
+                    lastFocusRestoreKey = nil
+                    lastChannelFocusRestoreId = pKey.channelId
+                    // Keep focusAnchorSec so the next scheduled row stays at the same time.
                     return
                 }
-            }
-            lastFocusRestoreKey = pKey
-            lastChannelFocusRestoreId = pKey.channelId
-            guard let ch = cachedChannel(pKey.channelId) else { return }
-            inspectedSearchKey = nil
-            inspectedChannel = ch
-            inspectedProgram = progList.first { $0.startEpochSec == pKey.programStartEpochSec }
-        }
-        .onChange(of: isSearchFieldFocused) { _, editing in
-            if editing { cancelReplayReturn() }
-        }
-        .task(id: dwellKey) {
-            guard let targetId = dwellKey.targetChannelId,
-                  dwellKey.previewEnabled,
-                  dwellKey.autoPreviewEnabled,
-                  !dwellKey.singlePlayerOpen,
-                  !dwellKey.castBusy,
-                  targetId != manuallyStoppedPreviewId,
-                  targetId != model.currentState.guidePreviewChannelId,
-                  let ch = cachedChannel(targetId) else {
-                return
-            }
-            do {
-                try await Task.sleep(nanoseconds: 750_000_000)
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else { return }
-            let cur = model.currentState
-            guard canShowInlinePreview(for: cur),
-                  cur.autoPreviewInGuide,
-                  !cur.singlePlayer.isSinglePlayerOpen,
-                  !showCompactInspector,
-                  !showChannelOptions,
-                  !showKeypadSheet,
-                  !showSavedSearchesSheet,
-                  !showProviderHealthSheet,
-                  (focusedProgramKey?.channelId ?? focusedChannelId) == ch.channelId,
-                  manuallyStoppedPreviewId != ch.channelId,
-                  cur.guidePreviewChannelId != ch.channelId else {
-                return
-            }
-            let nowSec = Int64(Date().timeIntervalSince1970)
-            inspectedSearchKey = nil
-            inspectedChannel = ch
-            if focusedProgramKey == nil {
-                inspectedProgram = AppleModelBuilders.shared.nowAndNextProgram(state: cur, channelId: ch.channelId, nowSec: nowSec).current
-            }
-            requestedPreviewId = ch.channelId
-            model.store.previewChannelInGuide(channel: ch)
-        }
-        .task(id: st.guidePreviewChannelId.map { "\($0)|\(canShowPreview)|\(displayed.count)|\(filterKey.query)|\(st.activeSection.name)|\(st.tvGuideFavoritesOnly)|\(st.tvGuideReplaysOnly)|\(st.selectedBucket ?? "")" }) {
-            if let prevId = model.currentState.guidePreviewChannelId,
-               (!canShowPreview || cachedChannel(prevId) == nil) {
-                model.store.stopGuidePreview()
-            }
-        }
-        .onChange(of: showKeypadSheet) { _, open in
-            if open { model.store.stopGuidePreview() }
-        }
-        .onChange(of: showChannelOptions) { wasOpen, open in
-            if open {
-                model.store.stopGuidePreview()
-            } else if wasOpen {
-                scheduleGuideFocusRestore()
-            }
-        }
-        .onChange(of: showCompactInspector) { wasOpen, open in
-            if open,
-               let prevId = model.currentState.guidePreviewChannelId,
-               inspectedChannel?.channelId != prevId {
-                model.store.stopGuidePreview()
-            } else if wasOpen && !open {
-                scheduleGuideFocusRestore()
-            }
-        }
-        .task(id: scenePhase) {
-            guard scenePhase == .active else { return }
-            while !Task.isCancelled {
-                let now = Int64(Date().timeIntervalSince1970)
-                guideNowSec = now
-                try? await Task.sleep(nanoseconds: UInt64(60 - now % 60) * 1_000_000_000)
-            }
-        }
-        .onChange(of: st.isMutationRestricted) { _, restricted in
-            if restricted {
-                showChannelOptions = false
-                showSavedSearchesSheet = false
-                showHiddenChannelsSheet = false
-                activeSavedSearch = nil
-            }
-        }
-        .onChange(of: st.activeProfile.id) { _, _ in
-            pendingQuery = nil
-            recordingResult = nil
-            pendingInferredEndRecording = nil
-            focusRestoreTask?.cancel()
-            cancelReplayReturn()
-            windowPrograms = [:]
-            loadedGridWindowKey = ""
-            lastFocusRestoreKey = nil
-            lastChannelFocusRestoreId = nil
-            inspectedChannel = nil
-            inspectedProgram = nil
-            inspectedSearchKey = nil
-            showCompactInspector = false
-            activeSavedSearch = nil
-            showSavedSearchesSheet = false
-            showProviderHealthSheet = false
-            showChannelOptions = false
-            showHiddenChannelsSheet = false
-        }
-        .onDisappear {
-            focusRestoreTask?.cancel()
-            if !model.currentState.singlePlayer.isSinglePlayerOpen { model.guideWindowStartSec = nil }
-            model.store.stopGuidePreview()
-        }
-        .onChange(of: st.directorySearchQuery) { _, storedQuery in
-            if pendingQuery == storedQuery { pendingQuery = nil }
-        }
-        .onChange(of: searchTaskKey) { _, _ in
-            if inspectedSearchKey != nil {
+                let geometry = activeGridGeometry
+                let nowSec = Int64(Date().timeIntervalSince1970)
+                let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: curSt.useDeviceLocalTimezone, manualId: curSt.manualTimezoneId)
+                let wStart = geometry.windowStart(nowSec: nowSec, offsetSteps: gridOffset(nowSec: nowSec, geometry: geometry, timeZone: tz), timeZone: tz)
+                let wEnd = wStart + geometry.windowDurationSeconds
+                let progList = windowPrograms[pKey.channelId]
+                    ?? AppleModelBuilders.shared.programsInWindowForChannel(
+                        state: curSt, channelId: pKey.channelId, windowStartSec: wStart, windowEndSec: wEnd
+                    )
+                if curSt.isTvDevice {
+                    let move = Self.anchoredFocus(
+                        pKey, previous: pKey == lastFocusRestoreKey ? nil : previous, anchorSec: focusAnchorSec,
+                        programs: progList,
+                        windowStart: wStart,
+                        geometry: geometry
+                    )
+                    focusAnchorSec = move.anchorSec
+                    if let redirect = move.redirect {
+                        focusedProgramKey = redirect
+                        return
+                    }
+                }
+                lastFocusRestoreKey = pKey
+                lastChannelFocusRestoreId = pKey.channelId
+                guard let ch = cachedChannel(pKey.channelId) else { return }
                 inspectedSearchKey = nil
+                inspectedChannel = ch
+                inspectedProgram = progList.first { $0.startEpochSec == pKey.programStartEpochSec }
+            }
+            .onChange(of: isSearchFieldFocused) { _, editing in
+                if editing { cancelReplayReturn() }
+            }
+            .task(id: dwellKey) {
+                guard let targetId = dwellKey.targetChannelId,
+                      dwellKey.previewEnabled,
+                      dwellKey.autoPreviewEnabled,
+                      !dwellKey.singlePlayerOpen,
+                      !dwellKey.castBusy,
+                      targetId != manuallyStoppedPreviewId,
+                      targetId != model.currentState.guidePreviewChannelId,
+                      let ch = cachedChannel(targetId) else {
+                    return
+                }
+                do {
+                    try await Task.sleep(nanoseconds: 750_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                let cur = model.currentState
+                guard canShowInlinePreview(for: cur),
+                      cur.autoPreviewInGuide,
+                      !cur.singlePlayer.isSinglePlayerOpen,
+                      !showCompactInspector,
+                      !showChannelOptions,
+                      !showKeypadSheet,
+                      !showSavedSearchesSheet,
+                      !showProviderHealthSheet,
+                      (focusedProgramKey?.channelId ?? focusedChannelId) == ch.channelId,
+                      manuallyStoppedPreviewId != ch.channelId,
+                      cur.guidePreviewChannelId != ch.channelId else {
+                    return
+                }
+                let nowSec = Int64(Date().timeIntervalSince1970)
+                inspectedSearchKey = nil
+                inspectedChannel = ch
+                if focusedProgramKey == nil {
+                    inspectedProgram = AppleModelBuilders.shared.nowAndNextProgram(state: cur, channelId: ch.channelId, nowSec: nowSec).current
+                }
+                requestedPreviewId = ch.channelId
+                model.store.previewChannelInGuide(channel: ch)
+            }
+            .task(id: previewWatchKey) {
+                if let prevId = model.currentState.guidePreviewChannelId,
+                   (!canShowPreview || cachedChannel(prevId) == nil) {
+                    model.store.stopGuidePreview()
+                }
+            }
+            .onChange(of: showKeypadSheet) { _, open in
+                if open { model.store.stopGuidePreview() }
+            }
+            .onChange(of: showChannelOptions) { wasOpen, open in
+                if open {
+                    model.store.stopGuidePreview()
+                } else if wasOpen {
+                    scheduleGuideFocusRestore()
+                }
+            }
+            .onChange(of: showCompactInspector) { wasOpen, open in
+                if open,
+                   let prevId = model.currentState.guidePreviewChannelId,
+                   inspectedChannel?.channelId != prevId {
+                    model.store.stopGuidePreview()
+                } else if wasOpen && !open {
+                    scheduleGuideFocusRestore()
+                }
+            }
+    }
+
+    private func applyGuideLifecycleTasks<Content: View>(
+        _ content: Content,
+        state st: MainUiState,
+        query: String,
+        filterKey: AppleGuideChannelListKey,
+        searchTaskKey: AppleGuideProgramSearchTaskKey,
+        currentInspection: ChannelEntity?
+    ) -> some View {
+        content
+            .task(id: scenePhase) {
+                guard scenePhase == .active else { return }
+                while !Task.isCancelled {
+                    let now = Int64(Date().timeIntervalSince1970)
+                    guideNowSec = now
+                    try? await Task.sleep(nanoseconds: UInt64(60 - now % 60) * 1_000_000_000)
+                }
+            }
+            .onChange(of: st.isMutationRestricted) { _, restricted in
+                if restricted {
+                    showChannelOptions = false
+                    showSavedSearchesSheet = false
+                    showHiddenChannelsSheet = false
+                    activeSavedSearch = nil
+                }
+            }
+            .onChange(of: st.activeProfile.id) { _, _ in
+                pendingQuery = nil
+                recordingResult = nil
+                pendingInferredEndRecording = nil
+                focusRestoreTask?.cancel()
+                cancelReplayReturn()
+                windowPrograms = [:]
+                loadedGridWindowKey = ""
+                lastFocusRestoreKey = nil
+                lastChannelFocusRestoreId = nil
                 inspectedChannel = nil
                 inspectedProgram = nil
+                inspectedSearchKey = nil
                 showCompactInspector = false
+                activeSavedSearch = nil
+                showSavedSearchesSheet = false
+                showProviderHealthSheet = false
                 showChannelOptions = false
+                showHiddenChannelsSheet = false
             }
-        }
-        .task(id: searchTaskKey) {
-            await refreshProgramSearch(taskKey: searchTaskKey, savedSearch: activeSavedSearch)
-        }
-        .sheet(isPresented: $showKeypadSheet) {
-            keypadJumpSheet(st)
-        }
-        .sheet(isPresented: $showSavedSearchesSheet) {
-            savedGuideSearchSheet(st, currentTerm: query.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        .sheet(isPresented: $showProviderHealthSheet) {
-            providerHealthSheet(st)
-        }
-        .sheet(isPresented: $showGroupsSheet) {
-            AppleGroupsSheet().id(st.activeProfile.id)
-        }
-        .sheet(isPresented: $showHiddenChannelsSheet) {
-            AppleHiddenChannelsSheet().id(st.activeProfile.id)
-        }
-        .alert(
-            model.loc("guide_inferred_end_record_title"),
-            isPresented: Binding(
-                get: { pendingInferredEndRecording != nil },
-                set: { if !$0 { pendingInferredEndRecording = nil } }
-            ),
-            presenting: pendingInferredEndRecording
-        ) { pending in
-            Button(model.loc("guide_inferred_end_record_extra_pad_btn")) {
-                let extraPad = max(st.dvrPostPaddingMin, 30)
-                pendingInferredEndRecording = nil
-                scheduleGuideRecording(
-                    channel: pending.channel,
-                    program: pending.program,
-                    state: model.currentState,
-                    canDispatcharr: pending.canDispatcharr,
-                    postPaddingOverride: extraPad
-                )
+            .onDisappear {
+                focusRestoreTask?.cancel()
+                if !model.currentState.singlePlayer.isSinglePlayerOpen { model.guideWindowStartSec = nil }
+                model.store.stopGuidePreview()
             }
-            Button(model.loc("guide_inferred_end_record_default_btn")) {
-                pendingInferredEndRecording = nil
-                scheduleGuideRecording(
-                    channel: pending.channel,
-                    program: pending.program,
-                    state: model.currentState,
-                    canDispatcharr: pending.canDispatcharr,
-                    postPaddingOverride: nil
-                )
+            .onChange(of: st.directorySearchQuery) { _, storedQuery in
+                if pendingQuery == storedQuery { pendingQuery = nil }
             }
-            Button(model.loc("common_cancel"), role: .cancel) {
-                pendingInferredEndRecording = nil
-            }
-        } message: { pending in
-            Text(model.loc("guide_inferred_end_record_body", pending.program.title))
-        }
-        .task(id: filterKey) {
-            let snapshotBox = UncheckedSendable(value: st)
-            let q = filterKey.query
-            let ftsIds = (query == st.directorySearchQuery) ? st.ftsSearchChannelIds : nil
-            let worker = Task.detached(priority: .userInitiated) {
-                () -> UncheckedSendable<(channels: [ChannelEntity], index: [String: Int])> in
-                let channels = Self.computeFilteredChannels(snapshotBox.value, query: q, ftsIds: ftsIds)
-                return UncheckedSendable(value: (channels: channels, index: Self.channelIndex(channels)))
-            }
-            let computedBox = await withTaskCancellationHandler {
-                await worker.value
-            } onCancel: {
-                worker.cancel()
-            }
-            if !Task.isCancelled {
-                cachedChannels = computedBox.value.channels
-                cachedChannelIndex = computedBox.value.index
-                lastFilterKey = filterKey
-                channelListRevision &+= 1
-                hasComputedChannels = true
-            }
-        }
-        .onChange(of: currentInspection == nil) { _, isEmpty in
-            if isEmpty {
-                showCompactInspector = false
-                showChannelOptions = false
-            }
-        }
-        .onChange(of: st.isMutationRestricted) { _, restricted in
-            if restricted {
-                showChannelOptions = false
-            }
-        }
-        .sheet(isPresented: $showCompactInspector) {
-            if let ch = currentInspection {
-                NavigationStack {
-                    inspectorPane(channel: ch, state: st, selectedProgram: inspectedProgram)
-                        .navigationTitle(model.store.resolveDisplayChannelTitle(channel: ch, state: st))
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button(model.loc("common_close")) { showCompactInspector = false }
-                            }
-                        }
+            .onChange(of: searchTaskKey) { _, _ in
+                if inspectedSearchKey != nil {
+                    inspectedSearchKey = nil
+                    inspectedChannel = nil
+                    inspectedProgram = nil
+                    showCompactInspector = false
+                    showChannelOptions = false
                 }
-            } else {
-                Color.clear.onAppear { showCompactInspector = false }
             }
-        }
-        .sheet(isPresented: $showChannelOptions) {
-            if !st.isMutationRestricted, let ch = currentInspection {
-                channelOptionsSheet(channel: ch, state: st)
-            } else {
-                Color.clear.onAppear { showChannelOptions = false }
+            .task(id: searchTaskKey) {
+                await refreshProgramSearch(taskKey: searchTaskKey, savedSearch: activeSavedSearch)
             }
-        }
+            .task(id: filterKey) {
+                let snapshotBox = UncheckedSendable(value: st)
+                let q = filterKey.query
+                let ftsIds = (query == st.directorySearchQuery) ? st.ftsSearchChannelIds : nil
+                let worker = Task.detached(priority: .userInitiated) {
+                    () -> UncheckedSendable<(channels: [ChannelEntity], index: [String: Int])> in
+                    let channels = Self.computeFilteredChannels(snapshotBox.value, query: q, ftsIds: ftsIds)
+                    return UncheckedSendable(value: (channels: channels, index: Self.channelIndex(channels)))
+                }
+                let computedBox = await withTaskCancellationHandler {
+                    await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                if !Task.isCancelled {
+                    cachedChannels = computedBox.value.channels
+                    cachedChannelIndex = computedBox.value.index
+                    lastFilterKey = filterKey
+                    channelListRevision &+= 1
+                    hasComputedChannels = true
+                }
+            }
+            .onChange(of: currentInspection == nil) { _, isEmpty in
+                if isEmpty {
+                    showCompactInspector = false
+                    showChannelOptions = false
+                }
+            }
+    }
+
+    private func applyGuideSheetsAndAlerts<Content: View>(
+        _ content: Content,
+        state st: MainUiState,
+        query: String,
+        currentInspection: ChannelEntity?
+    ) -> some View {
+        let inferredEndBinding = Binding<Bool>(
+            get: { pendingInferredEndRecording != nil },
+            set: { if !$0 { pendingInferredEndRecording = nil } }
+        )
+        return content
+            .sheet(isPresented: $showKeypadSheet) {
+                keypadJumpSheet(st)
+            }
+            .sheet(isPresented: $showSavedSearchesSheet) {
+                savedGuideSearchSheet(st, currentTerm: query.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            .sheet(isPresented: $showProviderHealthSheet) {
+                providerHealthSheet(st)
+            }
+            .sheet(isPresented: $showGroupsSheet) {
+                AppleGroupsSheet().id(st.activeProfile.id)
+            }
+            .sheet(isPresented: $showHiddenChannelsSheet) {
+                AppleHiddenChannelsSheet().id(st.activeProfile.id)
+            }
+            .sheet(isPresented: $showCompactInspector) {
+                if let ch = currentInspection {
+                    NavigationStack {
+                        inspectorPane(channel: ch, state: st, selectedProgram: inspectedProgram)
+                            .navigationTitle(model.store.resolveDisplayChannelTitle(channel: ch, state: st))
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button(model.loc("common_close")) { showCompactInspector = false }
+                                }
+                            }
+                    }
+                } else {
+                    Color.clear.onAppear { showCompactInspector = false }
+                }
+            }
+            .sheet(isPresented: $showChannelOptions) {
+                if !st.isMutationRestricted, let ch = currentInspection {
+                    channelOptionsSheet(channel: ch, state: st)
+                } else {
+                    Color.clear.onAppear { showChannelOptions = false }
+                }
+            }
+            .alert(
+                model.loc("guide_inferred_end_record_title"),
+                isPresented: inferredEndBinding,
+                presenting: pendingInferredEndRecording
+            ) { pending in
+                Button(model.loc("guide_inferred_end_record_extra_pad_btn")) {
+                    let extraPad: Int32 = max(st.dvrPostPaddingMin, 30)
+                    pendingInferredEndRecording = nil
+                    scheduleGuideRecording(
+                        channel: pending.channel,
+                        program: pending.program,
+                        state: model.currentState,
+                        canDispatcharr: pending.canDispatcharr,
+                        postPaddingOverride: extraPad
+                    )
+                }
+                Button(model.loc("guide_inferred_end_record_default_btn")) {
+                    pendingInferredEndRecording = nil
+                    scheduleGuideRecording(
+                        channel: pending.channel,
+                        program: pending.program,
+                        state: model.currentState,
+                        canDispatcharr: pending.canDispatcharr,
+                        postPaddingOverride: nil
+                    )
+                }
+                Button(model.loc("common_cancel"), role: .cancel) {
+                    pendingInferredEndRecording = nil
+                }
+            } message: { pending in
+                Text(model.loc("guide_inferred_end_record_body", pending.program.title))
+            }
     }
 
     @ViewBuilder
