@@ -209,6 +209,16 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         installAudioSessionObservers()
     }
 
+    // KT-93147: Override NSObject.description in pure Swift on subclasses of abstract Kotlin classes
+    // so Foundation/XCTest/logging string interpolation never enters -[KotlinBase description].
+    override var description: String {
+        "ApplePlaybackEngine"
+    }
+
+    override var debugDescription: String {
+        description
+    }
+
     deinit {
         if let audioInterruptionObserver {
             NotificationCenter.default.removeObserver(audioInterruptionObserver)
@@ -1338,6 +1348,16 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     // by returning Swift's weak `engine` through `ownerEngine` while passing `nil` to `super.init`.
     override var ownerEngine: ApplePlaybackEngineBase? {
         engine
+    }
+
+    // KT-93147: Override NSObject.description in pure Swift on subclasses of abstract Kotlin classes
+    // so Foundation/XCTest/logging string interpolation never enters -[KotlinBase description].
+    override var description: String {
+        "ApplePlayerSlotHandle(slotId: \(cachedSlotId))"
+    }
+
+    override var debugDescription: String {
+        description
     }
 
     init(slotId: Int32, engine: ApplePlaybackEngine) {

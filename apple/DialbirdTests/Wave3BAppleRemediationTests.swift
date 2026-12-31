@@ -1031,6 +1031,8 @@ final class Wave3BAppleRemediationTests: XCTestCase {
         autoreleasepool {
             let engine = ApplePlaybackEngine()
             let slot = engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle
+            XCTAssertEqual(engine.description, "ApplePlaybackEngine")
+            XCTAssertEqual(slot?.description, "ApplePlayerSlotHandle(slotId: 0)")
             XCTAssertNotNil(slot)
             XCTAssertEqual(slot?.capacityLeaseState(), .unmetered)
             weakEngineExplicit = engine
