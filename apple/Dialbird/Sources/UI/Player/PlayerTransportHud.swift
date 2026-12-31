@@ -16,7 +16,78 @@ enum TimelineScrubGeometry {
     }
 }
 
-/// Shared timeline scrubber reused by `PlayerOverlayView` and `SavedRecordingPlayerSheet` (`A-MOD-2`).
+/// T04: Immutable live/VOD scrubber window derived from backend seekable bounds and confirmed clock.
+struct LiveTimelineBounds: Equatable, Sendable {
+    let minMs: Int64
+    let maxMs: Int64
+    let currentMs: Int64
+    let isLiveWindow: Bool
+
+    var spanMs: Int64 { max(0, maxMs - minMs) }
+    var behindLiveMs: Int64 { max(0, maxMs - currentMs) }
+
+    static func resolve(
+        isLive: Bool,
+        liveRange: SeekableRangeMs?,
+        confirmedPosMs: Int64?,
+        pendingSeekMs: Int64?,
+        fallbackPositionMs: Int64,
+        fallbackDurationMs: Int64
+    ) -> LiveTimelineBounds {
+        if isLive, let range = liveRange, range.isValid {
+            let lo = max(0, range.startMs)
+            let hi = max(lo, range.endMs)
+            let rawPos = pendingSeekMs ?? confirmedPosMs ?? fallbackPositionMs
+            let clamped = min(hi, max(lo, rawPos))
+            return LiveTimelineBounds(minMs: lo, maxMs: hi, currentMs: clamped, isLiveWindow: true)
+        }
+        let dur = max(0, fallbackDurationMs)
+        let rawPos = pendingSeekMs ?? confirmedPosMs ?? fallbackPositionMs
+        let clamped = dur > 0 ? min(dur, max(0, rawPos)) : max(0, rawPos)
+        return LiveTimelineBounds(minMs: 0, maxMs: dur, currentMs: clamped, isLiveWindow: false)
+    }
+}
+
+/// G03 & Live Dispatcharr: Privacy-safe formatter respecting `ConversionEvidence` and `TuneTimingBreakdown`.
+enum ApplePlaybackDiagnosticsFormatter {
+    /// Returns a localization key for confirmed video conversion evidence, or `nil` when `UNKNOWN`
+    /// so unverified/opaque routes never claim "Video converted".
+    static func conversionLabelKey(for evidence: ConversionEvidence?) -> String? {
+        guard let evidence else { return nil }
+        switch evidence {
+        case .serverDeclaredCopy:
+            return "player_diag_conversion_copy"
+        case .serverDeclaredTranscode:
+            return "player_diag_conversion_server_transcode"
+        case .decoderObservedTranscode:
+            return "player_diag_conversion_decoder_transcode"
+        case .unknown:
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    static func observedVideoCodecText(route: PlaybackRouteSummary) -> String? {
+        let observed = route.observedVideoCodec.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !observed.isEmpty { return observed }
+        let confirmed = route.confirmedVideoCodec.trimmingCharacters(in: .whitespacesAndNewlines)
+        return confirmed.isEmpty ? nil : confirmed
+    }
+
+    static func tuneTimingSummary(_ timing: TuneTimingBreakdown?) -> String? {
+        guard let timing, timing.requestStartMs > 0 else { return nil }
+        var parts: [String] = []
+        if let h = timing.headersLatencyMs?.int64Value { parts.append("HDR \(h)ms") }
+        if let p = timing.firstPacketLatencyMs?.int64Value { parts.append("PKT \(p)ms") }
+        if let k = timing.firstKeyframeLatencyMs?.int64Value { parts.append("KEY \(k)ms") }
+        if let d = timing.firstDecodedLatencyMs?.int64Value { parts.append("DEC \(d)ms") }
+        if let r = timing.firstRenderedLatencyMs?.int64Value { parts.append("RND \(r)ms") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+/// Shared timeline scrubber reused by `PlayerOverlayView` and `SavedRecordingPlayerSheet` (`A-MOD-2`, `T04`).
 struct PlayerTimelineScrubber: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
@@ -24,6 +95,8 @@ struct PlayerTimelineScrubber: View {
 
     let currentPosMs: Int64
     let totalDurMs: Int64
+    var minPosMs: Int64 = 0
+    var isLiveWindow: Bool = false
     @Binding var scrubPosMs: Double
     @Binding var isScrubbing: Bool
     let onCommitScrub: () -> Void
@@ -36,29 +109,49 @@ struct PlayerTimelineScrubber: View {
     @State private var tvScrubCommitTask: Task<Void, Never>?
     #endif
 
+    private var effectiveMinMs: Int64 {
+        isLiveWindow ? max(0, minPosMs) : 0
+    }
+
+    private var hasValidRange: Bool {
+        totalDurMs > effectiveMinMs
+    }
+
+    private func leadingLabel(for posMs: Int64) -> String {
+        if isLiveWindow && hasValidRange {
+            let behind = max(0, totalDurMs - posMs)
+            return behind <= 2_000 ? model.loc("common_live") : "-\(DialbirdTimeFormatter.formatDuration(ms: behind))"
+        }
+        return DialbirdTimeFormatter.formatDuration(ms: max(0, posMs))
+    }
+
     var body: some View {
+        let minD = Double(effectiveMinMs)
+        let maxD = Double(totalDurMs)
+        let activePosMs = isScrubbing ? Int64(scrubPosMs) : currentPosMs
         HStack(spacing: 10) {
-            Text(DialbirdTimeFormatter.formatDuration(ms: isScrubbing ? Int64(scrubPosMs) : currentPosMs))
+            Text(leadingLabel(for: activePosMs))
                 .font(DialbirdTheme.font(12, weight: .medium))
                 .foregroundStyle(theme.overlayTextMuted)
-            if totalDurMs > 0 {
+            if hasValidRange {
                 #if !os(tvOS)
                 Slider(
                     value: Binding(
-                        get: { min(Double(totalDurMs), max(0, scrubPosMs)) },
-                        set: { scrubPosMs = min(Double(totalDurMs), max(0, $0)) }
+                        get: { min(maxD, max(minD, scrubPosMs)) },
+                        set: { scrubPosMs = min(maxD, max(minD, $0)) }
                     ),
-                    in: 0...Double(totalDurMs),
+                    in: minD...maxD,
                     onEditingChanged: { editing in
                         if editing { isScrubbing = true } else { onCommitScrub() }
                     }
                 )
                 .accessibilityLabel(model.loc("a11y_playback_timeline_slider"))
-                .accessibilityValue(DialbirdTimeFormatter.formatDuration(ms: isScrubbing ? Int64(scrubPosMs) : currentPosMs))
+                .accessibilityValue(leadingLabel(for: activePosMs))
                 .tint(theme.darkOverlayTheme.accent)
                 #else
-                let displayedMs = isScrubbing ? scrubPosMs : Double(currentPosMs)
-                let fraction = max(0.0, min(1.0, displayedMs / max(1.0, Double(totalDurMs))))
+                let displayedMs = min(maxD, max(minD, isScrubbing ? scrubPosMs : Double(currentPosMs)))
+                let spanD = max(1.0, maxD - minD)
+                let fraction = max(0.0, min(1.0, (displayedMs - minD) / spanD))
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
                         Capsule()
@@ -95,7 +188,7 @@ struct PlayerTimelineScrubber: View {
                 }
                 .accessibilityElement()
                 .accessibilityLabel(model.loc("a11y_playback_timeline_slider"))
-                .accessibilityValue(DialbirdTimeFormatter.formatDuration(ms: Int64(displayedMs)))
+                .accessibilityValue(leadingLabel(for: Int64(displayedMs)))
                 .accessibilityAdjustableAction { direction in
                     switch direction {
                     case .increment: nudgeTvScrub(15_000)
@@ -128,9 +221,9 @@ struct PlayerTimelineScrubber: View {
                     scrubPosMs = Double(currentPosMs)
                 }
                 #endif
-                Text(DialbirdTimeFormatter.formatDuration(ms: totalDurMs))
+                Text(isLiveWindow ? model.loc("common_live") : DialbirdTimeFormatter.formatDuration(ms: totalDurMs))
                     .font(DialbirdTheme.font(12, weight: .medium))
-                    .foregroundStyle(theme.overlayTextMuted)
+                    .foregroundStyle(isLiveWindow ? theme.darkOverlayTheme.liveGreen : theme.overlayTextMuted)
             } else {
                 Spacer()
             }
@@ -139,11 +232,13 @@ struct PlayerTimelineScrubber: View {
 
     #if os(tvOS)
     private func nudgeTvScrub(_ deltaMs: Double) {
+        let minD = Double(effectiveMinMs)
+        let maxD = Double(totalDurMs)
         if !isScrubbing {
-            scrubPosMs = Double(currentPosMs)
+            scrubPosMs = min(maxD, max(minD, Double(currentPosMs)))
             isScrubbing = true
         }
-        scrubPosMs = min(Double(totalDurMs), max(0, scrubPosMs + deltaMs))
+        scrubPosMs = min(maxD, max(minD, scrubPosMs + deltaMs))
         onFocusActivity()
         tvScrubCommitTask?.cancel()
         tvScrubCommitTask = Task { @MainActor in
@@ -203,12 +298,21 @@ struct PlayerStatsOverlayView: View {
             }
             Text("\(snap.videoWidth)x\(snap.videoHeight) @ \(String(format: "%.1f", snap.frameRate))fps · \(snap.decoderMode) · \(friendlyHdr)\(imaxTag)")
                 .font(DialbirdTheme.font(11))
-            if let route, (!route.providerKind.isEmpty || !route.confirmedMethod.isEmpty || !route.requestedMethod.isEmpty) {
-                let methodSummary = route.confirmedMethod.isEmpty ? route.requestedMethod : route.confirmedMethod
+            if let route, (!route.providerKind.isEmpty || !route.confirmedMethod.isEmpty || !route.requestedMethod.isEmpty || !route.serverDeclaredMethod.isEmpty) {
+                let methodSummary: String = {
+                    if !route.confirmedMethod.isEmpty { return route.confirmedMethod }
+                    if !route.serverDeclaredMethod.isEmpty { return route.serverDeclaredMethod }
+                    return route.requestedMethod
+                }()
+                let conversionLabel = ApplePlaybackDiagnosticsFormatter.conversionLabelKey(for: route.conversionEvidence)
+                    .map { model.loc($0) }
+                let observedCodec = ApplePlaybackDiagnosticsFormatter.observedVideoCodecText(route: route)
                 let routeLine = [
                     route.providerKind.isEmpty ? nil : route.providerKind,
                     route.routeTier.name,
                     methodSummary.isEmpty ? nil : methodSummary,
+                    conversionLabel,
+                    observedCodec,
                 ].compactMap { $0 }.joined(separator: " · ")
                 if !routeLine.isEmpty {
                     Text(routeLine)
@@ -216,9 +320,18 @@ struct PlayerStatsOverlayView: View {
                         .foregroundStyle(theme.darkOverlayTheme.accentText)
                 }
             }
-            if let route, !route.conversionReason.isEmpty {
+            if let route, !route.conversionReason.isEmpty, route.conversionEvidence != .unknown {
                 Text(route.conversionReason)
                     .font(DialbirdTheme.font(11))
+                    .foregroundStyle(theme.overlayTextMuted)
+            }
+            let effectiveTuneTiming: TuneTimingBreakdown? = route?.tuneTiming
+                ?? sp?.tuneTiming
+                ?? model.playerSlice.tuneTiming
+                ?? (model.playbackEngine.hasSlot(slotId: 0) ? model.playbackEngine.acquireSlot(slotId: 0).tuneTimingBreakdown() : nil)
+            if let timingText = ApplePlaybackDiagnosticsFormatter.tuneTimingSummary(effectiveTuneTiming) {
+                Text("\(model.loc("player_diag_tune_timing")): \(timingText)")
+                    .font(DialbirdTheme.font(10))
                     .foregroundStyle(theme.overlayTextMuted)
             }
             if let sp, sp.isPlexPlayback {
@@ -322,6 +435,8 @@ extension PlayerOverlayView {
                     PlayerTimelineScrubber(
                         currentPosMs: currentPosMs,
                         totalDurMs: totalDurMs,
+                        minPosMs: minScrubPosMs,
+                        isLiveWindow: isLiveSeekWindow,
                         scrubPosMs: $scrubPosMs,
                         isScrubbing: $isScrubbing,
                         onCommitScrub: { commitScrub() },

@@ -331,6 +331,7 @@ extension SettingsView {
 
             // S01: Personalization store damage recovery
             let pHealth = model.settingsSlice.personalizationHealth
+            let canKeepRecoverable = model.settingsSlice.canKeepRecoverableBase
             if pHealth.hasDamage {
                 Divider().overlay(theme.cardDivider)
                 VStack(alignment: .leading, spacing: 8) {
@@ -342,6 +343,11 @@ extension SettingsView {
                             .font(DialbirdTheme.font(12))
                             .foregroundStyle(theme.textMuted)
                     }
+                    if !canKeepRecoverable {
+                        Text(model.loc("settings_personalization_no_recoverable_hint"))
+                            .font(DialbirdTheme.font(11))
+                            .foregroundStyle(theme.textSubtle)
+                    }
                     HStack(spacing: 8) {
                         Button(model.loc("settings_personalization_repair_keep_btn")) {
                             _ = model.repairPersonalizationStore(
@@ -352,6 +358,7 @@ extension SettingsView {
                         }
                         .buttonStyle(.dialbirdPrimary)
                         .tint(theme.accent)
+                        .disabled(!canKeepRecoverable)
                         Button(model.loc("settings_personalization_reset_btn"), role: .destructive) {
                             _ = model.repairPersonalizationStore(
                                 watchlist: pHealth.watchlistDamaged,
@@ -364,7 +371,7 @@ extension SettingsView {
                 }
             }
 
-            // S03 / S04 / P03: Outbox conflict & blocked entry resolver
+            // S03 / S04 / P03: Outbox conflict & blocked entry resolver (Plex vs Jellyfin provider-labeled)
             let outbox = model.settingsSlice.outboxSyncStatus
             if outbox.hasUnresolved {
                 Divider().overlay(theme.cardDivider)
@@ -373,14 +380,23 @@ extension SettingsView {
                         .font(DialbirdTheme.font(13, weight: .bold))
                         .foregroundStyle(theme.warning)
                     ForEach(Array(outbox.conflicts.prefix(6).enumerated()), id: \.offset) { _, entry in
+                        let providerName = model.loc(Self.outboxProviderKey(for: entry))
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(model.loc(
-                                "settings_outbox_conflict_row",
-                                DialbirdTimeFormatter.formatDuration(ms: entry.positionMs),
-                                DialbirdTimeFormatter.formatDuration(ms: entry.conflictRemotePositionMs)
-                            ))
-                            .font(DialbirdTheme.font(11))
-                            .foregroundStyle(theme.textPrimary)
+                            HStack(spacing: 6) {
+                                Text(providerName)
+                                    .font(DialbirdTheme.font(10, weight: .bold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(theme.pillIdle))
+                                    .foregroundStyle(theme.accentText)
+                                Text(model.loc(
+                                    "settings_outbox_conflict_row",
+                                    DialbirdTimeFormatter.formatDuration(ms: entry.positionMs),
+                                    DialbirdTimeFormatter.formatDuration(ms: entry.conflictRemotePositionMs)
+                                ))
+                                .font(DialbirdTheme.font(11))
+                                .foregroundStyle(theme.textPrimary)
+                            }
                             HStack(spacing: 8) {
                                 Button(model.loc("settings_outbox_use_local_btn")) {
                                     Task { _ = await model.resolveOutboxConflictUseLocal(entry) }
@@ -394,7 +410,14 @@ extension SettingsView {
                         }
                     }
                     ForEach(Array(outbox.blocked.prefix(6).enumerated()), id: \.offset) { _, entry in
+                        let providerName = model.loc(Self.outboxProviderKey(for: entry))
                         HStack(spacing: 8) {
+                            Text(providerName)
+                                .font(DialbirdTheme.font(10, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(theme.pillIdle))
+                                .foregroundStyle(theme.accentText)
                             Text(entry.lastError.isEmpty ? entry.syncState : entry.lastError)
                                 .font(DialbirdTheme.font(11))
                                 .foregroundStyle(theme.textMuted)
@@ -410,6 +433,13 @@ extension SettingsView {
             }
         }
         .disabled(st.isMutationRestricted)
+    }
+
+    static func outboxProviderKey(for entry: PlexOfflineProgressOutboxEntity) -> String {
+        entry.serverMachineId
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .hasPrefix("jellyfin:") ? "jellyfin_label" : "plex_label"
     }
 
     @ViewBuilder

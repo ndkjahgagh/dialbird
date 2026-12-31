@@ -286,6 +286,7 @@ fun PlayerScreen(
                 program?.endEpochSec,
                 activeTimeZone,
                 viewModel,
+                isEndTimeInferred = program?.isEndTimeInferred == true,
             ) { sessionState.showRecord = false }
         }
         val showChannelDiag30sModal by remember(viewModel) {
@@ -369,16 +370,40 @@ fun PlayerScreen(
         fun stepCoalescedSeek(deltaMs: Long, isRepeat: Boolean) {
             if (!stillSeekable()) return
             uiState.bumpOsdTimer()
-            val castConnected = viewModel.uiState.value.cast.isConnected
+            val latestState = viewModel.uiState.value
+            val castConnected = latestState.cast.isConnected
             val isLiveTimeshift = !castConnected && sp.isLiveStream
             val isRelativeOnly = castConnected || isLiveTimeshift
             // The HUD poller sleeps while hidden. Refresh only the first key in each local seek burst.
-            if (!isRelativeOnly && !sessionState.seekCoalescer.isActive && viewModel.playbackEngine.hasSlot(0)) {
+            if (!sessionState.seekCoalescer.isActive && viewModel.playbackEngine.hasSlot(0)) {
                 val handle = viewModel.playbackEngine.acquireSlot(0)
-                progressState.positionMs = (handle.currentPositionMs()?.let(viewModel::playerTitlePosition) ?: progressState.positionMs).coerceAtLeast(0L)
-                progressState.durationMs = viewModel.playerTitleDuration(
-                    handle.durationMs()?.takeIf { it > 0L } ?: progressState.durationMs,
+                if (!isRelativeOnly) {
+                    progressState.positionMs = (handle.currentPositionMs()?.let(viewModel::playerTitlePosition) ?: progressState.positionMs).coerceAtLeast(0L)
+                    progressState.durationMs = viewModel.playerTitleDuration(
+                        handle.durationMs()?.takeIf { it > 0L } ?: progressState.durationMs,
+                    )
+                } else if (isLiveTimeshift) {
+                    val seekableRange = handle.seekableRangeMs()?.takeIf { it.startMs >= 0L && it.endMs >= it.startMs }
+                    val confirmedPos = handle.confirmedPositionMs()?.takeIf { it >= 0L }
+                    progressState.liveSeekableRangeMs = seekableRange
+                    progressState.confirmedPositionMs = confirmedPos
+                    progressState.liveBehindMs = resolveLiveTimelineWindowMs(
+                        liveTimeshiftSec = latestState.liveTimeshiftSec,
+                        liveSeekableRangeMs = seekableRange ?: latestState.singlePlayer.liveSeekableRangeMs,
+                        confirmedPositionMs = confirmedPos ?: latestState.singlePlayer.confirmedPositionMs,
+                        fallbackLiveBehindMs = viewModel.playback.getLiveBehindOffsetMs(),
+                    ).behindLiveMs
+                }
+            }
+            val liveWindow = if (isLiveTimeshift) {
+                resolveLiveTimelineWindowMs(
+                    liveTimeshiftSec = latestState.liveTimeshiftSec,
+                    liveSeekableRangeMs = progressState.liveSeekableRangeMs ?: latestState.singlePlayer.liveSeekableRangeMs,
+                    confirmedPositionMs = progressState.confirmedPositionMs ?: latestState.singlePlayer.confirmedPositionMs,
+                    fallbackLiveBehindMs = progressState.liveBehindMs,
                 )
+            } else {
+                null
             }
             val previewTarget = sessionState.seekCoalescer.step(
                 currentPosMs = if (castConnected) 0L else progressState.positionMs,
@@ -386,6 +411,8 @@ fun PlayerScreen(
                 deltaMs = deltaMs,
                 isLiveTimeshift = isLiveTimeshift,
                 isRelativeOnly = isRelativeOnly,
+                liveWindowMinDeltaMs = liveWindow?.let { -(it.windowMs - it.behindLiveMs) },
+                liveWindowMaxDeltaMs = liveWindow?.behindLiveMs,
             )
             sessionState.coalescedSeekTargetMs = if (isRelativeOnly) {
                 sessionState.seekCoalescer.accumulatedDeltaMs

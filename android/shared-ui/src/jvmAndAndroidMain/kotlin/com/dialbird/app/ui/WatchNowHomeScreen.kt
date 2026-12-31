@@ -498,6 +498,19 @@ fun WatchNowHomeScreen(
     } else null
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val homeScope = rememberCoroutineScope()
+    // G02: Keep unified Work Copy Chooser groups fresh automatically on Home, including signed-out local editions.
+    LaunchedEffect(
+        state.activeProfile.id,
+        state.isProfileSelectionRequired,
+        state.localMedia.editions.size,
+        state.plex.hubs.size,
+        state.plex.sessionRevision,
+        state.jellyfin.resumeItems.size,
+        state.jellyfin.sessionRevision,
+        state.vodDownloads.size,
+    ) {
+        viewModel.refreshUnifiedWorkCopyGroups()
+    }
     var activeCopyChooserGroupKey by remember(owner) { mutableStateOf<String?>(null) }
     val activeCopyChooserGroup = remember(activeCopyChooserGroupKey, state.unifiedWorkCopyGroups) {
         activeCopyChooserGroupKey?.let { key ->
@@ -727,15 +740,17 @@ fun WatchNowHomeScreen(
                                 val episode = item.plexItem?.episodeCaption(isRtl = isRtl)
                                 val wide = episode != null || item.jellyfinItem?.type.equals("Episode", true)
                                 val (resolvedPosterUrl, resolvedCacheKey) = rememberUnifiedContinueArtwork(item, state)
-                                val multiCopyGroup = remember(state.unifiedWorkCopyGroups, item) {
+                                val copyGroup = remember(state.unifiedWorkCopyGroups, item) {
                                     findMatchingWorkCopyGroup(
                                         groups = state.unifiedWorkCopyGroups,
                                         unifiedKey = item.key,
                                         plexRatingKey = item.plexItem?.ratingKey,
                                         jellyfinItemId = item.jellyfinItem?.id,
                                         recordingId = item.recording?.id,
-                                    )?.takeIf { it.hasMultipleCopies }
+                                    )
                                 }
+                                val multiCopyGroup = copyGroup?.takeIf { it.hasMultipleCopies }
+                                val canLinkAnotherCopy = copyGroup != null && !copyGroup.hasMultipleCopies && state.unifiedWorkCopyGroups.size > 1
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     VodPosterCardBase(
                                         title = episode?.title ?: item.title,
@@ -760,6 +775,13 @@ fun WatchNowHomeScreen(
                                             accentTint = DialbirdGold,
                                             maxLines = 1,
                                             onClick = { activeCopyChooserGroupKey = multiCopyGroup.workGroupKey },
+                                        )
+                                    } else if (canLinkAnotherCopy) {
+                                        DialbirdActionPill(
+                                            label = stringResource(Res.string.work_copies_link_another_btn),
+                                            accentTint = DialbirdAccentText,
+                                            maxLines = 1,
+                                            onClick = { activeCopyChooserGroupKey = copyGroup!!.workGroupKey },
                                         )
                                     }
                                 }
@@ -1184,9 +1206,14 @@ fun WatchNowHomeScreen(
     activeCopyChooserGroup?.let { group ->
         WorkCopyChooserDialog(
             group = group,
+            allWorkCopyGroups = state.unifiedWorkCopyGroups,
             onPlayCopy = { copy, startOver ->
                 activeCopyChooserGroupKey = null
                 viewModel.openUnifiedContinueWatchingCopy(copy, startOver)
+            },
+            onLinkCopies = { copyKeys, targetGroupId ->
+                activeCopyChooserGroupKey = targetGroupId
+                homeScope.launch { viewModel.groupWorkCopies(copyKeys, targetGroupId) }
             },
             onUngroupCopy = { copyKey ->
                 homeScope.launch { viewModel.ungroupWorkCopy(copyKey) }

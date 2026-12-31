@@ -53,6 +53,7 @@ import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
 import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdObsidian
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
@@ -65,6 +66,23 @@ import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 import java.util.TimeZone
+
+/** S01: Only allow keeping recoverable items when at least one damaged store has a readable base snapshot. */
+internal fun canKeepRecoverablePersonalization(health: PersonalizationHealthState): Boolean =
+    health.hasDamage && health.canKeepRecoverableBase
+
+/** S04: Distinguishes Plex vs Jellyfin ownership on scoped offline progress outbox rows. */
+internal enum class OutboxProviderBadge {
+    PLEX,
+    JELLYFIN,
+}
+
+internal fun resolveOutboxProviderBadge(entry: PlexOfflineProgressOutboxEntity): OutboxProviderBadge =
+    if (entry.serverMachineId.startsWith("jellyfin:", ignoreCase = true)) {
+        OutboxProviderBadge.JELLYFIN
+    } else {
+        OutboxProviderBadge.PLEX
+    }
 
 // Keep sensitive drafts in memory only. Lazy grid disposal must not cancel an approval.
 internal class UserSyncDrafts(config: UserSyncConfig) {
@@ -220,6 +238,14 @@ internal fun UserSyncSettingsCard(
                         fontSize = 12.sp,
                     )
                 }
+                val canKeepRecoverable = canKeepRecoverablePersonalization(personalizationHealth)
+                if (!canKeepRecoverable) {
+                    Text(
+                        text = stringResource(Res.string.settings_personalization_no_recoverable_base_hint),
+                        color = DialbirdGold,
+                        fontSize = 12.sp,
+                    )
+                }
                 if (onRepairPersonalization != null) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -227,18 +253,22 @@ internal fun UserSyncSettingsCard(
                     ) {
                         DialbirdActionPill(
                             label = stringResource(Res.string.settings_personalization_keep_recoverable_btn),
-                            selected = true,
+                            selected = canKeepRecoverable,
+                            enabled = canKeepRecoverable,
                             accentTint = DialbirdGold,
                             onClick = {
-                                onRepairPersonalization(
-                                    personalizationHealth.watchlistDamaged,
-                                    personalizationHealth.followedDamaged,
-                                    true,
-                                )
+                                if (canKeepRecoverable) {
+                                    onRepairPersonalization(
+                                        personalizationHealth.watchlistDamaged,
+                                        personalizationHealth.followedDamaged,
+                                        true,
+                                    )
+                                }
                             },
                         )
                         DialbirdActionPill(
                             label = stringResource(Res.string.settings_personalization_reset_list_btn),
+                            selected = !canKeepRecoverable,
                             accentTint = DialbirdRose,
                             onClick = { confirmResetPersonalization = true },
                         )
@@ -647,7 +677,12 @@ internal fun UserSyncSettingsCard(
                 )
                 val watchedLabel = stringResource(Res.string.vod_watched)
                 val unwatchedLabel = stringResource(Res.string.settings_outbox_unwatched)
+                val plexBadgeLabel = stringResource(Res.string.plex_label)
+                val jellyfinBadgeLabel = stringResource(Res.string.jellyfin_label)
                 outboxSyncStatus.conflicts.forEach { entry ->
+                    val provider = resolveOutboxProviderBadge(entry)
+                    val providerLabel = if (provider == OutboxProviderBadge.JELLYFIN) jellyfinBadgeLabel else plexBadgeLabel
+                    val providerTint = if (provider == OutboxProviderBadge.JELLYFIN) DialbirdAccentText else DialbirdGold
                     val localDesc = when {
                         entry.markedWatched -> watchedLabel
                         entry.positionMs > 0L -> LocaleFormatters.formatDuration(entry.positionMs, isRtl)
@@ -667,14 +702,20 @@ internal fun UserSyncSettingsCard(
                             .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(
-                            text = entry.ratingKey,
-                            color = DialbirdWhite,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            DialbirdMetadataTag(text = providerLabel, tint = providerTint)
+                            Text(
+                                text = entry.ratingKey,
+                                color = DialbirdWhite,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         Text(
                             text = stringResource(Res.string.settings_outbox_conflict_compare, localDesc, remoteDesc),
                             color = DialbirdTextMuted,
@@ -704,6 +745,9 @@ internal fun UserSyncSettingsCard(
                     }
                 }
                 outboxSyncStatus.blocked.forEach { entry ->
+                    val provider = resolveOutboxProviderBadge(entry)
+                    val providerLabel = if (provider == OutboxProviderBadge.JELLYFIN) jellyfinBadgeLabel else plexBadgeLabel
+                    val providerTint = if (provider == OutboxProviderBadge.JELLYFIN) DialbirdAccentText else DialbirdGold
                     val statusSuffix = if (entry.lastHttpStatus > 0) " (HTTP ${entry.lastHttpStatus})" else ""
                     val opLabel = entry.failedOperation.ifBlank { entry.syncState }
                     Column(
@@ -715,14 +759,20 @@ internal fun UserSyncSettingsCard(
                             .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(
-                            text = entry.ratingKey,
-                            color = DialbirdWhite,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            DialbirdMetadataTag(text = providerLabel, tint = providerTint)
+                            Text(
+                                text = entry.ratingKey,
+                                color = DialbirdWhite,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         Text(
                             text = stringResource(Res.string.settings_outbox_blocked_detail, opLabel, statusSuffix),
                             color = DialbirdRose,

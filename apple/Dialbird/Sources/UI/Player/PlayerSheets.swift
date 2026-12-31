@@ -565,8 +565,13 @@ extension PlayerOverlayView {
     private func playbackDiagnosticsSection() -> some View {
         let diag = model.playbackDiagnosticsSlice
         let route = diag.routeSummary
+        let effectiveTiming: TuneTimingBreakdown? = route?.tuneTiming
+            ?? model.playerSlice.tuneTiming
+            ?? (model.playbackEngine.hasSlot(slotId: 0) ? model.playbackEngine.acquireSlot(slotId: 0).tuneTimingBreakdown() : nil)
+        let timingSummary = ApplePlaybackDiagnosticsFormatter.tuneTimingSummary(effectiveTiming)
         let hasDetails = !diag.viewerExplanation.isEmpty
             || route != nil
+            || timingSummary != nil
             || !diag.recoveryEvents.isEmpty
         if hasDetails {
             Section(model.loc("player_diag_section_title")) {
@@ -576,21 +581,27 @@ extension PlayerOverlayView {
                 }
                 if let route {
                     diagnosticRow(model.loc("player_diag_route_tier"), value: route.routeTier.name)
-                    if !route.requestedMethod.isEmpty || !route.confirmedMethod.isEmpty {
+                    let declaredMethod = route.confirmedMethod.isEmpty ? route.serverDeclaredMethod : route.confirmedMethod
+                    if !route.requestedMethod.isEmpty || !declaredMethod.isEmpty {
                         let methodText = route.requestedMethod.isEmpty
-                            ? route.confirmedMethod
-                            : (route.confirmedMethod.isEmpty || route.confirmedMethod == route.requestedMethod
+                            ? declaredMethod
+                            : (declaredMethod.isEmpty || declaredMethod == route.requestedMethod
                                 ? route.requestedMethod
-                                : "\(route.requestedMethod) → \(route.confirmedMethod)")
+                                : "\(route.requestedMethod) → \(declaredMethod)")
                         diagnosticRow(model.loc("player_diag_method"), value: methodText)
                     }
-                    if !route.confirmedVideoCodec.isEmpty || !route.confirmedAudioCodec.isEmpty {
-                        let codecs = [route.confirmedVideoCodec, route.confirmedAudioCodec]
+                    if let evidence = route.conversionEvidence {
+                        let labelKey = ApplePlaybackDiagnosticsFormatter.conversionLabelKey(for: evidence) ?? "player_diag_conversion_unverified"
+                        diagnosticRow(model.loc("player_diag_conversion_evidence"), value: model.loc(labelKey))
+                    }
+                    let videoCodec = ApplePlaybackDiagnosticsFormatter.observedVideoCodecText(route: route) ?? ""
+                    if !videoCodec.isEmpty || !route.confirmedAudioCodec.isEmpty {
+                        let codecs = [videoCodec, route.confirmedAudioCodec]
                             .filter { !$0.isEmpty }
                             .joined(separator: " · ")
                         diagnosticRow(model.loc("player_diag_codecs"), value: codecs)
                     }
-                    if !route.conversionReason.isEmpty {
+                    if !route.conversionReason.isEmpty && route.conversionEvidence != .unknown {
                         Text(route.conversionReason)
                             .font(DialbirdTheme.font(12))
                             .foregroundStyle(.secondary)
@@ -600,6 +611,9 @@ extension PlayerOverlayView {
                             .font(DialbirdTheme.font(12))
                             .foregroundStyle(.secondary)
                     }
+                }
+                if let timingSummary {
+                    diagnosticRow(model.loc("player_diag_tune_timing"), value: timingSummary)
                 }
                 if !diag.recoveryEvents.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {

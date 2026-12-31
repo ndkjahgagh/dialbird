@@ -766,6 +766,7 @@ fun AllChannelsScreen(
                 endSec = prog.endEpochSec,
                 zone = activeTimeZone,
                 viewModel = viewModel,
+                isEndTimeInferred = prog.isEndTimeInferred,
                 onDismiss = { recordingEpgHit = null },
             )
         }

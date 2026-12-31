@@ -71,8 +71,10 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.ingest.GuideDepthMetrics
 import com.dialbird.app.data.ingest.GuideHealthStatus
 import com.dialbird.app.data.ingest.GuideHealthSummary
+import com.dialbird.app.data.ingest.LogoDiagnosticsSummary
 import com.dialbird.app.data.mapping.CatalogSortPolicy
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.LocaleFormatters
@@ -726,6 +728,104 @@ internal fun resolveHeldGuideNotices(state: MainUiState): List<HeldGuideSourceNo
         .toList()
 }
 
+/** Live Dispatcharr: Structured display values for guide schedule depth separate from raw import counts. */
+internal data class GuideDepthDisplayValues(
+    val onNowCount: Int,
+    val hasImmediateNextCount: Int,
+    val continuous24hCount: Int,
+    val singleBlockStationCount: Int,
+    val inferredEndCount: Int,
+    val hasCaveats: Boolean,
+)
+
+internal fun resolveGuideDepthDisplay(metrics: GuideDepthMetrics): GuideDepthDisplayValues? {
+    if (!metrics.hasAnyMetrics) return null
+    val onNow = metrics.onNowCount.coerceAtLeast(0)
+    val next = metrics.hasImmediateNextCount.coerceAtLeast(0)
+    val cont24h = metrics.continuous24hCount.coerceAtLeast(0)
+    val singleBlock = metrics.singleBlockStationCount.coerceAtLeast(0)
+    val inferredEnd = metrics.inferredEndCount.coerceAtLeast(0)
+    return GuideDepthDisplayValues(
+        onNowCount = onNow,
+        hasImmediateNextCount = next,
+        continuous24hCount = cont24h,
+        singleBlockStationCount = singleBlock,
+        inferredEndCount = inferredEnd,
+        hasCaveats = singleBlock > 0 || inferredEnd > 0,
+    )
+}
+
+/** Live Dispatcharr: Separates missing upstream logo URLs from runtime artwork HTTP load failures. */
+internal data class LogoDiagnosticsDisplayValues(
+    val totalVisibleChannels: Int,
+    val missingLogoUrlCount: Int,
+    val logoLoadFailureCount: Int,
+)
+
+internal fun resolveLogoDiagnosticsDisplay(
+    diagnostics: LogoDiagnosticsSummary,
+    includeWhenZero: Boolean = false,
+): LogoDiagnosticsDisplayValues? {
+    val total = diagnostics.totalVisibleChannels.coerceAtLeast(0)
+    val missing = diagnostics.missingLogoUrlCount.coerceAtLeast(0)
+    val failed = diagnostics.logoLoadFailureCount.coerceAtLeast(0)
+    if (!includeWhenZero && missing == 0 && failed == 0) return null
+    if (includeWhenZero && total == 0 && missing == 0 && failed == 0) return null
+    return LogoDiagnosticsDisplayValues(
+        totalVisibleChannels = total,
+        missingLogoUrlCount = missing,
+        logoLoadFailureCount = failed,
+    )
+}
+
+@Composable
+internal fun GuideDepthAndLogoDiagnosticsLines(
+    depthMetrics: GuideDepthMetrics,
+    logoDiagnostics: LogoDiagnosticsSummary,
+    includeZeroLogoDiagnostics: Boolean = false,
+    fontSizeSp: Int = 11,
+) {
+    val depth = resolveGuideDepthDisplay(depthMetrics)
+    if (depth != null) {
+        Text(
+            text = stringResource(
+                Res.string.guide_health_depth_summary,
+                depth.onNowCount,
+                depth.hasImmediateNextCount,
+                depth.continuous24hCount,
+            ),
+            color = DialbirdTextSubtle,
+            style = TabularTextStyle,
+            fontSize = fontSizeSp.sp,
+        )
+        if (depth.hasCaveats) {
+            Text(
+                text = stringResource(
+                    Res.string.guide_health_depth_caveats,
+                    depth.singleBlockStationCount,
+                    depth.inferredEndCount,
+                ),
+                color = DialbirdGold,
+                style = TabularTextStyle,
+                fontSize = fontSizeSp.sp,
+            )
+        }
+    }
+    val logos = resolveLogoDiagnosticsDisplay(logoDiagnostics, includeWhenZero = includeZeroLogoDiagnostics)
+    if (logos != null) {
+        Text(
+            text = stringResource(
+                Res.string.guide_health_logo_diagnostics,
+                logos.missingLogoUrlCount,
+                logos.logoLoadFailureCount,
+            ),
+            color = if (logos.logoLoadFailureCount > 0) DialbirdRose else DialbirdTextSubtle,
+            style = TabularTextStyle,
+            fontSize = fontSizeSp.sp,
+        )
+    }
+}
+
 @Composable
 internal fun guideHealthTitle(status: GuideHealthStatus): String = stringResource(
     when (status) {
@@ -866,6 +966,10 @@ internal fun GuideHealthBanner(
                         fontSize = 11.sp,
                     )
                 }
+                GuideDepthAndLogoDiagnosticsLines(
+                    depthMetrics = health.depthMetrics,
+                    logoDiagnostics = health.logoDiagnostics,
+                )
             }
         }
         val actions: @Composable () -> Unit = {

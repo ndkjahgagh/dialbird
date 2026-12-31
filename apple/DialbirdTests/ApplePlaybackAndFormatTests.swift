@@ -563,7 +563,11 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             activeEpisodeId: "",
             activeIntroDbSegments: [],
             jellyfinChapters: [],
-            jellyfinTrickplay: nil
+            jellyfinTrickplay: nil,
+            liveSeekableRangeMs: nil,
+            confirmedPositionMs: nil,
+            pendingSeekPositionMs: nil,
+            tuneTiming: nil
         )
 
         XCTAssertNil(playbackState.activeSkipSegment(positionMs: 9_999))

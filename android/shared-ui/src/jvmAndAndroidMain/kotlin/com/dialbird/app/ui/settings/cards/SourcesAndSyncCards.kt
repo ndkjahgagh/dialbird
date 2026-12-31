@@ -70,6 +70,7 @@ import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.TvFocusRestoreScope
+import com.dialbird.app.ui.guide.GuideDepthAndLogoDiagnosticsLines
 import com.dialbird.app.ui.settings.LocalSettingRequesters
 import com.dialbird.app.ui.settings.OptionChipGroup
 import com.dialbird.app.ui.settings.SettingTarget
@@ -723,6 +724,13 @@ private fun SourceEntryCard(
                     style = TabularTextStyle,
                     fontSize = 12.sp,
                 )
+                if (guideHealthEntry != null) {
+                    GuideDepthAndLogoDiagnosticsLines(
+                        depthMetrics = guideHealthEntry.depthMetrics,
+                        logoDiagnostics = guideHealthEntry.logoDiagnostics,
+                        fontSizeSp = 12,
+                    )
+                }
                 // A9: Suggested guide offset (never auto-applied; saves via metadata without download).
                 val suggestedOffset = guideHealthEntry?.suggestedEpgOffsetMinutes ?: 0
                 if (source.enabled && suggestedOffset != 0) {

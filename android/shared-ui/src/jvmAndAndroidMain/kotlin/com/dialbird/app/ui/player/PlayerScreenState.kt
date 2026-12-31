@@ -17,6 +17,7 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.jellyfin.MediaSegmentType
 import com.dialbird.app.player.PlaybackRecoveryHint
+import com.dialbird.app.player.SeekableRangeMs
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdPalette
 import com.dialbird.app.ui.theme.HybridTvPlaybackCapsuleRadius
@@ -73,6 +74,8 @@ internal class PlayerProgressState {
     var positionMs by mutableLongStateOf(0L)
     var durationMs by mutableLongStateOf(0L)
     var liveBehindMs by mutableLongStateOf(0L)
+    var liveSeekableRangeMs by mutableStateOf<SeekableRangeMs?>(null)
+    var confirmedPositionMs by mutableStateOf<Long?>(null)
 }
 
 internal enum class TrackPickerMode {

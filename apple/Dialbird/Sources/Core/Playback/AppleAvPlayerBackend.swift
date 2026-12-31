@@ -8,18 +8,32 @@ import DialbirdCore
 extension ApplePlayerSlotHandle {
     #if !os(tvOS)
     func setPipActiveFlag(_ active: Bool) {
+        let fallbackToken = engine?.currentSlot0PipOwnerToken()
         stateLock.lock()
         let wasActive = pipActiveFlag || pipStarting
-        let gen = openGeneration
+        if active {
+            if !pipSessionHasCapturedToken {
+                pipSessionOwnerToken = fallbackToken
+                pipSessionHasCapturedToken = true
+            }
+        }
+        let endedToken: Int64? = (!active && wasActive)
+            ? (pipSessionHasCapturedToken ? pipSessionOwnerToken : fallbackToken)
+            : nil
+        if !active {
+            pipSessionOwnerToken = nil
+            pipSessionHasCapturedToken = false
+        }
         pipStarting = false
         pipActiveFlag = active
+        let isPrimarySlot = (cachedSlotId == 0)
         stateLock.unlock()
-        if slotId == 0 && wasActive && !active {
+        if isPrimarySlot && wasActive && !active {
             if engine?.backgroundAudioOnly == true { setBackgroundAudioOnly(true) }
             let callback = engine?.onSlot0PipEnded
             if let callback {
                 DispatchQueue.main.async {
-                    callback(gen)
+                    callback(endedToken)
                 }
             }
         }
@@ -506,6 +520,7 @@ extension ApplePlayerSlotHandle {
             item.tracks.contains { $0.assetTrack?.mediaType == .audio } &&
             !item.tracks.contains { $0.assetTrack?.mediaType == .video }
         guard displayed || audioOnly || engine.backgroundAudioOnly || player.isExternalPlaybackActive else { return }
+        recordTuneTimingStage(generation: generation, stage: .firstRenderedFrame)
         engine.reportFirstOutput(slotId: slotId, generation: state.prepGen, streamUrl: state.currentStreamUrl)
     }
     private func handleAvItemStatusChange(_ item: AVPlayerItem, expectedGeneration: UInt64) {
@@ -513,6 +528,7 @@ extension ApplePlayerSlotHandle {
         guard isCurrentGeneration(expectedGeneration) else { return }
         switch item.status {
         case .readyToPlay:
+            recordTuneTimingStage(generation: expectedGeneration, stage: .firstKeyframe)
             refreshAvVideoFormatAndTelemetry(
                 item: item,
                 expectedGeneration: expectedGeneration,
@@ -557,6 +573,7 @@ extension ApplePlayerSlotHandle {
         let changed = (lastAvPresentationSize != size)
         stateLock.unlock()
         guard changed else { return }
+        recordTuneTimingStage(generation: expectedGeneration, stage: .firstDecodedFrame)
         refreshAvVideoFormatAndTelemetry(
             item: item,
             expectedGeneration: expectedGeneration,
@@ -725,6 +742,7 @@ extension ApplePlayerSlotHandle {
             return
         }
         let httpStatus = Self.extractAvHttpStatus(error: error, item: item)
+        engine?.recordSlotHttpError(slotId: slotId, statusCode: httpStatus)
         let isAtsBlock = Self.isAppTransportSecurityError(error)
         let msg = error?.localizedDescription ?? "Stream playback failed"
         // H20: Only populate transportErrorMessage for actual transport/ATS blocks so transient playback

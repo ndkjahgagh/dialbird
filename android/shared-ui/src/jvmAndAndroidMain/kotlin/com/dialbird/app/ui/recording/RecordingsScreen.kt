@@ -78,8 +78,143 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
+import java.util.Locale
 import java.util.TimeZone
+
+/** D01: UI policy for pending Dispatcharr bookings — quarantined rows never allow Retry/Recheck onto a new server. */
+internal data class PendingDispatcharrBookingUiPolicy(
+    val isQuarantined: Boolean,
+    val statusLabelRes: StringResource,
+    val allowRetry: Boolean,
+    val allowRecheck: Boolean,
+)
+
+internal fun resolvePendingDispatcharrBookingUiPolicy(
+    booking: DispatcharrPendingBookingEntity,
+): PendingDispatcharrBookingUiPolicy = when (booking.status) {
+    DispatcharrPendingBookingEntity.STATUS_QUARANTINED -> PendingDispatcharrBookingUiPolicy(
+        isQuarantined = true,
+        statusLabelRes = Res.string.recordings_dispatcharr_status_quarantined,
+        allowRetry = false,
+        allowRecheck = false,
+    )
+    DispatcharrPendingBookingEntity.STATUS_AMBIGUOUS -> PendingDispatcharrBookingUiPolicy(
+        isQuarantined = false,
+        statusLabelRes = Res.string.recordings_dispatcharr_status_ambiguous,
+        allowRetry = true,
+        allowRecheck = true,
+    )
+    DispatcharrPendingBookingEntity.STATUS_REFUSED -> PendingDispatcharrBookingUiPolicy(
+        isQuarantined = false,
+        statusLabelRes = Res.string.recordings_dispatcharr_status_refused,
+        allowRetry = true,
+        allowRecheck = true,
+    )
+    else -> PendingDispatcharrBookingUiPolicy(
+        isQuarantined = false,
+        statusLabelRes = Res.string.recordings_dispatcharr_status_checking,
+        allowRetry = true,
+        allowRecheck = true,
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PendingDispatcharrBookingCard(
+    booking: DispatcharrPendingBookingEntity,
+    zone: TimeZone,
+    use24HourTime: Boolean,
+    activeLocale: Locale,
+    mutationRestricted: Boolean,
+    onRecheck: (sourceId: String) -> Unit,
+    onRetry: (requestId: String) -> Unit,
+    onDismiss: (requestId: String) -> Unit,
+) {
+    val policy = resolvePendingDispatcharrBookingUiPolicy(booking)
+    val statusTint = when {
+        policy.isQuarantined -> DialbirdRose
+        booking.status == DispatcharrPendingBookingEntity.STATUS_AMBIGUOUS -> DialbirdGold
+        booking.status == DispatcharrPendingBookingEntity.STATUS_REFUSED -> DialbirdRose
+        else -> DialbirdAccentText
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RecordingCardShape)
+            .background(DialbirdCardSurface)
+            .border(1.dp, statusTint.copy(alpha = 0.6f), RecordingCardShape)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = booking.programTitle,
+                color = DialbirdWhite,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            DialbirdMetadataTag(text = stringResource(policy.statusLabelRes), tint = statusTint)
+        }
+        if (booking.rawStartEpochSec > 0L) {
+            Text(
+                text = readableDateTimeLabel(booking.rawStartEpochSec * 1000L, zone, use24HourTime, activeLocale),
+                color = DialbirdTextMuted,
+                fontSize = 12.sp,
+            )
+        }
+        if (policy.isQuarantined) {
+            Text(
+                text = stringResource(Res.string.recordings_dispatcharr_quarantined_body),
+                color = DialbirdGold,
+                fontSize = 12.sp,
+            )
+        }
+        if (booking.lastError.isNotBlank()) {
+            Text(
+                text = booking.lastError,
+                color = DialbirdRose,
+                fontSize = 12.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (!mutationRestricted) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (policy.allowRecheck) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.recordings_dispatcharr_recheck_btn),
+                        selected = true,
+                        accentTint = DialbirdGold,
+                        onClick = { onRecheck(booking.sourceId) },
+                    )
+                }
+                if (policy.allowRetry) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.common_retry),
+                        accentTint = DialbirdAccentText,
+                        onClick = { onRetry(booking.requestId) },
+                    )
+                }
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_dismiss),
+                    selected = policy.isQuarantined,
+                    accentTint = DialbirdRose,
+                    onClick = { onDismiss(booking.requestId) },
+                )
+            }
+        }
+    }
+}
 
 @Composable
 internal fun RecordingTrashDialog(
@@ -574,91 +709,22 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                 )
             }
             items(pendingDispatcharr, key = { "dsp_pend_${it.requestId}" }, contentType = { "dsp_pending_card" }) { booking ->
-                val statusLabelRes = when (booking.status) {
-                    DispatcharrPendingBookingEntity.STATUS_AMBIGUOUS -> Res.string.recordings_dispatcharr_status_ambiguous
-                    DispatcharrPendingBookingEntity.STATUS_REFUSED -> Res.string.recordings_dispatcharr_status_refused
-                    else -> Res.string.recordings_dispatcharr_status_checking
-                }
-                val statusTint = when (booking.status) {
-                    DispatcharrPendingBookingEntity.STATUS_AMBIGUOUS -> DialbirdGold
-                    DispatcharrPendingBookingEntity.STATUS_REFUSED -> DialbirdRose
-                    else -> DialbirdAccentText
-                }
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RecordingCardShape)
-                        .background(DialbirdCardSurface)
-                        .border(1.dp, statusTint.copy(alpha = 0.6f), RecordingCardShape)
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = booking.programTitle,
-                            color = DialbirdWhite,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        DialbirdMetadataTag(text = stringResource(statusLabelRes), tint = statusTint)
-                    }
-                    if (booking.rawStartEpochSec > 0L) {
-                        Text(
-                            text = readableDateTimeLabel(booking.rawStartEpochSec * 1000L, zone, state.use24HourTime, activeLocale),
-                            color = DialbirdTextMuted,
-                            fontSize = 12.sp,
-                        )
-                    }
-                    if (booking.lastError.isNotBlank()) {
-                        Text(
-                            text = booking.lastError,
-                            color = DialbirdRose,
-                            fontSize = 12.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (!mutationRestricted) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            DialbirdActionPill(
-                                label = stringResource(Res.string.recordings_dispatcharr_recheck_btn),
-                                selected = true,
-                                accentTint = DialbirdGold,
-                                onClick = {
-                                    trashScope.launch {
-                                        viewModel.reconcilePendingDispatcharrBookings(booking.sourceId)
-                                    }
-                                },
-                            )
-                            DialbirdActionPill(
-                                label = stringResource(Res.string.common_retry),
-                                accentTint = DialbirdAccentText,
-                                onClick = {
-                                    trashScope.launch {
-                                        viewModel.retryPendingDispatcharrBooking(booking.requestId)
-                                    }
-                                },
-                            )
-                            DialbirdActionPill(
-                                label = stringResource(Res.string.common_dismiss),
-                                accentTint = DialbirdRose,
-                                onClick = {
-                                    trashScope.launch {
-                                        viewModel.dismissPendingDispatcharrBooking(booking.requestId)
-                                    }
-                                },
-                            )
-                        }
-                    }
-                }
+                PendingDispatcharrBookingCard(
+                    booking = booking,
+                    zone = zone,
+                    use24HourTime = state.use24HourTime,
+                    activeLocale = activeLocale,
+                    mutationRestricted = mutationRestricted,
+                    onRecheck = { sourceId ->
+                        trashScope.launch { viewModel.reconcilePendingDispatcharrBookings(sourceId) }
+                    },
+                    onRetry = { requestId ->
+                        trashScope.launch { viewModel.retryPendingDispatcharrBooking(requestId) }
+                    },
+                    onDismiss = { requestId ->
+                        trashScope.launch { viewModel.dismissPendingDispatcharrBooking(requestId) }
+                    },
+                )
             }
         }
         if (serverRecordings.isNotEmpty()) {

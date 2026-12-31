@@ -374,6 +374,8 @@ internal fun PlayerBottomOsdBar(
             onCoalescedSeekFlush = onCoalescedSeekFlush,
             isCastConnected = state.cast.isConnected,
             allowsCastSeeking = state.cast.allowsCastSeeking,
+            liveSeekableRangeMs = sp.liveSeekableRangeMs,
+            confirmedPositionMs = sp.confirmedPositionMs,
         )
 
         // Keep frequent transport actions together and reveal secondary controls on demand.

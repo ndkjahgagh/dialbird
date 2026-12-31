@@ -281,16 +281,25 @@ final class Wave3BAppleRemediationTests: XCTestCase {
         engine.releaseSlot(slotId: 0)
     }
 
-    // MARK: - U02: Background PiP Ended Generation Callback
+    // MARK: - U02: Background PiP Ended Opaque Token Callback
 
-    func testU02BackgroundPipCallbackCarriesGeneration() {
+    func testU02BackgroundPipCallbackCarriesOpaqueToken() {
         let engine = ApplePlaybackEngine()
-        var receivedGeneration: UInt64?
-        engine.onSlot0PipEnded = { gen in
-            receivedGeneration = gen
+        var receivedToken: Int64?
+        engine.onSlot0PipEnded = { token in
+            receivedToken = token
         }
-        engine.onSlot0PipEnded?(7)
-        XCTAssertEqual(receivedGeneration, 7)
+        engine.setSlot0PipOwnerToken(7)
+        XCTAssertEqual(engine.currentSlot0PipOwnerToken(), 7)
+        engine.onSlot0PipEnded?(engine.currentSlot0PipOwnerToken())
+        XCTAssertEqual(receivedToken, 7)
+
+        // Clearing with a stale token must NOT disturb the newer active token.
+        engine.setSlot0PipOwnerToken(8)
+        engine.clearSlot0PipOwnerToken(matching: 7)
+        XCTAssertEqual(engine.currentSlot0PipOwnerToken(), 8)
+        engine.clearSlot0PipOwnerToken(matching: 8)
+        XCTAssertNil(engine.currentSlot0PipOwnerToken())
     }
 
     // MARK: - U04: AVPlayer -> MPVKit Semantic Track Handoff
@@ -681,7 +690,11 @@ final class Wave3BAppleRemediationTests: XCTestCase {
             lastAckProgressMs: nil,
             pendingOutboxState: "",
             tunerWaitActive: false,
-            unavailableSubtitleNote: ""
+            unavailableSubtitleNote: "",
+            serverDeclaredMethod: "DirectPlay",
+            observedVideoCodec: "hevc",
+            conversionEvidence: .serverDeclaredCopy,
+            tuneTiming: nil
         )
         let sliceA = ApplePlaybackDiagnosticsSlice(
             state: PlaybackDiagnosticsUiState(
@@ -783,5 +796,458 @@ final class Wave3BAppleRemediationTests: XCTestCase {
         XCTAssertTrue(group.hasMultipleCopies)
         XCTAssertEqual(group.copies.count, 2)
         XCTAssertEqual(group.primaryCopy.sourceKind, .localFile)
+    }
+
+    // MARK: - Round 2 Closure Tests (P06, U02, U04, T05, D04, T04, G03, S04, TuneTiming)
+
+    func testP06NeverPromotesPendingTargetOnNilAndCorrelatesMpvSeekSequence() throws {
+        var tracker = AppleSeekPositionTracker()
+        tracker.reset(generation: 1)
+        tracker.observeConfirmedTime(30_000, generation: 1)
+        XCTAssertEqual(tracker.confirmedPositionMs(for: 1), 30_000)
+
+        // Bug 1 regression: confirmSeek with nil or negative confirmedPositionMs MUST NOT promote pending targetMs.
+        let seqA = try XCTUnwrap(tracker.beginSeek(generation: 1, targetMs: 120_000))
+        XCTAssertNil(tracker.confirmSeek(generation: 1, sequence: seqA, confirmedPositionMs: nil))
+        XCTAssertEqual(tracker.confirmedPositionMs(for: 1), 30_000)
+        XCTAssertEqual(tracker.pendingSeekPositionMs(for: 1), 120_000)
+        XCTAssertNil(tracker.confirmSeek(generation: 1, sequence: seqA, confirmedPositionMs: -500))
+        XCTAssertEqual(tracker.confirmedPositionMs(for: 1), 30_000)
+        XCTAssertEqual(tracker.pendingSeekPositionMs(for: 1), 120_000)
+
+        // Bug 2 regression: MPV seek sequence correlation prevents delayed PLAYBACK_RESTART from seek A
+        // from falsely confirming newer seek B.
+        tracker.markSeekCommandCompleted(generation: 1, sequence: seqA, succeeded: true)
+        let seqB = try XCTUnwrap(tracker.beginSeek(generation: 1, targetMs: 240_000))
+        XCTAssertGreaterThan(seqB, seqA)
+
+        // Delayed PLAYBACK_RESTART from seek A arrives while seek B has not completed its COMMAND_REPLY yet.
+        tracker.markPlaybackRestartObserved(generation: 1)
+        XCTAssertNil(tracker.confirmSeek(generation: 1, sequence: nil, confirmedPositionMs: 120_400, requireCompletedCommand: true))
+        XCTAssertEqual(tracker.confirmedPositionMs(for: 1), 30_000)
+        XCTAssertEqual(tracker.pendingSeekPositionMs(for: 1), 240_000)
+        XCTAssertFalse(tracker.canConfirmPendingSeekFromTimePos(generation: 1))
+
+        // Seek B's COMMAND_REPLY succeeds, then PLAYBACK_RESTART arrives with temporarily unavailable time-pos (nil).
+        tracker.markSeekCommandCompleted(generation: 1, sequence: seqB, succeeded: true)
+        tracker.markPlaybackRestartObserved(generation: 1)
+        XCTAssertNil(tracker.confirmSeek(generation: 1, sequence: nil, confirmedPositionMs: nil, requireCompletedCommand: true))
+        XCTAssertEqual(tracker.confirmedPositionMs(for: 1), 30_000)
+        XCTAssertEqual(tracker.pendingSeekPositionMs(for: 1), 240_000)
+        XCTAssertTrue(tracker.canConfirmPendingSeekFromTimePos(generation: 1))
+
+        // Next valid finite time-pos confirms seek B at the exact backend-reported position.
+        let confirmedB = tracker.confirmSeek(generation: 1, sequence: nil, confirmedPositionMs: 239_650, requireCompletedCommand: true)
+        XCTAssertEqual(confirmedB, 239_650)
+        XCTAssertEqual(tracker.confirmedPositionMs(for: 1), 239_650)
+        XCTAssertNil(tracker.pendingSeekPositionMs(for: 1))
+
+        // Failed/rejected seek C clears pending without mutating confirmedMs.
+        let seqC = try XCTUnwrap(tracker.beginSeek(generation: 1, targetMs: 360_000))
+        tracker.markSeekCommandCompleted(generation: 1, sequence: seqC, succeeded: false)
+        XCTAssertEqual(tracker.confirmedPositionMs(for: 1), 239_650)
+        XCTAssertNil(tracker.pendingSeekPositionMs(for: 1))
+
+        // High-bit reply_userdata tagging separates MPV seek replies from loadfile openGeneration userdata.
+        let encoded = ApplePlayerSlotHandle.encodeMpvSeekReplyUserdata(seqB)
+        XCTAssertEqual(ApplePlayerSlotHandle.decodeMpvSeekSequence(fromReplyUserdata: encoded), seqB)
+        XCTAssertNil(ApplePlayerSlotHandle.decodeMpvSeekSequence(fromReplyUserdata: 42))
+    }
+
+    func testU02OpaqueSavedRecordingPipSessionTokenRejectsStaleSession() {
+        let suite = "com.dialbird.test.u02.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let tmpDb = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dialbird_u02_\(UUID().uuidString).db")
+            .path
+        defer { try? FileManager.default.removeItem(atPath: tmpDb) }
+
+        let engine = ApplePlaybackEngine()
+        let keychain = AppleKeychainStore(service: "com.dialbird.test.u02.\(UUID().uuidString)")
+        let strings = AppleStringsBridge()
+        let container = DialbirdAppleContainer(
+            dbPath: tmpDb,
+            playbackEngine: engine,
+            isTvDevice: false,
+            appVersion: "3.5.4",
+            supportsPip: true,
+            deviceModelName: "iPhoneTest",
+            keychainStore: keychain,
+            dvrDelegate: nil,
+            lanBridgeDelegate: AppleLanBridge.shared,
+            preferencesSuiteName: suite,
+            strings: AppleStringsBridgeFactory.shared.create(delegate: strings),
+            sportsBundleJsonLoader: { nil },
+            onLocaleChanged: { _ in },
+            onClearJellyfinArtworkCache: { },
+            onClearPlexArtworkCache: { },
+            dolbyVisionAvailable: { KotlinBoolean(bool: false) },
+            onLocalPlaybackActive: { _ in },
+            platformDownloadsDir: nil,
+            vodDownloadPlatformHost: nil,
+            reminderDelegate: nil
+        )
+        defer { container.dispose() }
+
+        let token1 = container.beginSavedRecordingPipSession()
+        XCTAssertGreaterThan(token1, 0)
+        XCTAssertEqual(container.currentSavedRecordingPipToken(), token1)
+
+        // Start a second saved-recording session; token2 must supersede token1.
+        let token2 = container.beginSavedRecordingPipSession()
+        XCTAssertGreaterThan(token2, token1)
+        XCTAssertEqual(container.currentSavedRecordingPipToken(), token2)
+
+        // Background while keeping saved-recording PiP active for session 2.
+        container.onBackground(keepLiveAudioAlive: false, keepPictureInPicture: true)
+        let revBefore = container.uiState.value.backgroundPipEndedRevision
+
+        // Stale delayed PiP-ended callback carrying token1 or an unrelated native slot counter MUST be ignored.
+        container.onPictureInPictureStoppedWhileBackgrounded(generation: KotlinLong(value: token1))
+        container.onPictureInPictureStoppedWhileBackgrounded(generation: KotlinLong(value: 99_999))
+        XCTAssertEqual(container.uiState.value.backgroundPipEndedRevision, revBefore)
+
+        // Exact token2 callback stops backgrounded session 2 and increments revision once.
+        container.onPictureInPictureStoppedWhileBackgrounded(generation: KotlinLong(value: token2))
+        XCTAssertEqual(container.uiState.value.backgroundPipEndedRevision, revBefore + 1)
+    }
+
+    func testU04IndependentAudioSubtitleHandoffAndUserIntentOverrides() {
+        let englishMain = AppleModelBuilders.shared.makeMediaTrackOption(
+            groupIndex: 0, trackIndex: 0, label: "English", language: "en-US",
+            isSelected: false, trackType: 1, rawLabel: "English", channelCount: 6,
+            mimeType: "eac3", isDefault: true, trackId: "1", isForced: false, isHearingImpaired: false
+        )
+        let englishAd = AppleModelBuilders.shared.makeMediaTrackOption(
+            groupIndex: 0, trackIndex: 1, label: "English AD", language: "en-US",
+            isSelected: false, trackType: 1, rawLabel: "English AD", channelCount: 2,
+            mimeType: "aac", isDefault: false, trackId: "2", isForced: false, isHearingImpaired: false
+        )
+        let frenchSdh = AppleModelBuilders.shared.makeMediaTrackOption(
+            groupIndex: 1, trackIndex: 0, label: "French SDH", language: "fr-CA",
+            isSelected: false, trackType: 3, rawLabel: "French SDH", channelCount: 0,
+            mimeType: "srt", isDefault: false, trackId: "11", isForced: false, isHearingImpaired: true
+        )
+        let frenchForced = AppleModelBuilders.shared.makeMediaTrackOption(
+            groupIndex: 1, trackIndex: 1, label: "French Forced", language: "fr-CA",
+            isSelected: false, trackType: 3, rawLabel: "French Forced", channelCount: 0,
+            mimeType: "srt", isDefault: false, trackId: "10", isForced: true, isHearingImpaired: false
+        )
+
+        let audioDesc = PendingMpvTrackDescriptor(
+            languageTag: "en-US", role: "descriptive", title: "English AD",
+            channelCount: 2, isForced: false, isSdh: false, isExplicitOff: false
+        )
+        let subDesc = PendingMpvTrackDescriptor(
+            languageTag: "fr-CA", role: "forced", title: "French Forced",
+            channelCount: 0, isForced: true, isSdh: false, isExplicitOff: false
+        )
+
+        // Scenario 1: Audio arrives before external subtitles settle; audio resolves WITHOUT dropping pendingSubtitle.
+        var handoff = PendingMpvTrackHandoff(
+            generation: 9,
+            audio: audioDesc,
+            subtitle: subDesc,
+            wasPaused: true,
+            createdAtUptimeSec: 100.0,
+            timeoutSec: 5.0
+        )
+        let step1 = handoff.resolveAvailableTracks(
+            audioTracks: [englishMain, englishAd],
+            subtitleTracks: [],
+            nowUptimeSec: 100.5
+        )
+        XCTAssertEqual(step1.matchedAudioTrackId, "2")
+        XCTAssertNil(step1.matchedSubtitleTrackId)
+        XCTAssertTrue(step1.shouldApplyPaused)
+        XCTAssertNil(handoff.pendingAudio)
+        XCTAssertNotNil(handoff.pendingSubtitle)
+        XCTAssertFalse(handoff.isFullyResolved)
+
+        // Embedded subtitle arrives first without matching the late sidecar -> pendingSubtitle remains armed.
+        let step2 = handoff.resolveAvailableTracks(
+            audioTracks: [englishMain, englishAd],
+            subtitleTracks: [frenchSdh],
+            nowUptimeSec: 101.0
+        )
+        XCTAssertNil(step2.matchedSubtitleTrackId)
+        XCTAssertNotNil(handoff.pendingSubtitle)
+        XCTAssertFalse(step2.shouldApplyPaused)
+
+        // Sidecar subtitle arrives -> matches independently and completes handoff.
+        let step3 = handoff.resolveAvailableTracks(
+            audioTracks: [englishMain, englishAd],
+            subtitleTracks: [frenchSdh, frenchForced],
+            nowUptimeSec: 101.4
+        )
+        XCTAssertEqual(step3.matchedSubtitleTrackId, "10")
+        XCTAssertTrue(handoff.isFullyResolved)
+
+        // Scenario 2: User calls play() and selects audio during load -> stale wasPaused & audio handoff are cleared,
+        // while pending subtitle handoff is preserved!
+        var overrideHandoff = PendingMpvTrackHandoff(
+            generation: 10,
+            audio: audioDesc,
+            subtitle: subDesc,
+            wasPaused: true,
+            createdAtUptimeSec: 200.0,
+            timeoutSec: 5.0
+        )
+        overrideHandoff.recordUserPlayPauseOverride()
+        overrideHandoff.recordUserTrackSelection(isAudio: true)
+        XCTAssertTrue(overrideHandoff.userOverrodePlayPauseDuringHandoff)
+        XCTAssertTrue(overrideHandoff.userSelectedAudioDuringHandoff)
+        XCTAssertFalse(overrideHandoff.userSelectedSubtitleDuringHandoff)
+        XCTAssertNil(overrideHandoff.pendingAudio)
+        XCTAssertNotNil(overrideHandoff.pendingSubtitle)
+
+        let overridePlan = overrideHandoff.resolveAvailableTracks(
+            audioTracks: [englishMain, englishAd],
+            subtitleTracks: [frenchSdh, frenchForced],
+            nowUptimeSec: 200.5
+        )
+        XCTAssertNil(overridePlan.matchedAudioTrackId)
+        XCTAssertFalse(overridePlan.shouldApplyPaused)
+        XCTAssertEqual(overridePlan.matchedSubtitleTrackId, "10")
+        XCTAssertTrue(overrideHandoff.isFullyResolved)
+
+        // Scenario 3: Timeout cleans up permanently missing subtitle tracks cleanly.
+        var expiring = PendingMpvTrackHandoff(
+            generation: 11,
+            audio: nil,
+            subtitle: subDesc,
+            wasPaused: false,
+            createdAtUptimeSec: 300.0,
+            timeoutSec: 5.0
+        )
+        _ = expiring.resolveAvailableTracks(audioTracks: [englishMain], subtitleTracks: [], nowUptimeSec: 306.0)
+        XCTAssertTrue(expiring.isFullyResolved)
+    }
+
+    func testT05WeakRefLifetimeDeallocationAndCapacityLeaseTriState() {
+        // Part 1: Explicit releaseAll() deallocates engine + slot with zero retain cycles and zero SIGSEGV.
+        weak var weakEngineExplicit: ApplePlaybackEngine?
+        weak var weakSlotExplicit: ApplePlayerSlotHandle?
+        autoreleasepool {
+            let engine = ApplePlaybackEngine()
+            let slot = engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle
+            XCTAssertNotNil(slot)
+            XCTAssertEqual(slot?.capacityLeaseState(), .unmetered)
+            weakEngineExplicit = engine
+            weakSlotExplicit = slot
+            engine.releaseAll()
+        }
+        XCTAssertNil(weakEngineExplicit)
+        XCTAssertNil(weakSlotExplicit)
+
+        // Part 2: Dropping engine + slot WITHOUT calling releaseAll() must STILL deallocate cleanly
+        // (proving weak `ownerEngine` breaks the Kotlin capacityEngine retain cycle and `deinit` never crashes).
+        weak var weakEngineImplicit: ApplePlaybackEngine?
+        weak var weakSlotImplicit: ApplePlayerSlotHandle?
+        autoreleasepool {
+            let engine = ApplePlaybackEngine()
+            let slot = engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle
+            XCTAssertNotNil(slot)
+            XCTAssertEqual(slot?.capacityLeaseState(), .unmetered)
+            weakEngineImplicit = engine
+            weakSlotImplicit = slot
+        }
+        XCTAssertNil(weakEngineImplicit)
+        XCTAssertNil(weakSlotImplicit)
+
+        // Part 3: Tri-state capacityLeaseState() distinguishes UNMETERED, HELD, and LOST.
+        let capacity = StreamCapacity(clockMs: { KotlinLong(value: 20_000) })
+        let leases = AppleViewerCapacityLeases(capacity: capacity)
+        let quota = ProviderQuota(account: "acct-tristate", limit: 1)
+        XCTAssertEqual(leases.leaseState(slotId: 0), .unmetered)
+        let gen = leases.beginOpen(slotId: 0)
+        XCTAssertEqual(
+            leases.acquire(slotId: 0, generation: gen, quota: quota, isAudible: { KotlinBoolean(bool: true) }, onPreempted: {}),
+            .acquired
+        )
+        XCTAssertEqual(leases.leaseState(slotId: 0), .held)
+        leases.release(slotId: 0)
+        XCTAssertEqual(leases.leaseState(slotId: 0), .lost)
+        leases.forget(slotId: 0)
+        XCTAssertEqual(leases.leaseState(slotId: 0), .unmetered)
+    }
+
+    func testD04CompanionSegmentAddressingAndMissingVsUnreachableClassification() {
+        let segPath = LanDvrCompanionClient.buildCompanionStreamPath(
+            encodedRecordingId: "rec-99",
+            partIndex: 0,
+            segmentId: "seg_nas_0",
+            manifestRevision: "rev-42"
+        )
+        XCTAssertEqual(segPath, "/api/dvr/recordings/rec-99/stream?segment=seg_nas_0&rev=rev-42")
+
+        let childPath = LanDvrCompanionClient.buildCompanionStreamPath(
+            encodedRecordingId: "rec-99",
+            partIndex: 1,
+            segmentId: "seg_local_1",
+            manifestRevision: "rev-42",
+            nestedRelPath: "hls/index.m3u8"
+        )
+        XCTAssertEqual(childPath, "/api/dvr/recordings/rec-99/stream/hls/index.m3u8?segment=seg_local_1&rev=rev-42")
+
+        let legacyPath = LanDvrCompanionClient.buildCompanionStreamPath(
+            encodedRecordingId: "rec-99",
+            partIndex: 2
+        )
+        XCTAssertEqual(legacyPath, "/api/dvr/recordings/rec-99/stream?part=2")
+
+        // Part 0 absent + Part 1 present MUST keep slot 0 as part 0 (.absent) and slot 1 as part 1 (.present)
+        // without ever shifting part 1 into slot 0.
+        let item = CompanionRecordingItem(
+            id: "rec-99",
+            channelId: "ch-1",
+            sourceId: "src-1",
+            channelTitle: "News",
+            title: "Evening News",
+            startMs: 1_000,
+            endMs: 2_000,
+            status: Recording.Companion.shared.PARTIAL,
+            detail: "",
+            streamReady: true,
+            partCount: 2,
+            segments: [
+                CompanionSegmentItem(segmentId: "seg_local_1", partIndex: 1, storage: "LOCAL", availability: "PRESENT"),
+                CompanionSegmentItem(segmentId: "seg_nas_0", partIndex: 0, storage: "NAS", availability: "ABSENT")
+            ],
+            manifestRevision: "rev-42"
+        )
+        let parts = LanDvrCompanionClient.buildPlaybackParts(for: item) { idx, segId, rev in
+            "http://127.0.0.1:9999/tok/rec-99/\(idx)/stream.ts?seg=\(segId ?? "")&rev=\(rev ?? "")"
+        }
+        XCTAssertEqual(parts.count, 2)
+        XCTAssertEqual(parts[0].partIndex, 0)
+        XCTAssertEqual(parts[0].segmentId, "seg_nas_0")
+        XCTAssertEqual(parts[0].manifestRevision, "rev-42")
+        XCTAssertEqual(parts[0].availability, .absent)
+        XCTAssertEqual(parts[1].partIndex, 1)
+        XCTAssertEqual(parts[1].segmentId, "seg_local_1")
+        XCTAssertEqual(parts[1].availability, .present)
+
+        // HTTP 404/410 (confirmed missing segment) vs HTTP 503 (temporarily unreachable NAS).
+        XCTAssertEqual(LanDvrCompanionClient.classifyStreamHttpStatus(404), .notFound)
+        XCTAssertEqual(LanDvrCompanionClient.classifyStreamHttpStatus(410), .notFound)
+        XCTAssertEqual(LanDvrCompanionClient.classifyStreamHttpStatus(503), .transientUnavailable(httpStatus: 503))
+        XCTAssertEqual(
+            SavedRecordingPlayerSheet.classifyPlaybackError(partAvailability: .absent, httpStatus: 404),
+            .missingSegment
+        )
+        XCTAssertEqual(
+            SavedRecordingPlayerSheet.classifyPlaybackError(partAvailability: .unreachable, httpStatus: 503),
+            .unreachableStorage
+        )
+    }
+
+    func testT04LiveBoundsG03ConversionEvidenceTuneTimingAndS04OutboxProvider() {
+        // T04: Live scrubber strictly uses backend SeekableRangeMs (e.g. 90s..100s) and confirmed clock.
+        let bounds = LiveTimelineBounds.resolve(
+            isLive: true,
+            liveRange: SeekableRangeMs(startMs: 90_000, endMs: 100_000),
+            confirmedPosMs: 96_000,
+            pendingSeekMs: nil,
+            fallbackPositionMs: 20_000,
+            fallbackDurationMs: 120_000
+        )
+        XCTAssertTrue(bounds.isLiveWindow)
+        XCTAssertEqual(bounds.minMs, 90_000)
+        XCTAssertEqual(bounds.maxMs, 100_000)
+        XCTAssertEqual(bounds.currentMs, 96_000)
+        XCTAssertEqual(bounds.behindLiveMs, 4_000)
+
+        // G03: ConversionEvidence.unknown NEVER yields a "Video converted" label.
+        XCTAssertNil(ApplePlaybackDiagnosticsFormatter.conversionLabelKey(for: .unknown))
+        XCTAssertNil(ApplePlaybackDiagnosticsFormatter.conversionLabelKey(for: nil))
+        XCTAssertEqual(
+            ApplePlaybackDiagnosticsFormatter.conversionLabelKey(for: .serverDeclaredCopy),
+            "player_diag_conversion_copy"
+        )
+        XCTAssertEqual(
+            ApplePlaybackDiagnosticsFormatter.conversionLabelKey(for: .serverDeclaredTranscode),
+            "player_diag_conversion_server_transcode"
+        )
+        XCTAssertEqual(
+            ApplePlaybackDiagnosticsFormatter.conversionLabelKey(for: .decoderObservedTranscode),
+            "player_diag_conversion_decoder_transcode"
+        )
+
+        // TuneTimingBreakdown formatting.
+        var timing = AppleTuneTimingState(requestStartMs: 1_000)
+        timing.mark(.responseHeaders, nowMs: 1_120)
+        timing.mark(.firstPacket, nowMs: 1_250)
+        timing.mark(.firstKeyframe, nowMs: 1_400)
+        timing.mark(.firstDecodedFrame, nowMs: 1_510)
+        timing.mark(.firstRenderedFrame, nowMs: 1_550)
+        let summary = ApplePlaybackDiagnosticsFormatter.tuneTimingSummary(timing.toKotlin())
+        XCTAssertEqual(summary, "HDR 120ms · PKT 250ms · KEY 400ms · DEC 510ms · RND 550ms")
+
+        // S04: Outbox provider badge distinguishes Jellyfin vs Plex entries.
+        let jfEntry = PlexOfflineProgressOutboxEntity(
+            profileId: "default",
+            plexUserUuid: "user-1",
+            serverMachineId: "jellyfin:srv-abc",
+            ratingKey: "item-1",
+            positionMs: 10_000,
+            durationMs: 60_000,
+            markedWatched: false,
+            updatedAtEpochMs: 100,
+            syncedAtEpochMs: nil,
+            retryCount: 0,
+            lastError: "",
+            syncState: PlexOfflineProgressOutboxEntity.companion.SYNC_STATE_CONFLICT,
+            failedOperation: "",
+            lastHttpStatus: 0,
+            timelineSyncedAtEpochMs: 0,
+            actionType: PlexOfflineProgressOutboxEntity.companion.ACTION_PROGRESS,
+            baselineKnown: false,
+            baselineWatched: false,
+            baselinePositionMs: 0,
+            baselineLastPlayedMs: 0,
+            lastConfirmedPositionMs: 0,
+            lastConfirmedEpochMs: 0,
+            conflictRemoteWatched: false,
+            conflictRemotePositionMs: 25_000,
+            conflictRemoteLastPlayedMs: 0,
+            mediaSourceId: "",
+            providerServerId: "srv-abc",
+            lastAttemptEpochMs: 0,
+            queueRevision: 1
+        )
+        let plexEntry = PlexOfflineProgressOutboxEntity(
+            profileId: "default",
+            plexUserUuid: "user-1",
+            serverMachineId: "plex-machine-99",
+            ratingKey: "rk-1",
+            positionMs: 10_000,
+            durationMs: 60_000,
+            markedWatched: false,
+            updatedAtEpochMs: 100,
+            syncedAtEpochMs: nil,
+            retryCount: 0,
+            lastError: "",
+            syncState: PlexOfflineProgressOutboxEntity.companion.SYNC_STATE_BLOCKED,
+            failedOperation: "",
+            lastHttpStatus: 0,
+            timelineSyncedAtEpochMs: 0,
+            actionType: PlexOfflineProgressOutboxEntity.companion.ACTION_PROGRESS,
+            baselineKnown: false,
+            baselineWatched: false,
+            baselinePositionMs: 0,
+            baselineLastPlayedMs: 0,
+            lastConfirmedPositionMs: 0,
+            lastConfirmedEpochMs: 0,
+            conflictRemoteWatched: false,
+            conflictRemotePositionMs: 0,
+            conflictRemoteLastPlayedMs: 0,
+            mediaSourceId: "",
+            providerServerId: "",
+            lastAttemptEpochMs: 0,
+            queueRevision: 1
+        )
+        XCTAssertEqual(SettingsView.outboxProviderKey(for: jfEntry), "jellyfin_label")
+        XCTAssertEqual(SettingsView.outboxProviderKey(for: plexEntry), "plex_label")
     }
 }

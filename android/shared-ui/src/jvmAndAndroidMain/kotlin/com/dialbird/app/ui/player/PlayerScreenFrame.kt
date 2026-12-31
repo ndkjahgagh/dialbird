@@ -77,6 +77,10 @@ internal fun PlayerProgressPollerLeaf(
     onSeekDiscontinuity: (Long) -> Unit,
 ) {
     val playerPoolRevision by viewModel.playerPoolRevision.collectAsStateMultiplatform()
+    LaunchedEffect(sp.liveSeekableRangeMs, sp.confirmedPositionMs) {
+        progressState.liveSeekableRangeMs = sp.liveSeekableRangeMs
+        progressState.confirmedPositionMs = sp.confirmedPositionMs
+    }
     val needsProgressPolling = (
         showOsd ||
             isTabletopMode ||
@@ -140,10 +144,28 @@ internal fun PlayerProgressPollerLeaf(
                 lastWallMs = nowWallMs
                 progressState.positionMs = safePos
                 progressState.durationMs = viewModel.playerTitleDuration(slotHandle.durationMs()?.takeIf { it > 0L } ?: 0L)
-                progressState.liveBehindMs = if (sp.isLiveStream && (liveTimeshiftSec > 0 || sp.isPaused)) {
+                val seekableRange = if (sp.isLiveStream) {
+                    slotHandle.seekableRangeMs()?.takeIf { it.startMs >= 0L && it.endMs >= it.startMs }
+                } else {
+                    null
+                }
+                val confirmedPos = slotHandle.confirmedPositionMs()?.takeIf { it >= 0L }
+                progressState.liveSeekableRangeMs = seekableRange
+                progressState.confirmedPositionMs = confirmedPos
+                val rawBehindMs = if (sp.isLiveStream && (liveTimeshiftSec > 0 || sp.isPaused)) {
                     viewModel.playback.getLiveBehindOffsetMs()
                 } else {
                     0L
+                }
+                progressState.liveBehindMs = if (sp.isLiveStream && liveTimeshiftSec > 0) {
+                    resolveLiveTimelineWindowMs(
+                        liveTimeshiftSec = liveTimeshiftSec,
+                        liveSeekableRangeMs = seekableRange,
+                        confirmedPositionMs = confirmedPos,
+                        fallbackLiveBehindMs = rawBehindMs,
+                    ).behindLiveMs
+                } else {
+                    rawBehindMs
                 }
                 if (sp.supportsSkipSegments &&
                     jellyfinSkipMode == JellyfinSkipSegmentMode.AUTO_SKIP &&

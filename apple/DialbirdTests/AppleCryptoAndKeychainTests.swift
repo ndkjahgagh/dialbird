@@ -344,7 +344,9 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             contentRating: "TV-14",
             autoRuleId: nil,
             userOverridden: false,
-            programUid: ""
+            programUid: "",
+            alarmRevision: 0,
+            appliedAlarmRevision: 0
         )
         let trim = ScheduledWindowTrim(
             recordingId: "rec-prev",

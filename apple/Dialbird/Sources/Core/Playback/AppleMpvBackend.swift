@@ -1045,10 +1045,25 @@ extension ApplePlayerSlotHandle {
                     }
                     continue
                 case MPV_EVENT_COMMAND_REPLY:
-                    guard event.pointee.reply_userdata != 0 else { break }
-                    self.handleLoadStatus(event.pointee.error, generation: event.pointee.reply_userdata, coordinator: coordinator)
+                    let userdata = event.pointee.reply_userdata
+                    guard userdata != 0 else { break }
+                    if let seekSeq = Self.decodeMpvSeekSequence(fromReplyUserdata: userdata) {
+                        if let eventOpenGen = coordinator.acceptedOpenGenerationValue(),
+                           self.isCurrentGeneration(eventOpenGen) {
+                            self.handleMpvSeekCommandReply(
+                                generation: eventOpenGen,
+                                sequence: seekSeq,
+                                error: event.pointee.error
+                            )
+                        }
+                    } else {
+                        self.handleLoadStatus(event.pointee.error, generation: userdata, coordinator: coordinator)
+                    }
                 case MPV_EVENT_START_FILE:
-                    _ = coordinator.handleStartFile()
+                    if let startedGen = coordinator.handleStartFile(),
+                       self.isCurrentGeneration(startedGen) {
+                        self.recordTuneTimingStage(generation: startedGen, stage: .responseHeaders)
+                    }
                 case MPV_EVENT_SEEK:
                     if let gen = coordinator.acceptedOpenGenerationValue() {
                         self.beginSeek(generation: gen)
@@ -1082,11 +1097,13 @@ extension ApplePlayerSlotHandle {
                 case MPV_EVENT_FILE_LOADED:
                     guard let eventOpenGen = coordinator.acceptedOpenGenerationValue(),
                           self.isCurrentGeneration(eventOpenGen) else { break }
+                    self.recordTuneTimingStage(generation: eventOpenGen, stage: .firstPacket)
                     self.attachExternalSubtitlesToMpv(mpv, expectedOpenGeneration: eventOpenGen)
                 case MPV_EVENT_PLAYBACK_RESTART:
                     guard shouldContinue(),
                           let eventOpenGen = coordinator.acceptedOpenGenerationValue(),
                           self.isCurrentGeneration(eventOpenGen) else { break }
+                    self.recordTuneTimingStage(generation: eventOpenGen, stage: .firstKeyframe)
                     let paused = self.mpvGetFlag(mpv, "pause")
                     var restartedPosSec: Double = 0
                     let restartedPosMs: Int64? = (mpv_get_property(mpv, "time-pos", MPV_FORMAT_DOUBLE, &restartedPosSec) >= 0 && restartedPosSec.isFinite && restartedPosSec >= 0)
@@ -1146,6 +1163,7 @@ extension ApplePlayerSlotHandle {
                                 self.stateLock.lock()
                                 let isNonLive = (self.currentConfig?.isLive == false)
                                 self.stateLock.unlock()
+                                self.engine?.recordSlotHttpError(slotId: self.slotId, statusCode: httpStatus)
                                 self.engine?.emitSlotError(
                                     slotId: self.slotId,
                                     errorCode: .unavailable,
@@ -1299,6 +1317,7 @@ extension ApplePlayerSlotHandle {
         let hasVideo = mpv_get_property(mpv, "video-pts", MPV_FORMAT_DOUBLE, &pts) >= 0 && pts.isFinite
         let audioOnly = !hasVideo && mpvGetString(mpv, "vid") == "no" && mpvGetInt64(mpv, "aid") > 0
         guard hasVideo || audioOnly else { return }
+        self.recordTuneTimingStage(generation: generation, stage: .firstRenderedFrame)
         engine.reportFirstOutput(slotId: slotId, generation: state.prepGen, streamUrl: state.currentStreamUrl)
         stateLock.lock()
         if openGeneration == generation { firstMpvOutputGeneration = generation }
@@ -1554,69 +1573,53 @@ extension ApplePlayerSlotHandle {
         )
         if let expectedGeneration, !isCurrentGeneration(expectedGeneration) { return }
 
-        // U04: Apply semantic track & pause handoff once MPVKit tracks populate for the matching open generation.
-        var handoffToApply: PendingMpvTrackHandoff? = nil
+        // U04: Resolve audio, subtitle, and paused handoff INDEPENDENTLY so early audio tracks
+        // never drop late-arriving external/embedded subtitles, and stale wasPaused never overwrites
+        // newer user play()/pause() or track selections performed while MPV was loading.
+        var resolutionPlan: PendingMpvTrackHandoff.ResolutionPlan? = nil
+        var handoffGeneration: UInt64 = 0
         if !audioOpts.isEmpty || !tagged.isEmpty {
             stateLock.lock()
             let curGen = expectedGeneration ?? openGeneration
-            if let pending = pendingTrackHandoff, pending.generation == curGen, openGeneration == curGen {
-                handoffToApply = pending
-                pendingTrackHandoff = nil
+            if var pending = pendingTrackHandoff, pending.generation == curGen, openGeneration == curGen {
+                let plan = pending.resolveAvailableTracks(audioTracks: audioOpts, subtitleTracks: tagged)
+                handoffGeneration = pending.generation
+                pendingTrackHandoff = pending.isFullyResolved ? nil : pending
+                if plan.didResolveAny {
+                    resolutionPlan = plan
+                }
             }
             stateLock.unlock()
         }
-        if let handoff = handoffToApply {
+        if let plan = resolutionPlan {
             var reselectNeeded = false
-            if let audioDesc = handoff.audio,
-               let matchedAudioId = AppleModelBuilders.shared.matchHandoffTrack(
-                languageTag: audioDesc.languageTag,
-                role: audioDesc.role,
-                title: audioDesc.title,
-                channelCount: audioDesc.channelCount,
-                isForced: audioDesc.isForced,
-                isSdh: audioDesc.isSdh,
-                isExplicitOff: audioDesc.isExplicitOff,
-                candidates: audioOpts
-               ) {
+            if let matchedAudioId = plan.matchedAudioTrackId {
                 if mpv_set_property_string(mpv, "aid", matchedAudioId) >= 0 {
                     stateLock.lock()
-                    if openGeneration == handoff.generation { selectedAudioOverride = matchedAudioId }
+                    if openGeneration == handoffGeneration { selectedAudioOverride = matchedAudioId }
                     stateLock.unlock()
                     reselectNeeded = true
                 }
             }
-            if let subDesc = handoff.subtitle {
-                if subDesc.isExplicitOff {
-                    if mpv_set_property_string(mpv, "sid", "no") >= 0 {
-                        stateLock.lock()
-                        if openGeneration == handoff.generation { selectedSubtitleOverride = "no" }
-                        stateLock.unlock()
-                        reselectNeeded = true
-                    }
-                } else if let matchedSubId = AppleModelBuilders.shared.matchHandoffTrack(
-                    languageTag: subDesc.languageTag,
-                    role: subDesc.role,
-                    title: subDesc.title,
-                    channelCount: subDesc.channelCount,
-                    isForced: subDesc.isForced,
-                    isSdh: subDesc.isSdh,
-                    isExplicitOff: subDesc.isExplicitOff,
-                    candidates: tagged
-                ) {
-                    if mpv_set_property_string(mpv, "sid", matchedSubId) >= 0 {
-                        stateLock.lock()
-                        if openGeneration == handoff.generation { selectedSubtitleOverride = matchedSubId }
-                        stateLock.unlock()
-                        reselectNeeded = true
-                    }
+            if let matchedSubId = plan.matchedSubtitleTrackId {
+                if mpv_set_property_string(mpv, "sid", matchedSubId) >= 0 {
+                    stateLock.lock()
+                    if openGeneration == handoffGeneration { selectedSubtitleOverride = matchedSubId }
+                    stateLock.unlock()
+                    reselectNeeded = true
                 }
             }
-            if handoff.wasPaused {
-                var pauseFlag: Int32 = 1
-                _ = mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &pauseFlag)
-                mpvStateLock.lock()
-                mpvPaused = true
-                mpvStateLock.unlock()
+            if plan.shouldApplyPaused {
+                stateLock.lock()
+                let stillWantsPaused = (openGeneration == handoffGeneration) && (currentConfig?.playWhenReady == false)
+                stateLock.unlock()
+                if stillWantsPaused {
+                    var pauseFlag: Int32 = 1
+                    _ = mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &pauseFlag)
+                    mpvStateLock.lock()
+                    mpvPaused = true
+                    mpvStateLock.unlock()
+                }
             }
             if reselectNeeded {
                 refreshMpvTracks(mpv, expectedGeneration: expectedGeneration)

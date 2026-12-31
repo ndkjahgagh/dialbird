@@ -59,7 +59,9 @@ extension LiveGuideView {
                 }
 
                 HStack(spacing: 10) {
-                    ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 46)
+                    ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 46) {
+                        model.reportChannelLogoLoadFailed(channelId: ch.channelId, sourceId: ch.sourceId)
+                    }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(model.store.resolveDisplayChannelTitle(channel: ch, state: st))
                             .font(DialbirdTheme.font(17, weight: .bold))
@@ -117,7 +119,7 @@ extension LiveGuideView {
                         .buttonStyle(.bordered)
                     } else if eligibility.primaryAction == .scheduleRecording, let prog = targetProg {
                         Button(model.loc("guide_schedule_recording")) {
-                            scheduleGuideRecording(channel: ch, program: prog, state: st, canDispatcharr: canDispatcharr)
+                            requestGuideRecording(channel: ch, program: prog, state: st, canDispatcharr: canDispatcharr)
                         }
                         .disabled(recordingPending)
                         .buttonStyle(.dialbirdPrimary)
@@ -185,6 +187,11 @@ extension LiveGuideView {
                             Text("\(DialbirdTimeFormatter.formatClockTime(epochSec: prog.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)) - \(DialbirdTimeFormatter.formatClockTime(epochSec: prog.endEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))")
                                 .font(DialbirdTheme.font(12, weight: .medium))
                                 .foregroundStyle(theme.accentText)
+                            if prog.isEndTimeInferred {
+                                Label(model.loc("guide_inferred_end_badge"), systemImage: "clock.badge.exclamationmark")
+                                    .font(DialbirdTheme.font(11, weight: .semibold))
+                                    .foregroundStyle(theme.warning)
+                            }
                             if !prog.description_.isEmpty {
                                 Text(prog.description_)
                                     .font(DialbirdTheme.font(12))
@@ -223,7 +230,7 @@ extension LiveGuideView {
                                     if st.enabledModules.effectiveDvr && !st.isMutationRestricted && prog.endEpochSec > nowSec {
                                         if eligibility.canRecord && eligibility.primaryAction != .scheduleRecording {
                                             Button(model.loc("guide_record_program")) {
-                                                scheduleGuideRecording(channel: ch, program: prog, state: st, canDispatcharr: canDispatcharr)
+                                                requestGuideRecording(channel: ch, program: prog, state: st, canDispatcharr: canDispatcharr)
                                             }
                                             .disabled(recordingPending)
                                             .buttonStyle(.bordered)
@@ -683,13 +690,39 @@ extension LiveGuideView {
         }
     }
 
-    func scheduleGuideRecording(
+    func requestGuideRecording(
         channel ch: ChannelEntity,
         program prog: EpgProgramEntity,
         state st: MainUiState,
         canDispatcharr: Bool
     ) {
         guard !recordingPending, !model.currentState.isMutationRestricted else { return }
+        if prog.isEndTimeInferred {
+            pendingInferredEndRecording = PendingInferredEndRecording(
+                channel: ch,
+                program: prog,
+                canDispatcharr: canDispatcharr
+            )
+            return
+        }
+        scheduleGuideRecording(
+            channel: ch,
+            program: prog,
+            state: st,
+            canDispatcharr: canDispatcharr,
+            postPaddingOverride: nil
+        )
+    }
+
+    func scheduleGuideRecording(
+        channel ch: ChannelEntity,
+        program prog: EpgProgramEntity,
+        state st: MainUiState,
+        canDispatcharr: Bool,
+        postPaddingOverride: Int32? = nil
+    ) {
+        guard !recordingPending, !model.currentState.isMutationRestricted else { return }
+        let effectivePostPad = postPaddingOverride ?? st.dvrPostPaddingMin
         recordingPending = true
         recordingResult = nil
         Task { @MainActor in
@@ -703,7 +736,7 @@ extension LiveGuideView {
                         startMs: prog.startEpochSec * 1000,
                         endMs: prog.endEpochSec * 1000,
                         prePaddingMin: st.dvrPrePaddingMin,
-                        postPaddingMin: st.dvrPostPaddingMin
+                        postPaddingMin: effectivePostPad
                     )
                 } else {
                     err = try await model.store.addRecording(
@@ -712,7 +745,7 @@ extension LiveGuideView {
                         startMs: prog.startEpochSec * 1000,
                         endMs: prog.endEpochSec * 1000,
                         prePaddingMin: st.dvrPrePaddingMin,
-                        postPaddingMin: st.dvrPostPaddingMin
+                        postPaddingMin: effectivePostPad
                     )
                 }
                 guard st.activeProfile.id == model.currentState.activeProfile.id else { return }

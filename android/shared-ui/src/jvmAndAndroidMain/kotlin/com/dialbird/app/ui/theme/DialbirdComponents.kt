@@ -26,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -410,11 +411,19 @@ internal fun resolveChannelLogoPlateColor(
     colors.pillIdle
 }
 
+/** Live Dispatcharr: Reports runtime channel logo HTTP/decode failures separate from missing upstream logo URLs. */
+val LocalChannelLogoLoadFailureReporter =
+    staticCompositionLocalOf<((channelId: String, sourceId: String) -> Unit)?> { null }
+
+internal fun shouldReportChannelLogoLoadFailure(logoUrl: String, isErrorState: Boolean): Boolean =
+    isErrorState && logoUrl.trim().isNotEmpty()
+
 @Composable
 fun ChannelBadgeOrLogo(
     channel: ChannelEntity,
     size: Dp = 44.dp,
     logoBackingOverride: Color? = null,
+    onLogoLoadFailed: ((channelId: String, sourceId: String) -> Unit)? = LocalChannelLogoLoadFailureReporter.current,
 ) {
     // A group often covers a whole lineup. Prefer the station's own initials for missing artwork.
     val code = channel.callSign.ifBlank { channel.network }.ifBlank { channel.title }
@@ -445,6 +454,8 @@ fun ChannelBadgeOrLogo(
     var loaded by remember(req, loader) {
         mutableStateOf(loader.memoryCache?.get(MemoryCache.Key(logoUrl)) != null)
     }
+    var reportedFailure by remember(req, channel.channelId, channel.sourceId) { mutableStateOf(false) }
+    val latestOnLogoLoadFailed by rememberUpdatedState(onLogoLoadFailed)
     val painter = rememberAsyncImagePainter(
         model = req,
         imageLoader = loader,
@@ -452,6 +463,10 @@ fun ChannelBadgeOrLogo(
         onState = { state ->
             loaded = state is AsyncImagePainter.State.Success ||
                 (state is AsyncImagePainter.State.Loading && state.painter != null)
+            if (!reportedFailure && shouldReportChannelLogoLoadFailure(logoUrl, state is AsyncImagePainter.State.Error)) {
+                reportedFailure = true
+                latestOnLogoLoadFailed?.invoke(channel.channelId, channel.sourceId)
+            }
         },
     )
     Box(

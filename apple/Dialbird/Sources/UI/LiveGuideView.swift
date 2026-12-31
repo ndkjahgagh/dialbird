@@ -7,6 +7,13 @@ extension EpgSearchResult {
     }
 }
 
+struct PendingInferredEndRecording: Identifiable {
+    let channel: ChannelEntity
+    let program: EpgProgramEntity
+    let canDispatcharr: Bool
+    var id: String { "\(channel.channelId):\(program.startEpochSec):\(program.endEpochSec)" }
+}
+
 struct LiveGuideView: View {
     @State var paneWidth: CGFloat = 0
     #if os(tvOS)
@@ -16,6 +23,7 @@ struct LiveGuideView: View {
     #endif
     @State var recordingPending = false
     @State var recordingResult: String?
+    @State var pendingInferredEndRecording: PendingInferredEndRecording? = nil
     @State var peers: [(peer: ChannelEntity, choice: AppleChannelGroupingChoice)] = []
     @State var canArchiveCatchup = false
 
@@ -387,6 +395,7 @@ struct LiveGuideView: View {
         .onChange(of: st.activeProfile.id) { _, _ in
             pendingQuery = nil
             recordingResult = nil
+            pendingInferredEndRecording = nil
             focusRestoreTask?.cancel()
             cancelReplayReturn()
             windowPrograms = [:]
@@ -437,6 +446,41 @@ struct LiveGuideView: View {
         }
         .sheet(isPresented: $showHiddenChannelsSheet) {
             AppleHiddenChannelsSheet().id(st.activeProfile.id)
+        }
+        .alert(
+            model.loc("guide_inferred_end_record_title"),
+            isPresented: Binding(
+                get: { pendingInferredEndRecording != nil },
+                set: { if !$0 { pendingInferredEndRecording = nil } }
+            ),
+            presenting: pendingInferredEndRecording
+        ) { pending in
+            Button(model.loc("guide_inferred_end_record_extra_pad_btn")) {
+                let extraPad = max(st.dvrPostPaddingMin, 30)
+                pendingInferredEndRecording = nil
+                scheduleGuideRecording(
+                    channel: pending.channel,
+                    program: pending.program,
+                    state: model.currentState,
+                    canDispatcharr: pending.canDispatcharr,
+                    postPaddingOverride: extraPad
+                )
+            }
+            Button(model.loc("guide_inferred_end_record_default_btn")) {
+                pendingInferredEndRecording = nil
+                scheduleGuideRecording(
+                    channel: pending.channel,
+                    program: pending.program,
+                    state: model.currentState,
+                    canDispatcharr: pending.canDispatcharr,
+                    postPaddingOverride: nil
+                )
+            }
+            Button(model.loc("common_cancel"), role: .cancel) {
+                pendingInferredEndRecording = nil
+            }
+        } message: { pending in
+            Text(model.loc("guide_inferred_end_record_body", pending.program.title))
         }
         .task(id: filterKey) {
             let snapshotBox = UncheckedSendable(value: st)

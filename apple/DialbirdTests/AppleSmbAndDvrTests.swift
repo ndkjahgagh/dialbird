@@ -875,7 +875,9 @@ final class AppleSmbAndDvrTests: XCTestCase {
             contentRating: "",
             autoRuleId: nil,
             userOverridden: false,
-            programUid: ""
+            programUid: "",
+            alarmRevision: 0,
+            appliedAlarmRevision: 0
         )
         XCTAssertTrue(bridge.isChasePlayReady(item: activeCompanionRec))
         // Use explicit part metadata so this test never probes the dummy LAN server.
@@ -941,7 +943,9 @@ final class AppleSmbAndDvrTests: XCTestCase {
                 contentRating: "",
                 autoRuleId: nil,
                 userOverridden: false,
-                programUid: ""
+                programUid: "",
+                alarmRevision: 0,
+                appliedAlarmRevision: 0
             )
         }
 

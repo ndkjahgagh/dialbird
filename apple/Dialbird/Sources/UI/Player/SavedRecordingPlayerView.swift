@@ -12,6 +12,12 @@ struct SavedRecordingTarget: Identifiable {
     let dispatcharrSession: DispatcharrPlayback?
     let headers: [String: String]
     var allowPrivateLan: Bool = false
+    var companionParts: [ResolvedCompanionPlaybackPart] = []
+
+    func companionPart(at index: Int) -> ResolvedCompanionPlaybackPart? {
+        guard index >= 0 && index < companionParts.count else { return nil }
+        return companionParts[index]
+    }
 
     /// Honors explicit LAN URLs as well as configured split-DNS Dispatcharr origins
     /// (matching Android `MainViewModel.createSavedRecordingPlayer`).
@@ -161,7 +167,43 @@ struct SavedRecordingPlayerSheet: View {
     @State private var phase: SavedRecordingPlaybackPhase = .loading
     @State private var isOpening = true
     @State private var recordingCues: [TextCue] = []
+    enum CompanionPartErrorKind: Equatable, Sendable {
+        case generic
+        case missingSegment
+        case unreachableStorage
+    }
+
+    /// D04: Distinguishes missing/deleted NAS segments (`404`/`410` or `.absent`) from
+    /// temporarily unreachable NAS storage (`502`/`503` or `.unreachable`).
+    static func classifyPlaybackError(
+        partAvailability: CompanionSegmentItem.Availability?,
+        httpStatus: Int32?
+    ) -> CompanionPartErrorKind {
+        if let code = httpStatus {
+            switch LanDvrCompanionClient.classifyStreamHttpStatus(Int(code)) {
+            case .notFound:
+                return .missingSegment
+            case .transientUnavailable:
+                if code == 502 || code == 503 || code == 504 {
+                    return .unreachableStorage
+                }
+            case .available:
+                break
+            }
+        }
+        switch partAvailability {
+        case .absent:
+            return .missingSegment
+        case .unreachable:
+            return .unreachableStorage
+        case .present, .none:
+            return .generic
+        }
+    }
+
     @State private var openFailed = false
+    @State private var partErrorKind: CompanionPartErrorKind = .generic
+    @State private var pipOwnerToken: Int64? = nil
     // Resume bookkeeping must not invalidate the whole HUD every half-second.
     private final class ResumeClock { var lastPartPositionMs: Int64 = 0 }
     @State private var resumeClock = ResumeClock()
@@ -491,6 +533,14 @@ struct SavedRecordingPlayerSheet: View {
                 }
                 if current == .failed {
                     activeAdPromptMarker = nil
+                    let httpStatus = model.playbackEngine.lastSlotHttpError(slotId: 0)
+                    let classified = Self.classifyPlaybackError(
+                        partAvailability: target.companionPart(at: currentPartIndex)?.availability,
+                        httpStatus: httpStatus
+                    )
+                    if classified != .generic || partErrorKind == .generic {
+                        partErrorKind = classified
+                    }
                     continue
                 }
                 let slot = model.playbackEngine.acquireSlot(slotId: 0)
@@ -553,7 +603,7 @@ struct SavedRecordingPlayerSheet: View {
                 return
             }
             lastPersistedPipRevision = model.playerSlice.backgroundPipEndedRevision
-            model.store.setSavedRecordingOpen(open: true)
+            pipOwnerToken = model.beginSavedRecordingPipSession()
             let initialPartIndex: Int
             if target.dispatcharrSession != nil {
                 initialPartIndex = 0
@@ -887,11 +937,24 @@ struct SavedRecordingPlayerSheet: View {
 
     private var playbackErrorCard: some View {
         let dark = theme.darkOverlayTheme
+        let titleKey: String
+        let bodyKey: String
+        switch partErrorKind {
+        case .missingSegment:
+            titleKey = "recordings_segment_missing_title"
+            bodyKey = "recordings_segment_missing_body"
+        case .unreachableStorage:
+            titleKey = "recordings_segment_unreachable_title"
+            bodyKey = "recordings_segment_unreachable_body"
+        case .generic:
+            titleKey = "recordings_decode_error_title"
+            bodyKey = "recordings_decode_error_body"
+        }
         return VStack(alignment: .leading, spacing: 12) {
-            Text(model.loc("recordings_decode_error_title"))
+            Text(model.loc(titleKey))
                 .font(DialbirdTheme.font(16, weight: .bold))
                 .foregroundStyle(dark.overlayText)
-            Text(model.loc("recordings_decode_error_body"))
+            Text(model.loc(bodyKey))
                 .font(DialbirdTheme.font(13))
                 .foregroundStyle(dark.overlayTextMuted)
             HStack(spacing: 10) {
@@ -906,6 +969,13 @@ struct SavedRecordingPlayerSheet: View {
                 #if os(tvOS)
                 .focused($focusedArea, equals: .retry)
                 #endif
+                if currentPartIndex + 1 < target.urls.count {
+                    Button(model.loc("common_continue")) {
+                        switchPart(to: currentPartIndex + 1)
+                    }
+                    .buttonStyle(.bordered)
+                    .foregroundStyle(dark.overlayText)
+                }
                 Button(model.loc("common_close")) {
                     closePlayback()
                 }
@@ -982,10 +1052,22 @@ struct SavedRecordingPlayerSheet: View {
         isOpening = true
         recordingCues = []
         openFailed = false
+        partErrorKind = .generic
         didPersistEnded = false
         phase = .loading
         let st = model.currentState
+        let companionPart = target.companionPart(at: index)
         let url = target.urls[index]
+        if companionPart?.availability == .absent || url.isEmpty {
+            partErrorKind = Self.classifyPlaybackError(
+                partAvailability: companionPart?.availability ?? .absent,
+                httpStatus: nil
+            )
+            openFailed = true
+            isOpening = false
+            phase = .failed
+            return
+        }
         let req = AppleModelBuilders.shared.makePlaybackRequest(
             url: url,
             userAgent: st.defaultUserAgent,
@@ -1182,7 +1264,8 @@ struct SavedRecordingPlayerSheet: View {
             persistCurrentProgress(ended: phase == .ended)
         }
         model.playbackEngine.releaseSlot(slotId: 0)
-        model.store.setSavedRecordingOpen(open: false)
+        model.endSavedRecordingPipSession(token: pipOwnerToken)
+        pipOwnerToken = nil
         onClose()
     }
 }

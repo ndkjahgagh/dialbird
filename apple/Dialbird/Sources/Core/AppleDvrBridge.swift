@@ -264,7 +264,9 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
             contentRating: nonBlank(localItem?.contentRating) ?? item.contentRating ?? "",
             autoRuleId: localItem?.autoRuleId,
             userOverridden: localItem?.userOverridden ?? false,
-            programUid: localItem?.programUid ?? ""
+            programUid: localItem?.programUid ?? "",
+            alarmRevision: localItem?.alarmRevision ?? 0,
+            appliedAlarmRevision: localItem?.appliedAlarmRevision ?? 0
         )
     }
 
@@ -418,6 +420,14 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
     }
 
     func resolvePlaybackUris(item: Recording, knownPartCount: Int?) -> [String] {
+        resolvePlaybackUris(item: item, knownPartCount: knownPartCount, companionItem: nil)
+    }
+
+    func resolvePlaybackUris(
+        item: Recording,
+        knownPartCount: Int? = nil,
+        companionItem: CompanionRecordingItem?
+    ) -> [String] {
         var uris: [String] = []
         let smbUrl: String? = {
             guard let smbRel = item.smbRelativePath, !smbRel.isEmpty,
@@ -433,6 +443,23 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         if !isCompanionReplayLocked(),
            let safeId = Self.sanitizedRecordingId(item.id),
            let server = pairedOwner(of: safeId) {
+            // D04: When authoritative Companion segment metadata is available, address every part
+            // by immutable segmentId + manifestRevision without ever shifting part 1 into part 0.
+            if let comp = companionItem, let segments = comp.segments, !segments.isEmpty {
+                let parts = LanDvrCompanionClient.buildPlaybackParts(for: comp) { partIdx, segId, rev in
+                    self.companion.playbackLoopbackUrl(
+                        recordingId: safeId,
+                        partIndex: partIdx,
+                        segmentId: segId,
+                        manifestRevision: rev,
+                        expectedServer: server
+                    )
+                }
+                let urls = parts.compactMap(\.streamUrl)
+                if !urls.isEmpty {
+                    return urls
+                }
+            }
             let part0Probe: CompanionPartProbeResult = {
                 guard smbUrl != nil else { return .available }
                 return probeCompanionPart0Status(recordingId: safeId, expectedServer: server)
@@ -442,13 +469,24 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
                 hasDirectSmb: smbUrl != nil
             )
             if companionHasPart0,
-               let firstLoop = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: 0, expectedServer: server) {
+               let firstLoop = companion.playbackLoopbackUrl(
+                   recordingId: safeId,
+                   partIndex: 0,
+                   manifestRevision: companionItem?.manifestRevision,
+                   expectedServer: server
+               ) {
                 uris.append(firstLoop)
                 // H14: prefer explicit Companion partCount when provided; otherwise probe bounded additional parts
                 // independently of failoverCount so restarted/resumed multi-part recordings never drop later sessions.
-                if let explicitCount = knownPartCount, explicitCount >= 1 {
+                let effectiveCount = knownPartCount ?? companionItem?.partCount
+                if let explicitCount = effectiveCount, explicitCount >= 1 {
                     for idx in 1..<min(16, explicitCount) {
-                        if let partUrl = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: idx, expectedServer: server) {
+                        if let partUrl = companion.playbackLoopbackUrl(
+                            recordingId: safeId,
+                            partIndex: idx,
+                            manifestRevision: companionItem?.manifestRevision,
+                            expectedServer: server
+                        ) {
                             uris.append(partUrl)
                         }
                     }

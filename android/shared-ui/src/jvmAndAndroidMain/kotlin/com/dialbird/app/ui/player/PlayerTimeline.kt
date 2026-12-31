@@ -78,6 +78,8 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
 import com.dialbird.app.jellyfin.MediaSegmentType
+import com.dialbird.app.player.PlaybackConstants
+import com.dialbird.app.player.SeekableRangeMs
 import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.dialbirdIsCanceled
 import com.dialbird.app.ui.dialbirdRepeatCount
@@ -188,10 +190,17 @@ internal class CoalescedSeekController {
         deltaMs: Long,
         isLiveTimeshift: Boolean = false,
         isRelativeOnly: Boolean = isLiveTimeshift,
+        liveWindowMinDeltaMs: Long? = null,
+        liveWindowMaxDeltaMs: Long? = null,
     ): Long {
         this.isLiveTimeshift = isLiveTimeshift
         this.isRelativeOnly = isRelativeOnly
-        accumulatedDeltaMs += deltaMs
+        val nextAccumulated = accumulatedDeltaMs + deltaMs
+        accumulatedDeltaMs = if (isLiveTimeshift && liveWindowMinDeltaMs != null && liveWindowMaxDeltaMs != null) {
+            nextAccumulated.coerceIn(liveWindowMinDeltaMs, liveWindowMaxDeltaMs)
+        } else {
+            nextAccumulated
+        }
         if (isRelativeOnly && !isLiveTimeshift) {
             // U03: While casting, never compute an absolute target from a stale local player clock.
             pendingTargetMs = null
@@ -205,7 +214,7 @@ internal class CoalescedSeekController {
             rawNext.coerceAtLeast(0L)
         }
         pendingTargetMs = clamped
-        return clamped
+        return if (isLiveTimeshift) accumulatedDeltaMs else clamped
     }
 
     fun consumeCommitTarget(): Long? {
@@ -250,6 +259,55 @@ internal fun canSeekInPlayer(
     isSeekable && (!isLiveStream || liveTimeshiftSec > 0)
 }
 
+/**
+ * T04: Immutable bounded live scrub window derived from the intersection of configured live timeshift
+ * back-buffer and backend-reported [SeekableRangeMs], anchored to the confirmed presentation clock.
+ */
+internal data class LiveTimelineWindowMs(
+    val minPosMs: Long,
+    val maxPosMs: Long,
+    val windowMs: Long,
+    val behindLiveMs: Long,
+    val usesNativeRange: Boolean,
+)
+
+internal fun resolveLiveTimelineWindowMs(
+    liveTimeshiftSec: Int,
+    liveSeekableRangeMs: SeekableRangeMs?,
+    confirmedPositionMs: Long?,
+    fallbackLiveBehindMs: Long,
+): LiveTimelineWindowMs {
+    val configuredWindowMs = (liveTimeshiftSec.coerceAtLeast(1) * 1_000L)
+    val configuredBackMs = minOf(configuredWindowMs, PlaybackConstants.MAX_LIVE_BACK_BUFFER_MS.toLong())
+    if (liveSeekableRangeMs != null && liveSeekableRangeMs.isValid) {
+        val effectiveMax = liveSeekableRangeMs.endMs.coerceAtLeast(0L)
+        val configuredMin = (effectiveMax - configuredBackMs).coerceAtLeast(0L)
+        val effectiveMin = maxOf(configuredMin, liveSeekableRangeMs.startMs).coerceAtLeast(0L)
+        val effectiveWindowMs = (effectiveMax - effectiveMin).coerceAtLeast(1L)
+        val behindMs = if (confirmedPositionMs != null && confirmedPositionMs >= 0L) {
+            val clampedConfirmed = confirmedPositionMs.coerceIn(effectiveMin, effectiveMax)
+            (effectiveMax - clampedConfirmed).coerceIn(0L, effectiveWindowMs)
+        } else {
+            fallbackLiveBehindMs.coerceIn(0L, effectiveWindowMs)
+        }
+        return LiveTimelineWindowMs(
+            minPosMs = effectiveMin,
+            maxPosMs = effectiveMax,
+            windowMs = effectiveWindowMs,
+            behindLiveMs = behindMs,
+            usesNativeRange = true,
+        )
+    }
+    val safeBehind = fallbackLiveBehindMs.coerceIn(0L, configuredWindowMs)
+    return LiveTimelineWindowMs(
+        minPosMs = 0L,
+        maxPosMs = configuredWindowMs,
+        windowMs = configuredWindowMs,
+        behindLiveMs = safeBehind,
+        usesNativeRange = false,
+    )
+}
+
 internal fun previewBehindLiveMs(behindMs: Long, windowMs: Long, deltaMs: Long): Long =
     (behindMs - deltaMs).coerceIn(0L, windowMs)
 
@@ -280,6 +338,8 @@ internal fun PlayerTimelineSection(
     onCoalescedSeekFlush: (() -> Unit)? = null,
     isCastConnected: Boolean = false,
     allowsCastSeeking: Boolean = false,
+    liveSeekableRangeMs: SeekableRangeMs? = null,
+    confirmedPositionMs: Long? = null,
 ) {
     val haptics = LocalHapticFeedback.current
     val durationMs = progressState.durationMs
@@ -416,10 +476,19 @@ internal fun PlayerTimelineSection(
             }
         }
     } else if (canScrubLiveTimeshift) {
-        val maxWindowMs = (liveTimeshiftSec.coerceAtLeast(1) * 1_000L)
+        val effectiveSeekableRange = progressState.liveSeekableRangeMs ?: liveSeekableRangeMs
+        val effectiveConfirmedPos = progressState.confirmedPositionMs ?: confirmedPositionMs
+        val liveWindow = resolveLiveTimelineWindowMs(
+            liveTimeshiftSec = liveTimeshiftSec,
+            liveSeekableRangeMs = effectiveSeekableRange,
+            confirmedPositionMs = effectiveConfirmedPos,
+            fallbackLiveBehindMs = progressState.liveBehindMs,
+        )
+        val maxWindowMs = liveWindow.windowMs
+        val baseBehindMs = liveWindow.behindLiveMs
         var scrubFraction by remember(activeChannelId, liveTimeshiftSec) { mutableStateOf<Float?>(null) }
         var pendingBehindMs by remember(activeChannelId, liveTimeshiftSec) { mutableStateOf<Long?>(null) }
-        val reachedTarget = pendingBehindMs?.let { abs(progressState.liveBehindMs - it) <= 1_500L } == true
+        val reachedTarget = pendingBehindMs?.let { abs(baseBehindMs - it) <= 1_500L } == true
         LaunchedEffect(pendingBehindMs, reachedTarget, coalescedSeekTargetMs != null) {
             if (pendingBehindMs == null) return@LaunchedEffect
             if (coalescedSeekTargetMs != null) {
@@ -431,13 +500,13 @@ internal fun PlayerTimelineSection(
         }
         val liveBehindMs = scrubFraction?.let { -liveSeekDeltaMs(0L, maxWindowMs, it) }
             ?: if (coalescedSeekTargetMs != null) {
-                previewBehindLiveMs(progressState.liveBehindMs, maxWindowMs, coalescedSeekTargetMs)
+                previewBehindLiveMs(baseBehindMs, maxWindowMs, coalescedSeekTargetMs)
             } else {
-                pendingBehindMs?.coerceIn(0L, maxWindowMs) ?: progressState.liveBehindMs.coerceIn(0L, maxWindowMs)
+                pendingBehindMs?.coerceIn(0L, maxWindowMs) ?: baseBehindMs.coerceIn(0L, maxWindowMs)
             }
         val liveEdgeFraction = (1f - liveBehindMs.toFloat() / maxWindowMs.toFloat()).coerceIn(0f, 1f)
         val commitFraction: (Float) -> Unit = { target ->
-            val delta = liveSeekDeltaMs(progressState.liveBehindMs, maxWindowMs, target)
+            val delta = liveSeekDeltaMs(baseBehindMs, maxWindowMs, target)
             if (delta != 0L) onSeekRelative(delta, "")
             onInteraction()
         }

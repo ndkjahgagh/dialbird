@@ -60,6 +60,7 @@ import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.CinemaTokens
+import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
@@ -670,7 +671,8 @@ private fun HomeFeature(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 HomeButton(primary, true, modifier, tile.activate)
-                val multiCopyGroup = tile.workCopyGroup?.takeIf { it.hasMultipleCopies }
+                val workGroup = tile.workCopyGroup
+                val multiCopyGroup = workGroup?.takeIf { it.hasMultipleCopies }
                 if (multiCopyGroup != null && onOpenCopyChooser != null) {
                     val secondaryUp = upFocusTarget ?: nav
                     HomeButton(
@@ -678,6 +680,13 @@ private fun HomeFeature(
                         false,
                         Modifier.focusProperties { if (secondaryUp != null) up = secondaryUp },
                     ) { onOpenCopyChooser(multiCopyGroup) }
+                } else if (workGroup != null && state.unifiedWorkCopyGroups.size > 1 && onOpenCopyChooser != null) {
+                    val secondaryUp = upFocusTarget ?: nav
+                    HomeButton(
+                        stringResource(Res.string.work_copies_link_another_btn),
+                        false,
+                        Modifier.focusProperties { if (secondaryUp != null) up = secondaryUp },
+                    ) { onOpenCopyChooser(workGroup) }
                 }
                 if (details != null || live) {
                     val secondaryUp = upFocusTarget ?: nav
@@ -936,7 +945,8 @@ private fun HomeMediaCard(
             now = now,
             color = palette.textMuted,
         )
-        val chooserGroup = tile.workCopyGroup?.takeIf { it.hasMultipleCopies }
+        val cardWorkGroup = tile.workCopyGroup
+        val chooserGroup = cardWorkGroup?.takeIf { it.hasMultipleCopies }
         if (chooserGroup != null && onOpenCopyChooser != null) {
             DialbirdActionPill(
                 label = stringResource(Res.string.work_copies_choose_btn),
@@ -944,6 +954,14 @@ private fun HomeMediaCard(
                 maxLines = 1,
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                 onClick = { onOpenCopyChooser(chooserGroup) },
+            )
+        } else if (cardWorkGroup != null && state.unifiedWorkCopyGroups.size > 1 && onOpenCopyChooser != null) {
+            DialbirdActionPill(
+                label = stringResource(Res.string.work_copies_link_another_btn),
+                accentTint = DialbirdAccentText,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                onClick = { onOpenCopyChooser(cardWorkGroup) },
             )
         }
     }

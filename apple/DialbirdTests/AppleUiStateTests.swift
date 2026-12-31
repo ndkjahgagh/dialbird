@@ -642,7 +642,8 @@ final class AppleUiStateTests: XCTestCase {
             endEpochSec: end, title: title, subtitle: "", description: "", category: "",
             isLive: false, isNew: false, iconUrl: "", normBlob: "", isSpecificMatchup: false,
             feedKey: 0, catchupId: "",
-            contentRating: "", isPreviouslyShown: false, isPremiere: false, originalAirDate: ""
+            contentRating: "", isPreviouslyShown: false, isPremiere: false, originalAirDate: "",
+            isEndTimeInferred: false
         )
     }
 

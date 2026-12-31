@@ -67,7 +67,7 @@ final class AppleFindingRegressionTests: XCTestCase {
                 primaryImageItemId: owner, primaryImageType: "Thumb", backdropImageTag: "",
                 backdropImageItemId: "", episodeStillImageTag: "spoiler", unwatchedItemCount: nil,
                 childCount: nil, seriesId: series, seriesName: "", seasonId: "", seasonNumber: nil,
-                episodeNumber: nil, genres: [], libraryViewName: "", lastPlayedEpochMs: 0, dateCreatedEpochMs: 0, primaryMediaSourceId: ""
+                episodeNumber: nil, genres: [], libraryViewName: "", lastPlayedEpochMs: 0, dateCreatedEpochMs: 0, primaryMediaSourceId: "", providerIds: [:]
             )
         }
         let base = "https://media.example"

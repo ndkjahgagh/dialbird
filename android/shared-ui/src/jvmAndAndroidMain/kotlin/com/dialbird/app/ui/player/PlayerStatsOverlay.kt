@@ -23,12 +23,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.player.ConversionEvidence
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.PlaybackRecoveryEvent
 import com.dialbird.app.player.PlaybackRouteSummary
 import com.dialbird.app.player.PlaybackRouteTier
 import com.dialbird.app.player.PremiumFormatFormatter
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
+import com.dialbird.app.player.TuneTimingBreakdown
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.TabularTextStyle
@@ -101,6 +103,11 @@ internal fun StatsForNerdsOverlay(
             }
             if (routeSummary != null) {
                 RouteDiagnosticsLines(route = routeSummary)
+            }
+            val effectiveTuneTiming = routeSummary?.tuneTiming ?: sp.tuneTiming
+            val tuneStages = resolveTuneTimingStages(effectiveTuneTiming)
+            if (tuneStages.isNotEmpty()) {
+                TuneTimingLine(stages = tuneStages)
             }
             if (snap == null) {
                 Text(stringResource(Res.string.player_stats_sampling), color = PlayerTextMuted, style = TabularTextStyle, fontSize = 11.sp)
@@ -255,17 +262,25 @@ private fun RouteDiagnosticsLines(route: PlaybackRouteSummary) {
     )
     val reqMethod = route.requestedMethod.trim()
     val confMethod = route.confirmedMethod.trim()
+    val evidenceSummary = resolveConversionEvidenceSummary(route)
     if (reqMethod.isNotEmpty() || confMethod.isNotEmpty()) {
         val reqDesc = buildString {
             append(if (reqMethod.isNotEmpty()) formatPlexPlayMethodLabel(reqMethod, route.routeTier == PlaybackRouteTier.OFFLINE) else "—")
             if (route.requestedVideoCodec.isNotBlank()) append(" (${route.requestedVideoCodec})")
         }
         val isConversionReq = reqMethod.contains("transcode", ignoreCase = true) ||
-            reqMethod.contains("convert", ignoreCase = true)
+            reqMethod.contains("convert", ignoreCase = true) ||
+            confMethod.contains("transcode", ignoreCase = true) ||
+            confMethod.contains("convert", ignoreCase = true)
         val confDesc = when {
+            // G03: Never present an opaque/unverified route as a confirmed video conversion.
+            route.conversionEvidence == ConversionEvidence.UNKNOWN ->
+                if (isConversionReq) stringResource(Res.string.player_stats_conversion_requested)
+                else stringResource(Res.string.player_stats_unknown_output)
             confMethod.isNotEmpty() -> buildString {
                 append(formatPlexPlayMethodLabel(confMethod, route.routeTier == PlaybackRouteTier.OFFLINE))
-                if (route.confirmedVideoCodec.isNotBlank()) append(" (${route.confirmedVideoCodec})")
+                val effectiveCodec = route.observedVideoCodec.ifBlank { route.confirmedVideoCodec }
+                if (effectiveCodec.isNotBlank()) append(" ($effectiveCodec)")
             }
             isConversionReq -> stringResource(Res.string.player_stats_conversion_requested)
             else -> stringResource(Res.string.player_stats_unknown_output)
@@ -278,6 +293,52 @@ private fun RouteDiagnosticsLines(route: PlaybackRouteSummary) {
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+    if (evidenceSummary != null) {
+        val evidenceLabelRes = when (evidenceSummary.kind) {
+            ConversionEvidenceDisplayKind.UNKNOWN_REQUESTED -> Res.string.player_stats_evidence_unverified_requested
+            ConversionEvidenceDisplayKind.UNKNOWN_UNVERIFIED -> Res.string.player_stats_evidence_unknown
+            ConversionEvidenceDisplayKind.SERVER_DECLARED_COPY -> Res.string.player_stats_evidence_server_copy
+            ConversionEvidenceDisplayKind.SERVER_DECLARED_TRANSCODE -> Res.string.player_stats_evidence_server_transcode
+            ConversionEvidenceDisplayKind.DECODER_OBSERVED_TRANSCODE -> Res.string.player_stats_evidence_decoder_transcode
+        }
+        val evidenceColor = when (evidenceSummary.kind) {
+            ConversionEvidenceDisplayKind.SERVER_DECLARED_COPY -> PlayerLiveGreen
+            ConversionEvidenceDisplayKind.SERVER_DECLARED_TRANSCODE,
+            ConversionEvidenceDisplayKind.DECODER_OBSERVED_TRANSCODE,
+            -> PlayerAccent
+            ConversionEvidenceDisplayKind.UNKNOWN_REQUESTED,
+            ConversionEvidenceDisplayKind.UNKNOWN_UNVERIFIED,
+            -> PlayerTextMuted
+        }
+        Text(
+            text = stringResource(Res.string.player_stats_conversion_evidence_line, stringResource(evidenceLabelRes)),
+            color = evidenceColor,
+            style = TabularTextStyle,
+            fontSize = 11.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (evidenceSummary.serverDeclaredMethod.isNotBlank()) {
+            Text(
+                text = stringResource(Res.string.player_stats_server_declared_line, evidenceSummary.serverDeclaredMethod),
+                color = PlayerTextMuted,
+                style = TabularTextStyle,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (evidenceSummary.observedVideoCodec.isNotBlank()) {
+            Text(
+                text = stringResource(Res.string.player_stats_decoder_observed_line, evidenceSummary.observedVideoCodec),
+                color = PlayerTextMuted,
+                style = TabularTextStyle,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
     val confirmedPos = route.confirmedPositionMs
     val pendingPos = route.pendingSeekPositionMs
@@ -337,6 +398,112 @@ private fun RouteDiagnosticsLines(route: PlaybackRouteSummary) {
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+@Composable
+private fun TuneTimingLine(stages: List<TuneTimingStageEntry>) {
+    val parts = ArrayList<String>(stages.size)
+    for (entry in stages) {
+        parts += when (entry.stageKey) {
+            TuneTimingStageKey.HEADERS -> stringResource(Res.string.player_stats_tune_stage_headers, entry.latencyMs)
+            TuneTimingStageKey.FIRST_PACKET -> stringResource(Res.string.player_stats_tune_stage_packet, entry.latencyMs)
+            TuneTimingStageKey.KEYFRAME -> stringResource(Res.string.player_stats_tune_stage_keyframe, entry.latencyMs)
+            TuneTimingStageKey.DECODED -> stringResource(Res.string.player_stats_tune_stage_decoded, entry.latencyMs)
+            TuneTimingStageKey.RENDERED -> stringResource(Res.string.player_stats_tune_stage_rendered, entry.latencyMs)
+        }
+    }
+    val formatted = parts.joinToString(" · ")
+    Text(
+        text = stringResource(Res.string.player_stats_tune_timing_line, formatted),
+        color = PlayerAccent,
+        style = TabularTextStyle,
+        fontSize = 10.sp,
+        maxLines = 3,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+internal enum class ConversionEvidenceDisplayKind {
+    UNKNOWN_REQUESTED,
+    UNKNOWN_UNVERIFIED,
+    SERVER_DECLARED_COPY,
+    SERVER_DECLARED_TRANSCODE,
+    DECODER_OBSERVED_TRANSCODE,
+}
+
+internal data class ConversionEvidenceSummary(
+    val kind: ConversionEvidenceDisplayKind,
+    val serverDeclaredMethod: String,
+    val observedVideoCodec: String,
+    val confirmedVideoCodec: String,
+)
+
+internal fun resolveConversionEvidenceSummary(route: PlaybackRouteSummary): ConversionEvidenceSummary? {
+    val reqMethod = route.requestedMethod.trim()
+    val confMethod = route.confirmedMethod.trim()
+    val serverDeclared = route.serverDeclaredMethod.trim()
+    val observedCodec = route.observedVideoCodec.trim()
+    val confirmedCodec = route.confirmedVideoCodec.trim()
+    val isConvReq = reqMethod.contains("transcode", ignoreCase = true) ||
+        reqMethod.contains("convert", ignoreCase = true) ||
+        confMethod.contains("transcode", ignoreCase = true) ||
+        confMethod.contains("convert", ignoreCase = true)
+
+    val kind = when (route.conversionEvidence) {
+        ConversionEvidence.UNKNOWN ->
+            if (isConvReq) ConversionEvidenceDisplayKind.UNKNOWN_REQUESTED
+            else ConversionEvidenceDisplayKind.UNKNOWN_UNVERIFIED
+        ConversionEvidence.SERVER_DECLARED_COPY ->
+            ConversionEvidenceDisplayKind.SERVER_DECLARED_COPY
+        ConversionEvidence.SERVER_DECLARED_TRANSCODE ->
+            ConversionEvidenceDisplayKind.SERVER_DECLARED_TRANSCODE
+        ConversionEvidence.DECODER_OBSERVED_TRANSCODE ->
+            ConversionEvidenceDisplayKind.DECODER_OBSERVED_TRANSCODE
+        null -> {
+            if (serverDeclared.isEmpty() && observedCodec.isEmpty()) return null
+            when {
+                confMethod.equals("DIRECT_PLAY", ignoreCase = true) ||
+                    confMethod.equals("COPY", ignoreCase = true) ||
+                    confMethod.equals("DIRECT_STREAM", ignoreCase = true) ->
+                    ConversionEvidenceDisplayKind.SERVER_DECLARED_COPY
+                confMethod.isNotEmpty() && isConvReq ->
+                    if (observedCodec.isNotEmpty()) ConversionEvidenceDisplayKind.DECODER_OBSERVED_TRANSCODE
+                    else ConversionEvidenceDisplayKind.SERVER_DECLARED_TRANSCODE
+                isConvReq -> ConversionEvidenceDisplayKind.UNKNOWN_REQUESTED
+                else -> ConversionEvidenceDisplayKind.UNKNOWN_UNVERIFIED
+            }
+        }
+    }
+    return ConversionEvidenceSummary(
+        kind = kind,
+        serverDeclaredMethod = serverDeclared,
+        observedVideoCodec = observedCodec,
+        confirmedVideoCodec = confirmedCodec,
+    )
+}
+
+internal enum class TuneTimingStageKey {
+    HEADERS,
+    FIRST_PACKET,
+    KEYFRAME,
+    DECODED,
+    RENDERED,
+}
+
+internal data class TuneTimingStageEntry(
+    val stageKey: TuneTimingStageKey,
+    val latencyMs: Long,
+)
+
+internal fun resolveTuneTimingStages(timing: TuneTimingBreakdown?): List<TuneTimingStageEntry> {
+    if (timing == null || timing.requestStartMs <= 0L) return emptyList()
+    return buildList(5) {
+        timing.headersLatencyMs?.let { add(TuneTimingStageEntry(TuneTimingStageKey.HEADERS, it)) }
+        timing.firstPacketLatencyMs?.let { add(TuneTimingStageEntry(TuneTimingStageKey.FIRST_PACKET, it)) }
+        timing.firstKeyframeLatencyMs?.let { add(TuneTimingStageEntry(TuneTimingStageKey.KEYFRAME, it)) }
+        timing.firstDecodedLatencyMs?.let { add(TuneTimingStageEntry(TuneTimingStageKey.DECODED, it)) }
+        timing.firstRenderedLatencyMs?.let { add(TuneTimingStageEntry(TuneTimingStageKey.RENDERED, it)) }
     }
 }
 

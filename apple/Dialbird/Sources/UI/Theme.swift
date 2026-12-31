@@ -864,6 +864,7 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
     var attachMediaServerAuth: Bool = true
     /// F1/F2: Match decoded pixel budget to card shape so wide cards and banners stay sharp on Apple TV.
     var maxPixelSize: Int = 640
+    var onLoadFailed: (() -> Void)? = nil
     @ViewBuilder let placeholder: () -> Placeholder
 
     @State private var loadedImage: UIImage?
@@ -892,6 +893,9 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
             guard !Task.isCancelled, loadedImage == nil, attemptedKey == taskKey else { return }
             await loadImageIfNeeded(taskKey: taskKey, expectedEpoch: epochSnapshot)
+            if !Task.isCancelled, loadedImage == nil, attemptedKey == taskKey {
+                onLoadFailed?()
+            }
         }
     }
 
@@ -1003,6 +1007,7 @@ struct ChannelLogoBadge: View {
     let logoUrl: String
     let title: String
     var size: CGFloat = 36
+    var onLoadFailed: (() -> Void)? = nil
 
     private var monogram: String {
         let letters = title.split(separator: " ").prefix(2).compactMap { $0.first }
@@ -1018,7 +1023,8 @@ struct ChannelLogoBadge: View {
                 .fill(theme.pillIdle)
             if !logoUrl.isEmpty, URL(string: logoUrl) != nil {
                 DialbirdAsyncImage(urlString: logoUrl, contentMode: .fit, attachMediaServerAuth: false,
-                                   maxPixelSize: Int((size * displayScale).rounded(.up))) {
+                                   maxPixelSize: Int((size * displayScale).rounded(.up)),
+                                   onLoadFailed: onLoadFailed) {
                     Text(monogram)
                         .font(DialbirdTheme.font(size * 0.34, weight: .bold))
                         .foregroundStyle(theme.accentText)

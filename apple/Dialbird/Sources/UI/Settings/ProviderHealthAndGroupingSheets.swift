@@ -120,6 +120,54 @@ struct ProviderHealthSheet: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
 
+                            let depth = guide?.depthMetrics ?? model.settingsSlice.guideDepthMetrics
+                            if depth.hasAnyMetrics {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(model.loc("guide_health_depth_title"))
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(theme.accentText)
+                                    Text(model.loc(
+                                        "guide_health_depth_summary",
+                                        Int64(depth.onNowCount),
+                                        Int64(depth.hasImmediateNextCount),
+                                        Int64(depth.continuous24hCount)
+                                    ))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    if depth.singleBlockStationCount > 0 || depth.inferredEndCount > 0 {
+                                        Text(model.loc(
+                                            "guide_health_depth_issues",
+                                            Int64(depth.singleBlockStationCount),
+                                            Int64(depth.inferredEndCount)
+                                        ))
+                                        .font(.caption)
+                                        .foregroundStyle(theme.warning)
+                                    }
+                                }
+                            }
+
+                            let logos: LogoDiagnosticsSummary = {
+                                if let g = guide, g.logoDiagnostics.totalVisibleChannels > 0 {
+                                    return g.logoDiagnostics
+                                }
+                                return model.settingsSlice.logoDiagnostics
+                            }()
+                            if logos.totalVisibleChannels > 0 {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(model.loc("guide_health_logos_title"))
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(theme.accentText)
+                                    Text(model.loc(
+                                        "guide_health_logos_summary",
+                                        Int64(logos.missingLogoUrlCount),
+                                        Int64(logos.logoLoadFailureCount),
+                                        Int64(logos.totalVisibleChannels)
+                                    ))
+                                    .font(.caption)
+                                    .foregroundStyle(logos.logoLoadFailureCount > 0 ? theme.warning : .secondary)
+                                }
+                            }
+
                             let avail = model.store.recordingAvailability(sourceId: src.id)
                             let availKey: String = {
                                 if avail == .free { return "provider_health_free" }

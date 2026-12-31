@@ -44,9 +44,26 @@ struct CompanionSegmentItem: Codable, Equatable, Sendable {
     var fileName: String = ""
     var sizeBytes: Int64 = 0
 
+    enum Availability: String, Equatable, Sendable {
+        case present
+        case unreachable
+        case absent
+    }
+
+    var parsedAvailability: Availability {
+        let norm = availability.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        switch norm {
+        case "PRESENT", "AVAILABLE":
+            return .present
+        case "ABSENT", "MISSING", "DELETED", "NOT_FOUND":
+            return .absent
+        default:
+            return .unreachable
+        }
+    }
+
     var isAvailable: Bool {
-        availability.caseInsensitiveCompare("PRESENT") == .orderedSame ||
-            availability.caseInsensitiveCompare("AVAILABLE") == .orderedSame
+        parsedAvailability == .present
     }
 
     enum CodingKeys: String, CodingKey {
@@ -114,11 +131,21 @@ struct CompanionSegmentItem: Codable, Equatable, Sendable {
     }
 }
 
-/// D04: Explicit probe outcome distinguishing HTTP 404 (confirmed absent) from HTTP 502/503 or transport errors.
+/// D04: Explicit probe outcome distinguishing HTTP 404/410 (confirmed absent) from HTTP 502/503 or transport errors.
 enum CompanionPartProbeResult: Equatable, Sendable {
     case available
     case notFound
     case transientUnavailable(httpStatus: Int?)
+}
+
+/// D04: Immutable per-part Companion stream binding preserving segment identity, manifest revision,
+/// and storage availability without ever re-indexing later parts into slot 0.
+struct ResolvedCompanionPlaybackPart: Equatable, Sendable {
+    let partIndex: Int
+    let segmentId: String?
+    let manifestRevision: String?
+    let availability: CompanionSegmentItem.Availability
+    let streamUrl: String?
 }
 
 struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
@@ -785,11 +812,95 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         _ = try await authorizedRequest(server: server, path: "/api/dvr/recordings/\(encId)/cancel", method: "POST")
     }
 
-    /// D04: Probes a Companion recording part index distinguishing HTTP 404 (confirmed absent)
+    /// D04: Builds the Companion stream request path, preferring immutable `segment` + `rev`
+    /// query parameters over mutable numeric `part` indices whenever segment identity is available.
+    static func buildCompanionStreamPath(
+        encodedRecordingId: String,
+        partIndex: Int,
+        segmentId: String? = nil,
+        manifestRevision: String? = nil,
+        nestedRelPath: String? = nil
+    ) -> String {
+        let base: String
+        if let rel = nestedRelPath, !rel.isEmpty {
+            base = "/api/dvr/recordings/\(encodedRecordingId)/stream/\(rel)"
+        } else {
+            base = "/api/dvr/recordings/\(encodedRecordingId)/stream"
+        }
+        let cleanSeg = segmentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !cleanSeg.isEmpty {
+            let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.~"))
+            let encSeg = cleanSeg.addingPercentEncoding(withAllowedCharacters: allowed) ?? cleanSeg
+            let cleanRev = manifestRevision?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !cleanRev.isEmpty {
+                let encRev = cleanRev.addingPercentEncoding(withAllowedCharacters: allowed) ?? cleanRev
+                return "\(base)?segment=\(encSeg)&rev=\(encRev)"
+            }
+            return "\(base)?segment=\(encSeg)"
+        }
+        return "\(base)?part=\(max(0, partIndex))"
+    }
+
+    /// D04: Classifies Companion stream HTTP status codes, separating confirmed missing/deleted
+    /// NAS segments (`404`/`410`) from temporarily unreachable NAS/network failures (`502`/`503`).
+    static func classifyStreamHttpStatus(_ statusCode: Int?) -> CompanionPartProbeResult {
+        guard let code = statusCode else {
+            return .transientUnavailable(httpStatus: nil)
+        }
+        switch code {
+        case 200, 206:
+            return .available
+        case 404, 410:
+            return .notFound
+        default:
+            return .transientUnavailable(httpStatus: code)
+        }
+    }
+
+    /// D04: Builds an ordered list of Companion playback parts preserving exact `partIndex` slots
+    /// and availability (`present`, `unreachable`, `absent`) without shifting part 1 into part 0.
+    static func buildPlaybackParts(
+        for item: CompanionRecordingItem,
+        urlBuilder: (_ partIndex: Int, _ segmentId: String?, _ manifestRevision: String?) -> String?
+    ) -> [ResolvedCompanionPlaybackPart] {
+        let rev = item.manifestRevision?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyRev = (rev?.isEmpty == false) ? rev : nil
+        if let segments = item.segments, !segments.isEmpty {
+            let ordered = segments
+                .sorted { $0.partIndex < $1.partIndex }
+                .prefix(16)
+            return ordered.map { seg in
+                let cleanSegId = seg.segmentId.trimmingCharacters(in: .whitespacesAndNewlines)
+                let segIdOpt = cleanSegId.isEmpty ? nil : cleanSegId
+                let url = urlBuilder(seg.partIndex, segIdOpt, nonEmptyRev)
+                return ResolvedCompanionPlaybackPart(
+                    partIndex: seg.partIndex,
+                    segmentId: segIdOpt,
+                    manifestRevision: nonEmptyRev,
+                    availability: seg.parsedAvailability,
+                    streamUrl: url
+                )
+            }
+        }
+        let totalParts = max(1, min(16, item.partCount ?? ((item.failoverCount ?? 0) + 1)))
+        return (0..<totalParts).map { idx in
+            ResolvedCompanionPlaybackPart(
+                partIndex: idx,
+                segmentId: nil,
+                manifestRevision: nonEmptyRev,
+                availability: .present,
+                streamUrl: urlBuilder(idx, nil, nonEmptyRev)
+            )
+        }
+    }
+
+    /// D04: Probes a Companion recording segment/part distinguishing HTTP 404/410 (confirmed absent)
     /// from HTTP 502/503 / transient NAS or network outages so part 0 is never silently dropped.
     func probeRecordingPartStatus(
         id: String,
         partIndex: Int,
+        segmentId: String? = nil,
+        manifestRevision: String? = nil,
         expectedServer: CompanionServerRecord? = nil
     ) async -> CompanionPartProbeResult {
         guard partIndex >= 0,
@@ -799,9 +910,15 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
             return .transientUnavailable(httpStatus: nil)
         }
         do {
+            let path = Self.buildCompanionStreamPath(
+                encodedRecordingId: encId,
+                partIndex: partIndex,
+                segmentId: segmentId,
+                manifestRevision: manifestRevision
+            )
             _ = try await authorizedRequest(
                 server: server,
-                path: "/api/dvr/recordings/\(encId)/stream?part=\(partIndex)",
+                path: path,
                 method: "HEAD",
                 resourceTimeout: 2.0
             )
@@ -809,10 +926,7 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         } catch {
             let ns = error as NSError
             if ns.domain == "LanCompanion" {
-                if ns.code == 404 {
-                    return .notFound
-                }
-                return .transientUnavailable(httpStatus: ns.code)
+                return Self.classifyStreamHttpStatus(ns.code)
             }
             return .transientUnavailable(httpStatus: nil)
         }
@@ -857,7 +971,11 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
     /// Starts or returns a localhost loopback proxy URL that authenticates with the Windows PC
     /// using the pinned TLS certificate + Bearer token so AVPlayer/MPVKit can stream seamlessly.
     func playbackLoopbackUrl(
-        recordingId: String, partIndex: Int = 0, expectedServer: CompanionServerRecord? = nil
+        recordingId: String,
+        partIndex: Int = 0,
+        segmentId: String? = nil,
+        manifestRevision: String? = nil,
+        expectedServer: CompanionServerRecord? = nil
     ) -> String? {
         guard let safeId = Self.encodedPathId(recordingId) else { return nil }
         lock.lock()
@@ -876,7 +994,13 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         }
         lock.unlock()
 
-        guard let url = proxy.registerStreamUrl(server: server, recordingId: safeId, partIndex: partIndex) else {
+        guard let url = proxy.registerStreamUrl(
+            server: server,
+            recordingId: safeId,
+            partIndex: partIndex,
+            segmentId: segmentId,
+            manifestRevision: manifestRevision
+        ) else {
             return nil
         }
         lock.lock()
@@ -1229,10 +1353,18 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
     private static let maxHeaderBytes = 16 * 1024
     private static let headerReadTimeoutSec: TimeInterval = 5.0
 
+    private struct StreamTarget {
+        let server: CompanionServerRecord
+        let recordingId: String
+        let partIndex: Int
+        let segmentId: String?
+        let manifestRevision: String?
+    }
+
     private var server: AppleLoopbackHttpServer!
     private var isStopped = false
     private let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-    private var targets: [String: (server: CompanionServerRecord, recordingId: String, partIndex: Int)] = [:]
+    private var targets: [String: StreamTarget] = [:]
     private var targetOrder: [String] = []
     private var activeRelays: [ObjectIdentifier: CompanionStreamingRelayDelegate] = [:]
     private let condition = NSCondition()
@@ -1274,7 +1406,13 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
         relays.forEach { $0.cancelRelay() }
     }
 
-    func registerStreamUrl(server record: CompanionServerRecord, recordingId: String, partIndex: Int) -> String? {
+    func registerStreamUrl(
+        server record: CompanionServerRecord,
+        recordingId: String,
+        partIndex: Int,
+        segmentId: String? = nil,
+        manifestRevision: String? = nil
+    ) -> String? {
         condition.lock()
         let stopped = isStopped
         condition.unlock()
@@ -1297,7 +1435,13 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
             }
             targetOrder.append(key)
         }
-        targets[key] = (record, recordingId, partIndex)
+        targets[key] = StreamTarget(
+            server: record,
+            recordingId: recordingId,
+            partIndex: partIndex,
+            segmentId: segmentId,
+            manifestRevision: manifestRevision
+        )
         condition.unlock()
         return "http://127.0.0.1:\(p)/\(key)/stream.ts"
     }
@@ -1370,6 +1514,8 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
             server: entry.server,
             recordingId: entry.recordingId,
             partIndex: entry.partIndex,
+            segmentId: entry.segmentId,
+            manifestRevision: entry.manifestRevision,
             nestedRelPath: nestedRelPath,
             localRoutePrefix: "/\(key)/",
             rangeHeader: rangeHeader
@@ -1383,15 +1529,19 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
         server: CompanionServerRecord,
         recordingId: String,
         partIndex: Int,
+        segmentId: String? = nil,
+        manifestRevision: String? = nil,
         nestedRelPath: String? = nil,
         localRoutePrefix: String,
         rangeHeader: String?
     ) {
-        let upstreamPath = if let rel = nestedRelPath, !rel.isEmpty {
-            "/api/dvr/recordings/\(recordingId)/stream/\(rel)?part=\(partIndex)"
-        } else {
-            "/api/dvr/recordings/\(recordingId)/stream?part=\(partIndex)"
-        }
+        let upstreamPath = LanDvrCompanionClient.buildCompanionStreamPath(
+            encodedRecordingId: recordingId,
+            partIndex: partIndex,
+            segmentId: segmentId,
+            manifestRevision: manifestRevision,
+            nestedRelPath: nestedRelPath
+        )
         guard let urlHost = LanDvrCompanionClient.validatedLanHostForUrl(server.host),
               let url = URL(string: "https://\(urlHost):\(server.port)\(upstreamPath)") else {
             conn.cancel()

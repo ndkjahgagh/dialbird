@@ -242,7 +242,9 @@ final class AppModel {
             contentRating: item.contentRating ?? "",
             autoRuleId: nil,
             userOverridden: false,
-            programUid: ""
+            programUid: "",
+            alarmRevision: 0,
+            appliedAlarmRevision: 0
         )
     }
 
@@ -458,10 +460,12 @@ final class AppModel {
         engine.onPipAvailabilityChanged = { [weak self] in
             Task { @MainActor [weak self] in self?.pipRevision &+= 1 }
         }
-        engine.onSlot0PipEnded = { [weak self] generation in
+        engine.onSlot0PipEnded = { [weak self] pipOwnerToken in
             Task { @MainActor [weak self] in
                 guard let self, self.isAppBackgrounded else { return }
-                self.container.onPictureInPictureStoppedWhileBackgrounded(generation: KotlinLong(value: Int64(bitPattern: generation)))
+                self.container.onPictureInPictureStoppedWhileBackgrounded(
+                    generation: pipOwnerToken.map { KotlinLong(value: $0) }
+                )
             }
         }
         companion.setOnPairingChanged { [weak self] in
@@ -828,6 +832,22 @@ final class AppModel {
             gameId: gameId,
             expectedTriggerEpochSec: expectedTriggerEpochSec.map { KotlinLong(value: $0) }
         )
+    }
+
+    @discardableResult
+    func beginSavedRecordingPipSession() -> Int64 {
+        let token = container.beginSavedRecordingPipSession()
+        playbackEngine.setSlot0PipOwnerToken(token)
+        return token
+    }
+
+    func endSavedRecordingPipSession(token: Int64?) {
+        playbackEngine.clearSlot0PipOwnerToken(matching: token)
+        store.setSavedRecordingOpen(open: false)
+    }
+
+    func reportChannelLogoLoadFailed(channelId: String, sourceId: String = "") {
+        container.onChannelLogoLoadFailed(channelId: channelId, sourceId: sourceId)
     }
 
     func onPictureInPictureStoppedWhileBackgrounded(generation: Int64? = nil) {
@@ -1613,7 +1633,11 @@ final class AppModel {
                     previousState.autoDvrRuleExplanations != state.autoDvrRuleExplanations {
                     self.recordingRevision &+= 1
                 }
-                if changes.sourceSettings { self.sourceSettingsRevision &+= 1 }
+                if changes.sourceSettings ||
+                    previousState.guideHealth != state.guideHealth ||
+                    previousState.guideHealthBySource != state.guideHealthBySource {
+                    self.sourceSettingsRevision &+= 1
+                }
                 if state.appLanguageTag != self.appLanguageTag {
                     self.appLanguageTag = state.appLanguageTag
                 }

@@ -57,6 +57,7 @@ import com.dialbird.app.ui.player.PlayerScreen
 import com.dialbird.app.ui.settings.SettingsScreen
 import com.dialbird.app.ui.sports.SportsScreen
 import com.dialbird.app.ui.theme.DialbirdTopUtilityRow
+import com.dialbird.app.ui.theme.LocalChannelLogoLoadFailureReporter
 import com.dialbird.app.ui.theme.LocalTopNavigation
 import com.dialbird.app.ui.vod.LibrarySearchTarget
 import com.dialbird.app.ui.vod.LocalLibrarySearch
@@ -196,6 +197,13 @@ fun DialbirdRootApp(
         }
     }
 
+    val logoFailureReporter = remember(viewModel) {
+        { channelId: String, sourceId: String ->
+            viewModel.onChannelLogoLoadFailed(channelId, sourceId)
+        }
+    }
+
+    CompositionLocalProvider(LocalChannelLogoLoadFailureReporter provides logoFailureReporter) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -584,6 +592,7 @@ fun DialbirdRootApp(
             onDismiss = viewModel::dismissToast,
             modifier = Modifier.align(Alignment.BottomCenter),
         )
+    }
     }
 }
 

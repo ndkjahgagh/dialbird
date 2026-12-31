@@ -504,7 +504,13 @@ fun SettingsScreen(
             }
 
             // S01 / S03 / S04 / P03: Refresh personalization health and offline outbox status when Settings is active.
-            LaunchedEffect(state.activeProfile.id, state.plex.serverMachineId) {
+            LaunchedEffect(
+                state.activeProfile.id,
+                state.plex.serverMachineId,
+                state.jellyfin.sessionRevision,
+                state.jellyfin.serverId,
+                state.jellyfin.userId,
+            ) {
                 viewModel.refreshPersonalizationHealth()
                 viewModel.refreshOutboxSyncStatus()
             }

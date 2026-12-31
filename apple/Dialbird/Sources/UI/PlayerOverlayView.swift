@@ -135,7 +135,9 @@ struct PlayerOverlayView: View {
     @State var showSubSyncBar = false
     @State var customCatchupOffsetMin = 45
     @State var currentPosMs: Int64 = 0
+    @State var minScrubPosMs: Int64 = 0
     @State var totalDurMs: Int64 = 0
+    @State var isLiveSeekWindow = false
     @State var scrubPosMs: Double = 0
     @State var isScrubbing = false
     @State var pollTask: Task<Void, Never>?
@@ -511,12 +513,31 @@ struct PlayerOverlayView: View {
                 if visible {
                     if !isScrubbing && model.playbackEngine.hasSlot(slotId: 0) {
                         let slot = model.playbackEngine.acquireSlot(slotId: 0)
-                        let duration = model.store.playerTitleDuration(local: slot.durationMs()?.int64Value ?? 0)
-                        if let local = slot.currentPositionMs()?.int64Value {
-                            let position = model.store.playerTitlePosition(local: local)
-                            totalDurMs = duration
-                            currentPosMs = max(0, duration > 0 ? min(position, duration) : position)
-                            scrubPosMs = Double(currentPosMs)
+                        let curSp = model.currentState.singlePlayer
+                        if curSp.isLiveStream {
+                            let bounds = LiveTimelineBounds.resolve(
+                                isLive: true,
+                                liveRange: slot.seekableRangeMs() ?? model.playerSlice.liveSeekableRangeMs,
+                                confirmedPosMs: slot.confirmedPositionMs()?.int64Value ?? model.playerSlice.confirmedPositionMs,
+                                pendingSeekMs: slot.pendingSeekPositionMs()?.int64Value ?? model.playerSlice.pendingSeekPositionMs,
+                                fallbackPositionMs: slot.currentPositionMs()?.int64Value ?? currentPosMs,
+                                fallbackDurationMs: slot.durationMs()?.int64Value ?? totalDurMs
+                            )
+                            isLiveSeekWindow = bounds.isLiveWindow
+                            minScrubPosMs = bounds.minMs
+                            totalDurMs = bounds.maxMs
+                            currentPosMs = bounds.currentMs
+                            scrubPosMs = Double(bounds.currentMs)
+                        } else {
+                            isLiveSeekWindow = false
+                            minScrubPosMs = 0
+                            let duration = model.store.playerTitleDuration(local: slot.durationMs()?.int64Value ?? 0)
+                            if let local = slot.currentPositionMs()?.int64Value {
+                                let position = model.store.playerTitlePosition(local: local)
+                                totalDurMs = duration
+                                currentPosMs = max(0, duration > 0 ? min(position, duration) : position)
+                                scrubPosMs = Double(currentPosMs)
+                            }
                         }
                     }
                     scheduleOsdAutoHide(for: model.currentState.singlePlayer)
@@ -908,9 +929,16 @@ struct PlayerOverlayView: View {
     }
 
     func commitScrub() {
-        let target = Int64(scrubPosMs)
+        let rawTarget = Int64(scrubPosMs)
+        let target: Int64
+        if isLiveSeekWindow && totalDurMs > minScrubPosMs {
+            target = min(totalDurMs, max(minScrubPosMs, rawTarget))
+        } else {
+            target = max(0, totalDurMs > 0 ? min(rawTarget, totalDurMs) : rawTarget)
+        }
         isScrubbing = false
         currentPosMs = target
+        scrubPosMs = Double(target)
         model.store.seekToSinglePlayer(positionMs: target)
         scheduleOsdAutoHide(for: model.currentState.singlePlayer)
     }
@@ -1008,19 +1036,43 @@ struct PlayerOverlayView: View {
                     if skipPrompt != prompt { skipPrompt = prompt }
                     if showSubSyncBar && !model.isMpvActiveOnPrimarySlot { showSubSyncBar = false }
                     if showControls || isScrubbing {
-                        if totalDurMs != dur { totalDurMs = dur }
-                        if let pos = titlePosition, !isScrubbing, currentPosMs != pos {
-                            currentPosMs = pos
-                            scrubPosMs = Double(max(0, dur > 0 ? min(pos, dur) : pos))
-                        }
-                        if sp.isLiveStream && sp.isSeekable {
-                            let behind = handle.liveBehindOffsetMs()
-                            let crossed = (liveBehindMs > 5_000) != (behind > 5_000)
-                            if crossed || abs(liveBehindMs - behind) >= 2_000 {
-                                liveBehindMs = behind
+                        if sp.isLiveStream {
+                            let nativeRange = handle.seekableRangeMs() ?? model.playerSlice.liveSeekableRangeMs
+                            let confirmedPos = handle.confirmedPositionMs()?.int64Value ?? model.playerSlice.confirmedPositionMs
+                            let pendingPos = handle.pendingSeekPositionMs()?.int64Value ?? model.playerSlice.pendingSeekPositionMs
+                            let bounds = LiveTimelineBounds.resolve(
+                                isLive: true,
+                                liveRange: nativeRange,
+                                confirmedPosMs: confirmedPos,
+                                pendingSeekMs: pendingPos,
+                                fallbackPositionMs: handle.currentPositionMs()?.int64Value ?? currentPosMs,
+                                fallbackDurationMs: rawDur
+                            )
+                            if isLiveSeekWindow != bounds.isLiveWindow { isLiveSeekWindow = bounds.isLiveWindow }
+                            if minScrubPosMs != bounds.minMs { minScrubPosMs = bounds.minMs }
+                            if totalDurMs != bounds.maxMs { totalDurMs = bounds.maxMs }
+                            if !isScrubbing && currentPosMs != bounds.currentMs {
+                                currentPosMs = bounds.currentMs
+                                scrubPosMs = Double(bounds.currentMs)
                             }
-                        } else if liveBehindMs != 0 {
-                            liveBehindMs = 0
+                            if sp.isSeekable {
+                                let behind = bounds.isLiveWindow ? bounds.behindLiveMs : handle.liveBehindOffsetMs()
+                                let crossed = (liveBehindMs > 5_000) != (behind > 5_000)
+                                if crossed || abs(liveBehindMs - behind) >= 2_000 {
+                                    liveBehindMs = behind
+                                }
+                            } else if liveBehindMs != 0 {
+                                liveBehindMs = 0
+                            }
+                        } else {
+                            if isLiveSeekWindow { isLiveSeekWindow = false }
+                            if minScrubPosMs != 0 { minScrubPosMs = 0 }
+                            if totalDurMs != dur { totalDurMs = dur }
+                            if let pos = titlePosition, !isScrubbing, currentPosMs != pos {
+                                currentPosMs = pos
+                                scrubPosMs = Double(max(0, dur > 0 ? min(pos, dur) : pos))
+                            }
+                            if liveBehindMs != 0 { liveBehindMs = 0 }
                         }
                     }
                     if let pos = titlePosition, st.jellyfinSkipMode == .autoSkip, !isScrubbing {

@@ -31,6 +31,10 @@ struct AppleShellSlice: Equatable {
     let pendingPlexOfflineAlternatePrompt: PlexOfflineAlternatePrompt?
     let backgroundPipEndedRevision: Int32
     let waitingForPreviousTuner: Bool
+    let liveSeekableRangeMs: SeekableRangeMs?
+    let confirmedPositionMs: Int64?
+    let pendingSeekPositionMs: Int64?
+    let tuneTiming: TuneTimingBreakdown?
 
     init(state st: MainUiState) {
         self.themeMode = st.themeMode
@@ -59,6 +63,10 @@ struct AppleShellSlice: Equatable {
         self.pendingPlexOfflineAlternatePrompt = st.pendingPlexOfflineAlternatePrompt
         self.backgroundPipEndedRevision = st.backgroundPipEndedRevision
         self.waitingForPreviousTuner = st.waitingForPreviousTuner
+        self.liveSeekableRangeMs = st.singlePlayer.liveSeekableRangeMs
+        self.confirmedPositionMs = st.singlePlayer.confirmedPositionMs?.int64Value
+        self.pendingSeekPositionMs = st.singlePlayer.pendingSeekPositionMs?.int64Value
+        self.tuneTiming = st.singlePlayer.tuneTiming
     }
 }
 
@@ -115,6 +123,8 @@ struct AppleCatalogSlice: Equatable {
     let downloadIds: Set<String>
     let unifiedWorkCopyGroups: [UnifiedWorkCopyGroup]
     let heldGuideSourceIds: [String]
+    let guideDepthMetrics: GuideDepthMetrics
+    let logoDiagnostics: LogoDiagnosticsSummary
 
     init(state st: MainUiState) {
         self.catalogRevision = st.catalogRevision
@@ -171,6 +181,8 @@ struct AppleCatalogSlice: Equatable {
             .filter { $0.value.hasHeldGuideFeed }
             .map(\.key)
             .sorted()
+        self.guideDepthMetrics = st.guideHealth.depthMetrics
+        self.logoDiagnostics = st.guideHealth.logoDiagnostics
     }
 }
 
@@ -220,6 +232,10 @@ struct ApplePlayerSlice: Equatable {
     let commercialJumpSec: Int32
     let backgroundPipEndedRevision: Int32
     let waitingForPreviousTuner: Bool
+    let liveSeekableRangeMs: SeekableRangeMs?
+    let confirmedPositionMs: Int64?
+    let pendingSeekPositionMs: Int64?
+    let tuneTiming: TuneTimingBreakdown?
 
     init(state st: MainUiState) {
         self.singlePlayer = st.singlePlayer
@@ -258,6 +274,10 @@ struct ApplePlayerSlice: Equatable {
         self.commercialJumpSec = st.commercialJumpSec
         self.backgroundPipEndedRevision = st.backgroundPipEndedRevision
         self.waitingForPreviousTuner = st.waitingForPreviousTuner
+        self.liveSeekableRangeMs = st.singlePlayer.liveSeekableRangeMs
+        self.confirmedPositionMs = st.singlePlayer.confirmedPositionMs?.int64Value
+        self.pendingSeekPositionMs = st.singlePlayer.pendingSeekPositionMs?.int64Value
+        self.tuneTiming = st.singlePlayer.tuneTiming
     }
 }
 
@@ -266,6 +286,8 @@ struct AppleSyncSlice: Equatable {
     let sources: [PlaylistSourceEntity]
     let extraEpgSources: [ExtraEpgSourceEntity]
     let guideHealth: GuideHealthSummary
+    let guideDepthMetrics: GuideDepthMetrics
+    let logoDiagnostics: LogoDiagnosticsSummary
     let bgSyncEnabled: Bool
     let syncOnLaunch: Bool
     let epgRefreshIntervalHours: Int32
@@ -275,6 +297,8 @@ struct AppleSyncSlice: Equatable {
         self.sources = st.sources
         self.extraEpgSources = st.extraEpgSources
         self.guideHealth = st.guideHealth
+        self.guideDepthMetrics = st.guideHealth.depthMetrics
+        self.logoDiagnostics = st.guideHealth.logoDiagnostics
         self.bgSyncEnabled = st.bgSyncEnabled
         self.syncOnLaunch = st.syncOnLaunch
         self.epgRefreshIntervalHours = st.epgRefreshIntervalHours
@@ -443,8 +467,11 @@ struct AppleSettingsSlice: Equatable {
     let biometricParentalEnabled: Bool
     let appLanguageTag: String
     let personalizationHealth: PersonalizationHealthState
+    let canKeepRecoverableBase: Bool
     let outboxSyncStatus: OutboxSyncStatus
     let heldGuideSourceIds: [String]
+    let guideDepthMetrics: GuideDepthMetrics
+    let logoDiagnostics: LogoDiagnosticsSummary
     let pendingDispatcharrBookings: [DispatcharrPendingBookingEntity]
     let autoDvrRuleExplanations: [AutoDvrRuleExplanation]
 
@@ -548,11 +575,14 @@ struct AppleSettingsSlice: Equatable {
         self.biometricParentalEnabled = st.biometricParentalEnabled
         self.appLanguageTag = st.appLanguageTag
         self.personalizationHealth = st.personalizationHealth
+        self.canKeepRecoverableBase = st.personalizationHealth.canKeepRecoverableBase
         self.outboxSyncStatus = st.outboxSyncStatus
         self.heldGuideSourceIds = st.guideHealthBySource
             .filter { $0.value.hasHeldGuideFeed }
             .map(\.key)
             .sorted()
+        self.guideDepthMetrics = st.guideHealth.depthMetrics
+        self.logoDiagnostics = st.guideHealth.logoDiagnostics
         self.pendingDispatcharrBookings = st.pendingDispatcharrBookings
         self.autoDvrRuleExplanations = st.autoDvrRuleExplanations
     }

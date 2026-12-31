@@ -38,6 +38,29 @@ extension SettingsView {
                     button: model.loc("common_options")
                 ) { activeSheet = .providerHealth }
 
+                let depth = model.settingsSlice.guideDepthMetrics
+                if depth.hasAnyMetrics {
+                    Text(model.loc(
+                        "guide_health_depth_summary",
+                        Int64(depth.onNowCount),
+                        Int64(depth.hasImmediateNextCount),
+                        Int64(depth.continuous24hCount)
+                    ))
+                    .font(DialbirdTheme.font(11))
+                    .foregroundStyle(theme.textMuted)
+                }
+                let logos = model.settingsSlice.logoDiagnostics
+                if logos.totalVisibleChannels > 0 {
+                    Text(model.loc(
+                        "guide_health_logos_summary",
+                        Int64(logos.missingLogoUrlCount),
+                        Int64(logos.logoLoadFailureCount),
+                        Int64(logos.totalVisibleChannels)
+                    ))
+                    .font(DialbirdTheme.font(11))
+                    .foregroundStyle(logos.logoLoadFailureCount > 0 ? theme.warning : theme.textMuted)
+                }
+
                 HStack(spacing: 10) {
                     Button(model.loc(st.isSyncing ? "common_syncing" : "settings_refresh_epg_only_btn")) {
                         model.store.syncEpgOnlyNow()

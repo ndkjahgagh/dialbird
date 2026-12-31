@@ -731,6 +731,7 @@ private fun GuideContent(
             RecordDialog(
                 ch, prog.title, prog.startEpochSec, prog.endEpochSec,
                 activeTimeZone, viewModel,
+                isEndTimeInferred = prog.isEndTimeInferred,
             ) { recordingTarget = null }
         }
     }

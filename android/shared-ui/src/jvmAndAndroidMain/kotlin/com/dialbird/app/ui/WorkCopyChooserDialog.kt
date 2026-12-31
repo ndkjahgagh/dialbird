@@ -14,7 +14,10 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
@@ -67,6 +70,45 @@ internal fun workCopyAvailabilityLabelRes(avail: WorkCopyAvailability): StringRe
     WorkCopyAvailability.RESTRICTED -> Res.string.work_copies_avail_restricted
 }
 
+/** G02: Returns candidate copies from other groups that can be manually linked into [group]. */
+internal fun resolveLinkableCopyCandidates(
+    group: UnifiedWorkCopyGroup,
+    allGroups: List<UnifiedWorkCopyGroup>,
+): List<WorkCopyOption> {
+    if (allGroups.isEmpty()) return emptyList()
+    val existingKeys = group.copies.mapTo(HashSet(group.copies.size)) { it.copyKey }
+    val out = ArrayList<WorkCopyOption>()
+    val seen = HashSet<String>()
+    for (other in allGroups) {
+        if (other.workGroupKey == group.workGroupKey) continue
+        for (copy in other.copies) {
+            if (copy.copyKey.isNotBlank() && copy.copyKey !in existingKeys && seen.add(copy.copyKey)) {
+                out += copy
+            }
+        }
+    }
+    return out
+}
+
+/** G02: Resolves a stable manual group target ID without reusing an `isolated:` singleton prefix. */
+internal fun resolveManualLinkTargetGroupId(group: UnifiedWorkCopyGroup): String {
+    val raw = group.workGroupKey.trim()
+    return when {
+        raw.isEmpty() -> "manual:${group.primaryCopy.copyKey}"
+        raw.startsWith("isolated:") -> "manual:${raw.removePrefix("isolated:")}"
+        else -> raw
+    }
+}
+
+/** G02: Builds the combined copy keys and target group ID when linking [chosenCopy] into [group]. */
+internal fun buildManualLinkCopyKeys(
+    group: UnifiedWorkCopyGroup,
+    chosenCopy: WorkCopyOption,
+): Pair<List<String>, String> {
+    val combinedKeys = (group.copies.map { it.copyKey } + chosenCopy.copyKey).distinct()
+    return combinedKeys to resolveManualLinkTargetGroupId(group)
+}
+
 /**
  * G02: Cross-provider Work Copy Chooser listing every copy of a logical work with its source,
  * edition, availability, conversion note, independent resume position, and reversible grouping actions.
@@ -79,6 +121,8 @@ internal fun WorkCopyChooserDialog(
     onUngroupCopy: (copyKey: String) -> Unit,
     onResetGrouping: (copyKey: String) -> Unit,
     onDismiss: () -> Unit,
+    allWorkCopyGroups: List<UnifiedWorkCopyGroup> = emptyList(),
+    onLinkCopies: ((copyKeys: List<String>, targetGroupId: String) -> Unit)? = null,
 ) {
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val firstPlayFocus = remember(group.workGroupKey) { FocusRequester() }
@@ -87,6 +131,10 @@ internal fun WorkCopyChooserDialog(
             it.available == WorkCopyAvailability.AVAILABLE || it.available == WorkCopyAvailability.OFFLINE_ONLY
         }
     }
+    val linkableCandidates = remember(group, allWorkCopyGroups) {
+        resolveLinkableCopyCandidates(group, allWorkCopyGroups)
+    }
+    var showLinkPicker by remember(group.workGroupKey) { mutableStateOf(false) }
 
     AdaptiveDialogScaffold(
         title = group.title,
@@ -123,7 +171,7 @@ internal fun WorkCopyChooserDialog(
                 }
             }
             LazyColumn(
-                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(max = if (showLinkPicker) 220.dp else 420.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 itemsIndexed(group.copies, key = { _, c -> c.copyKey }) { index, copy ->
@@ -234,6 +282,77 @@ internal fun WorkCopyChooserDialog(
                                     label = stringResource(Res.string.work_copies_reset_grouping_btn),
                                     onClick = { onResetGrouping(copy.copyKey) },
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+            if (onLinkCopies != null && linkableCandidates.isNotEmpty()) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.work_copies_link_another_btn),
+                    selected = showLinkPicker,
+                    accentTint = DialbirdAccentText,
+                    onClick = { showLinkPicker = !showLinkPicker },
+                )
+                if (showLinkPicker) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(CopyRowShape)
+                            .background(DialbirdObsidian)
+                            .border(1.dp, DialbirdAccentText.copy(alpha = 0.55f), CopyRowShape)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = stringResource(Res.string.work_copies_link_picker_title),
+                            color = DialbirdAccentText,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            itemsIndexed(linkableCandidates, key = { _, c -> "link_${c.copyKey}" }) { _, candidate ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(CopyRowShape)
+                                        .border(1.dp, DialbirdBorderSubtle, CopyRowShape)
+                                        .padding(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        DialbirdMetadataTag(
+                                            text = stringResource(workCopySourceLabelRes(candidate.sourceKind)),
+                                            tint = DialbirdAccentText,
+                                        )
+                                        if (candidate.editionLabel.isNotBlank()) {
+                                            DialbirdMetadataTag(text = candidate.editionLabel, tint = DialbirdGold)
+                                        }
+                                    }
+                                    Text(
+                                        text = candidate.title.ifBlank { candidate.copyKey },
+                                        color = DialbirdWhite,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    DialbirdActionPill(
+                                        label = stringResource(Res.string.work_copies_link_confirm_btn),
+                                        accentTint = DialbirdGold,
+                                        onClick = {
+                                            val (combinedKeys, targetGroupId) = buildManualLinkCopyKeys(group, candidate)
+                                            showLinkPicker = false
+                                            onLinkCopies(combinedKeys, targetGroupId)
+                                        },
+                                    )
+                                }
                             }
                         }
                     }

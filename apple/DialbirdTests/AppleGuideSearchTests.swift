@@ -176,7 +176,8 @@ final class AppleGuideSearchTests: XCTestCase {
                 endEpochSec: 20, title: "News at ten", subtitle: "", description: "", category: "",
                 isLive: true, isNew: false, iconUrl: "", normBlob: "", isSpecificMatchup: false,
                 feedKey: 0, catchupId: "",
-                contentRating: "", isPreviouslyShown: false, isPremiere: false, originalAirDate: ""
+                contentRating: "", isPreviouslyShown: false, isPremiere: false, originalAirDate: "",
+                isEndTimeInferred: false
             )
         )
     }

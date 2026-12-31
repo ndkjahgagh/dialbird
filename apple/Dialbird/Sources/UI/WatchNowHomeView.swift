@@ -316,6 +316,9 @@ struct WatchNowHomeView: View {
             _ = model.store.refreshUnifiedContinueWatching()
             Task { _ = await model.refreshUnifiedWorkCopyGroups() }
         }
+        .task(id: "\(st.activeProfile.id)|\(unifiedCw.count)|\(st.localMedia.editions.count)") {
+            _ = await model.refreshUnifiedWorkCopyGroups()
+        }
         .sheet(isPresented: Binding(
             get: { copyChooserGroupKey != nil },
             set: { if !$0 { copyChooserGroupKey = nil } }
@@ -498,7 +501,9 @@ struct WatchNowHomeView: View {
             DialbirdSurfaceCard(padding: 12) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 10) {
-                        ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 36)
+                        ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 36) {
+                            model.reportChannelLogoLoadFailed(channelId: ch.channelId, sourceId: ch.sourceId)
+                        }
                         VStack(alignment: .leading, spacing: 2) {
                             Text(model.store.resolveDisplayChannelTitle(channel: ch, state: st))
                                 .font(DialbirdTheme.font(13, weight: .semibold))
@@ -728,7 +733,8 @@ struct WatchNowHomeView: View {
             model.store.openUnifiedContinueWatchingItem(item: item, startOver: true)
         }
         .buttonStyle(.bordered)
-        if let copyGroup, copyGroup.hasMultipleCopies {
+        if let copyGroup,
+           copyGroup.hasMultipleCopies || (!model.shellSlice.isMutationRestricted && model.catalogSlice.unifiedWorkCopyGroups.count > 1) {
             Button(model.loc("work_copy_choose_btn")) {
                 copyChooserGroupKey = copyGroup.workGroupKey
             }
@@ -776,27 +782,90 @@ struct WatchNowHomeView: View {
 }
 
 /// Cross-provider Work Copy Chooser sheet surfacing each copy's source, edition, availability,
-/// conversion/exclusion explanation, Play/Resume actions, and reversible Ungroup override (G02).
+/// conversion/exclusion explanation, Play/Resume actions, manual copy linking, and reversible Ungroup override (G02).
 struct WorkCopyChooserSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
 
     let group: UnifiedWorkCopyGroup
     let onDismiss: () -> Void
+    @State private var showLinkPicker = false
+
+    private var activeGroup: UnifiedWorkCopyGroup {
+        model.catalogSlice.unifiedWorkCopyGroups.first(where: { $0.workGroupKey == group.workGroupKey }) ?? group
+    }
+
+    private var linkableCandidates: [(groupTitle: String, copy: WorkCopyOption)] {
+        let currentKeys = Set(activeGroup.copies.map(\.copyKey))
+        var result: [(String, WorkCopyOption)] = []
+        var seen = Set<String>()
+        for other in model.catalogSlice.unifiedWorkCopyGroups where other.workGroupKey != activeGroup.workGroupKey {
+            for copy in other.copies where !currentKeys.contains(copy.copyKey) && seen.insert(copy.copyKey).inserted {
+                result.append((other.title, copy))
+            }
+        }
+        return result
+    }
 
     var body: some View {
+        let currentGroup = activeGroup
+        let candidates = linkableCandidates
         NavigationStack {
             List {
-                if !group.highestExcludedReason.isEmpty {
+                if !currentGroup.highestExcludedReason.isEmpty {
                     Section {
-                        Text(group.highestExcludedReason)
+                        Text(currentGroup.highestExcludedReason)
                             .font(DialbirdTheme.font(12))
                             .foregroundStyle(theme.warning)
                     }
                 }
-                Section(group.editionLabel.isEmpty ? group.title : "\(group.title) · \(group.editionLabel)") {
-                    ForEach(group.copies, id: \.copyKey) { copy in
-                        workCopyRow(copy)
+                Section(currentGroup.editionLabel.isEmpty ? currentGroup.title : "\(currentGroup.title) · \(currentGroup.editionLabel)") {
+                    ForEach(currentGroup.copies, id: \.copyKey) { copy in
+                        workCopyRow(copy, in: currentGroup)
+                    }
+                }
+                if !model.shellSlice.isMutationRestricted && !candidates.isEmpty {
+                    Section(model.loc("work_copy_link_section_title")) {
+                        Button(model.loc("work_copy_link_another_btn")) {
+                            withAnimation { showLinkPicker.toggle() }
+                        }
+                        .buttonStyle(.bordered)
+                        if showLinkPicker {
+                            ForEach(candidates, id: \.copy.copyKey) { item in
+                                Button {
+                                    Task {
+                                        let allKeys = Array(Set(currentGroup.copies.map(\.copyKey) + [item.copy.copyKey]))
+                                        await model.groupWorkCopies(allKeys, targetGroupId: currentGroup.workGroupKey)
+                                        _ = await model.refreshUnifiedWorkCopyGroups()
+                                        showLinkPicker = false
+                                    }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text(workCopySourceLabel(item.copy.sourceKind))
+                                            .font(DialbirdTheme.font(10, weight: .bold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Capsule().fill(theme.pillIdle))
+                                            .foregroundStyle(theme.accentText)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.groupTitle)
+                                                .font(DialbirdTheme.font(13, weight: .semibold))
+                                                .foregroundStyle(theme.textPrimary)
+                                                .lineLimit(1)
+                                            if !item.copy.editionLabel.isEmpty {
+                                                Text(item.copy.editionLabel)
+                                                    .font(DialbirdTheme.font(11))
+                                                    .foregroundStyle(theme.textMuted)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        Spacer()
+                                        Image(systemName: "link.badge.plus")
+                                            .foregroundStyle(theme.accentText)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -810,7 +879,7 @@ struct WorkCopyChooserSheet: View {
     }
 
     @ViewBuilder
-    private func workCopyRow(_ copy: WorkCopyOption) -> some View {
+    private func workCopyRow(_ copy: WorkCopyOption, in currentGroup: UnifiedWorkCopyGroup) -> some View {
         let canPlay = copy.available == .available || copy.available == .offlineOnly
         let hasResume = copy.resumePositionMs > 10_000
         VStack(alignment: .leading, spacing: 6) {
@@ -871,7 +940,7 @@ struct WorkCopyChooserSheet: View {
                         .buttonStyle(.bordered)
                     }
                 }
-                if group.copies.count > 1 && !model.shellSlice.isMutationRestricted {
+                if currentGroup.copies.count > 1 && !model.shellSlice.isMutationRestricted {
                     Button(model.loc("work_copy_ungroup_btn")) {
                         Task {
                             await model.ungroupWorkCopy(copy.copyKey)

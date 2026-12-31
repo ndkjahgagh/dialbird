@@ -339,8 +339,11 @@ struct RecordingsView: View {
 
     @ViewBuilder
     private func pendingDispatcharrBookingRow(_ booking: DispatcharrPendingBookingEntity, state st: MainUiState) -> some View {
+        let isQuarantined = booking.status == DispatcharrPendingBookingEntity.companion.STATUS_QUARANTINED
         let statusLabel: String = {
             switch booking.status {
+            case DispatcharrPendingBookingEntity.companion.STATUS_QUARANTINED:
+                return model.loc("recordings_pending_quarantined_badge")
             case DispatcharrPendingBookingEntity.companion.STATUS_AMBIGUOUS:
                 return model.loc("recordings_pending_ambiguous_badge")
             case DispatcharrPendingBookingEntity.companion.STATUS_REFUSED:
@@ -349,8 +352,14 @@ struct RecordingsView: View {
                 return model.loc("recordings_pending_checking_badge")
             }
         }()
-        let canRetry = booking.status == DispatcharrPendingBookingEntity.companion.STATUS_REFUSED
-            || booking.status == DispatcharrPendingBookingEntity.companion.STATUS_AMBIGUOUS
+        let badgeColor = isQuarantined ? theme.error : theme.warning
+        let canRetry = !isQuarantined && (
+            booking.status == DispatcharrPendingBookingEntity.companion.STATUS_REFUSED
+                || booking.status == DispatcharrPendingBookingEntity.companion.STATUS_AMBIGUOUS
+        )
+        let detailMessage = !booking.lastError.isEmpty
+            ? booking.lastError
+            : (isQuarantined ? model.loc("recordings_pending_quarantined_body") : "")
         DialbirdSurfaceCard(padding: 12) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
@@ -363,21 +372,23 @@ struct RecordingsView: View {
                         .font(DialbirdTheme.font(10, weight: .bold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Capsule().fill(theme.warning.opacity(0.2)))
-                        .foregroundStyle(theme.warning)
+                        .background(Capsule().fill(badgeColor.opacity(0.2)))
+                        .foregroundStyle(badgeColor)
                 }
-                if !booking.lastError.isEmpty {
-                    Text(booking.lastError)
+                if !detailMessage.isEmpty {
+                    Text(detailMessage)
                         .font(DialbirdTheme.font(11))
                         .foregroundStyle(theme.textMuted)
-                        .lineLimit(2)
+                        .lineLimit(3)
                 }
                 HStack(spacing: 8) {
-                    Button(model.loc("recordings_pending_recheck_btn")) {
-                        Task { await model.reconcilePendingDispatcharrBookings(sourceId: booking.sourceId) }
+                    if !isQuarantined {
+                        Button(model.loc("recordings_pending_recheck_btn")) {
+                            Task { await model.reconcilePendingDispatcharrBookings(sourceId: booking.sourceId) }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(st.isMutationRestricted)
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(st.isMutationRestricted)
 
                     if canRetry {
                         Button(model.loc("common_retry")) {
@@ -477,15 +488,19 @@ struct RecordingsView: View {
                                 let currentState = model.recordingsState
                                 guard currentState.enabledModules.effectiveDvr,
                                       model.canAccessCompanionRecording(item) else { return }
-                                let totalParts = max(1, min(16, item.partCount ?? ((item.failoverCount ?? 0) + 1)))
-                                let partUrls = (0..<totalParts).compactMap { idx in
+                                // D04: Address every Companion segment by immutable segmentId + manifestRevision
+                                // while preserving availability metadata and slot indices (never shifting part 1 into part 0).
+                                let resolvedParts = LanDvrCompanionClient.buildPlaybackParts(for: item) { partIdx, segId, rev in
                                     model.companionClient.playbackLoopbackUrl(
                                         recordingId: item.id,
-                                        partIndex: idx,
+                                        partIndex: partIdx,
+                                        segmentId: segId,
+                                        manifestRevision: rev,
                                         expectedServer: server
                                     )
                                 }
-                                guard !partUrls.isEmpty else {
+                                let partUrls = resolvedParts.map { $0.streamUrl ?? "" }
+                                guard resolvedParts.contains(where: { !($0.streamUrl ?? "").isEmpty }) else {
                                     model.store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
                                     return
                                 }
@@ -498,7 +513,8 @@ struct RecordingsView: View {
                                     companionItem: item,
                                     dispatcharrRecording: nil,
                                     dispatcharrSession: nil,
-                                    headers: [:]
+                                    headers: [:],
+                                    companionParts: resolvedParts
                                 )
                             }
                             .buttonStyle(.dialbirdPrimary)
@@ -782,15 +798,21 @@ struct RecordingsView: View {
         let recBox = UncheckedSendable(value: rec)
         let requestedProfileId = model.recordingsState.activeProfile.id
         let bridge = model.dvrBridge
-        let partCount = model.companionRecordings.first { $0.id == rec.id && $0.streamReady }?.partCount
+        let matchingCompanion = model.companionRecordings.first { $0.id == rec.id && $0.streamReady }
+        let partCount = matchingCompanion?.partCount
+        let companionServer = model.companionClient.currentServer
         openRecordingTask?.cancel()
         openRecordingTask = Task { @MainActor in
             let (ready, uris) = await Task.detached(priority: .userInitiated) {
                 guard storeBox.value.canAccessRecording(item: recBox.value) else { return (false, [String]()) }
                 let isReady = !requireChasePlayReady || storeBox.value.canChasePlayRecording(item: recBox.value)
                 guard isReady else { return (false, [String]()) }
-                let resolved = if let bridge, let partCount {
-                    bridge.resolvePlaybackUris(item: recBox.value, knownPartCount: partCount)
+                let resolved = if let bridge, matchingCompanion != nil || partCount != nil {
+                    bridge.resolvePlaybackUris(
+                        item: recBox.value,
+                        knownPartCount: partCount,
+                        companionItem: matchingCompanion
+                    )
                 } else {
                     storeBox.value.resolveRecordingPlaybackUriStrings(item: recBox.value)
                 }
@@ -814,16 +836,34 @@ struct RecordingsView: View {
                 store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
                 return
             }
+            let resolvedParts: [ResolvedCompanionPlaybackPart] = {
+                guard !companionBlocked,
+                      let comp = matchingCompanion,
+                      let srv = companionServer,
+                      usableUris.contains(where: { Self.isCompanionLoopbackUrl($0) }) else {
+                    return []
+                }
+                return LanDvrCompanionClient.buildPlaybackParts(for: comp) { partIdx, segId, rev in
+                    model.companionClient.playbackLoopbackUrl(
+                        recordingId: comp.id,
+                        partIndex: partIdx,
+                        segmentId: segId,
+                        manifestRevision: rev,
+                        expectedServer: srv
+                    )
+                }
+            }()
             activeSavedPlayback = SavedRecordingTarget(
                 id: rec.id,
                 title: rec.title,
                 urls: usableUris,
                 ownerProfileId: requestedProfileId,
                 recording: rec,
-                companionItem: nil,
+                companionItem: matchingCompanion,
                 dispatcharrRecording: nil,
                 dispatcharrSession: nil,
-                headers: [:]
+                headers: [:],
+                companionParts: resolvedParts
             )
         }
     }

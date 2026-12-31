@@ -536,7 +536,9 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
                 contentRating: "",
                 autoRuleId: nil,
                 userOverridden: false,
-                programUid: ""
+                programUid: "",
+                alarmRevision: 0,
+                appliedAlarmRevision: 0
             )
         }
 

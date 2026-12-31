@@ -1,6 +1,7 @@
 package com.dialbird.app.ui.recording
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -21,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
@@ -37,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -143,6 +146,22 @@ internal fun validateRecordWindow(
     return RecordWindowResult.Valid(
         startMs, endMs, if (fromGuide && guideStartSec != null) guideStartSec * 1000L else startMs,
     )
+}
+
+internal const val INFERRED_END_SUGGESTED_POST_PADDING_MIN: Int = 60
+
+/**
+ * Live Dispatcharr (Ch 181): Computes the recommended initial post-padding for guide programmes whose
+ * stop time was inferred from incomplete XMLTV metadata without altering the underlying EPG row.
+ */
+internal fun resolveSuggestedPostPaddingMin(
+    defaultPostPaddingMin: Int,
+    fromGuide: Boolean,
+    isEndTimeInferred: Boolean,
+): Int {
+    val clampedDefault = DvrPaddingPolicy.clampPost(defaultPostPaddingMin)
+    if (!fromGuide || !isEndTimeInferred) return clampedDefault
+    return maxOf(clampedDefault, INFERRED_END_SUGGESTED_POST_PADDING_MIN)
 }
 
 internal fun resolveRecordTargetLocation(
@@ -310,6 +329,7 @@ fun RecordDialog(
     endSec: Long?,
     zone: TimeZone,
     viewModel: DialbirdStore,
+    isEndTimeInferred: Boolean = false,
     onDismiss: () -> Unit,
 ) {
     val platformUi = LocalDialbirdPlatformUi.current
@@ -326,9 +346,16 @@ fun RecordDialog(
         mutableLongStateOf(startSec?.times(1000L) ?: snapUpToNextFiveMinutes(opened + 3_600_000L))
     }
     val fromGuide = startSec != null && endSec != null
+    val suggestedPostPaddingMin = resolveSuggestedPostPaddingMin(
+        defaultPostPaddingMin = uiState.dvrPostPaddingMin,
+        fromGuide = fromGuide,
+        isEndTimeInferred = isEndTimeInferred,
+    )
     var minutes by remember { mutableStateOf("60") }
     var prePaddingMin by remember { mutableIntStateOf(uiState.dvrPrePaddingMin) }
-    var postPaddingMin by remember { mutableIntStateOf(uiState.dvrPostPaddingMin) }
+    var postPaddingMin by remember(channel.channelId, startSec, endSec, isEndTimeInferred) {
+        mutableIntStateOf(suggestedPostPaddingMin)
+    }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var showDatePicker by remember { mutableStateOf(false) }
@@ -645,6 +672,38 @@ fun RecordDialog(
                 val rangeToken = LocaleFormatters.bidiWrap("$startLbl – $endLbl", isRtl)
                 val tzToken = LocaleFormatters.bidiWrap(zone.id, isRtl)
                 Text("$rangeToken · $tzToken", color = DialbirdTextMuted)
+                if (isEndTimeInferred) {
+                    val calloutShape = RoundedCornerShape(10.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(calloutShape)
+                            .background(DialbirdGold.copy(alpha = 0.12f))
+                            .border(1.dp, DialbirdGold.copy(alpha = 0.65f), calloutShape)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = stringResource(Res.string.recordings_inferred_end_warning),
+                            color = DialbirdGold,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                        DialbirdActionPill(
+                            label = stringResource(
+                                Res.string.recordings_inferred_end_apply_padding_btn,
+                                INFERRED_END_SUGGESTED_POST_PADDING_MIN,
+                            ),
+                            selected = postPaddingMin >= INFERRED_END_SUGGESTED_POST_PADDING_MIN,
+                            accentTint = DialbirdGold,
+                            onClick = {
+                                postPaddingMin = INFERRED_END_SUGGESTED_POST_PADDING_MIN
+                                userChoseTargetLocation = true
+                            },
+                        )
+                    }
+                }
             } else {
                 val nowLaterDownMod = if (isTv && timed) {
                     Modifier.focusProperties { down = firstStepperFocus }
