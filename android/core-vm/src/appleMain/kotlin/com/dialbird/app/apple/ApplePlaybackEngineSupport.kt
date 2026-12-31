@@ -392,6 +392,17 @@ object AppleSlotOpener {
 }
 
 /**
+ * Triggers Kotlin/Native's tracing GC from Apple tests verifying weak-reference deallocation
+ * of Swift subclasses inheriting from [KotlinBase] (`ApplePlaybackEngine`, `ApplePlayerSlotHandle`).
+ */
+object AppleRuntimeGcHelper {
+    @OptIn(kotlin.native.runtime.NativeRuntimeApi::class)
+    fun collect() {
+        kotlin.native.runtime.GC.collect()
+    }
+}
+
+/**
  * Base class for the Apple Swift [PlaybackEngine] (hybrid MPVKit + AVPlayer).
  * Owns the Kotlin `StateFlow<Map<Int, PlayerSlotState>>` and listener registry so Swift never has
  * to instantiate `MutableStateFlow` or construct 34-field `PlayerSlotState` records manually.

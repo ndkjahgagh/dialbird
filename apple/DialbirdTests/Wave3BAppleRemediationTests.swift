@@ -1024,10 +1024,12 @@ final class Wave3BAppleRemediationTests: XCTestCase {
         XCTAssertTrue(expiring.isFullyResolved)
     }
 
-    func testT05WeakRefLifetimeDeallocationAndCapacityLeaseTriState() {
-        // Part 1: Explicit releaseAll() deallocates engine + slot with zero retain cycles and zero SIGSEGV.
-        weak var weakEngineExplicit: ApplePlaybackEngine?
-        weak var weakSlotExplicit: ApplePlayerSlotHandle?
+    @inline(never)
+    private func createAndDropEngineAndSlot(
+        releaseExplicitly: Bool
+    ) -> (engine: () -> ApplePlaybackEngine?, slot: () -> ApplePlayerSlotHandle?) {
+        weak var weakEngine: ApplePlaybackEngine?
+        weak var weakSlot: ApplePlayerSlotHandle?
         autoreleasepool {
             let engine = ApplePlaybackEngine()
             let slot = engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle
@@ -1035,27 +1037,38 @@ final class Wave3BAppleRemediationTests: XCTestCase {
             XCTAssertEqual(slot?.description, "ApplePlayerSlotHandle(slotId: 0)")
             XCTAssertNotNil(slot)
             XCTAssertEqual(slot?.capacityLeaseState(), .unmetered)
-            weakEngineExplicit = engine
-            weakSlotExplicit = slot
-            engine.releaseAll()
+            weakEngine = engine
+            weakSlot = slot
+            if releaseExplicitly {
+                engine.releaseAll()
+            }
         }
-        XCTAssertNil(weakEngineExplicit)
-        XCTAssertNil(weakSlotExplicit)
+        return ({ weakEngine }, { weakSlot })
+    }
+
+    private func drainKotlinGcUntil(_ condition: () -> Bool, timeoutSec: TimeInterval = 3.0) {
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        while !condition() && Date() < deadline {
+            autoreleasepool {
+                AppleRuntimeGcHelper.shared.collect()
+            }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+    }
+
+    func testT05WeakRefLifetimeDeallocationAndCapacityLeaseTriState() {
+        // Part 1: Explicit releaseAll() deallocates engine + slot with zero retain cycles and zero SIGSEGV.
+        let explicitRefs = createAndDropEngineAndSlot(releaseExplicitly: true)
+        drainKotlinGcUntil { explicitRefs.engine() == nil && explicitRefs.slot() == nil }
+        XCTAssertNil(explicitRefs.engine())
+        XCTAssertNil(explicitRefs.slot())
 
         // Part 2: Dropping engine + slot WITHOUT calling releaseAll() must STILL deallocate cleanly
         // (proving weak `ownerEngine` breaks the Kotlin capacityEngine retain cycle and `deinit` never crashes).
-        weak var weakEngineImplicit: ApplePlaybackEngine?
-        weak var weakSlotImplicit: ApplePlayerSlotHandle?
-        autoreleasepool {
-            let engine = ApplePlaybackEngine()
-            let slot = engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle
-            XCTAssertNotNil(slot)
-            XCTAssertEqual(slot?.capacityLeaseState(), .unmetered)
-            weakEngineImplicit = engine
-            weakSlotImplicit = slot
-        }
-        XCTAssertNil(weakEngineImplicit)
-        XCTAssertNil(weakSlotImplicit)
+        let implicitRefs = createAndDropEngineAndSlot(releaseExplicitly: false)
+        drainKotlinGcUntil { implicitRefs.engine() == nil && implicitRefs.slot() == nil }
+        XCTAssertNil(implicitRefs.engine())
+        XCTAssertNil(implicitRefs.slot())
 
         // Part 3: Tri-state capacityLeaseState() distinguishes UNMETERED, HELD, and LOST.
         let capacity = StreamCapacity(clockMs: { KotlinLong(value: 20_000) })
