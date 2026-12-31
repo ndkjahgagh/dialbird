@@ -216,7 +216,11 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             profileDeletionPublishedAtEpochMs: [:]
         )
 
-        let merged = UserSyncRepository.Companion.shared.mergeSyncPayloads(local: localPayload, remote: remotePayload)
+        let merged = UserSyncRepository.Companion.shared.mergeSyncPayloads(
+            local: localPayload,
+            remote: remotePayload,
+            preserveUnpublishedLocalDeletions: false
+        )
         XCTAssertEqual(merged.speedTestClearedAtEpochMs, 200)
         XCTAssertEqual(merged.profiles.first(where: { $0.id == "kids" })?.name, "Kids Updated")
         XCTAssertEqual(merged.favorites.first(where: { $0.channelId == "ch-deleted" })?.deleted, true)

@@ -87,6 +87,8 @@ class LocalMediaController(
 
     private val profileLock = SynchronizedObject()
     private var profileRefreshJob: Job? = null
+    private var profileEpoch: Long = 0L
+    private var appliedRefreshGen: Long = 0L
 
     private val _state = MutableStateFlow(
         LocalMediaUiState(
@@ -102,9 +104,15 @@ class LocalMediaController(
     /** Reloads roots, indexed editions, and profile-scoped confirmed progress for [profileId]. */
     suspend fun refresh(profileId: String = activeProfileIdRef.get()): LocalMediaUiState {
         val targetProfile = normalizeProfileId(profileId)
-        activeProfileIdRef.set(targetProfile)
-        val gen = refreshGen.incrementAndGet()
-        return refreshForProfileIfCurrent(targetProfile, gen)
+        val (epoch, gen) = synchronized(profileLock) {
+            if (activeProfileIdRef.get() != targetProfile) {
+                activeProfileIdRef.set(targetProfile)
+                profileEpoch++
+                appliedRefreshGen = 0L
+            }
+            profileEpoch to refreshGen.incrementAndGet()
+        }
+        return refreshForProfileIfCurrent(targetProfile, epoch, gen)
     }
 
     /**
@@ -654,26 +662,35 @@ class LocalMediaController(
      */
     fun onProfileChanged(newProfileId: String) {
         val targetProfile = normalizeProfileId(newProfileId)
-        activeProfileIdRef.set(targetProfile)
-        val gen = refreshGen.incrementAndGet()
-
-        val prevJob = synchronized(profileLock) { profileRefreshJob }
+        val (isDifferentProfile, epoch, gen, prevJob) = synchronized(profileLock) {
+            val different = activeProfileIdRef.get() != targetProfile
+            activeProfileIdRef.set(targetProfile)
+            if (different) {
+                profileEpoch++
+                appliedRefreshGen = 0L
+            }
+            val nextGen = refreshGen.incrementAndGet()
+            val oldJob = profileRefreshJob
+            ProfileChangeTicket(different, profileEpoch, nextGen, oldJob)
+        }
         prevJob?.cancel()
 
-        // Strip previous profile's progress synchronously so zero cross-profile state leaks while IO loads.
-        _state.update { cur ->
-            cur.copy(
-                editions = cur.editions.map { it.copy(progress = null) },
-                statusMessage = null,
-                errorMessage = null,
-            )
+        if (isDifferentProfile) {
+            // Strip previous profile's progress synchronously so zero cross-profile state leaks while IO loads.
+            _state.update { cur ->
+                cur.copy(
+                    editions = cur.editions.map { it.copy(progress = null) },
+                    statusMessage = null,
+                    errorMessage = null,
+                )
+            }
         }
 
         val nextJob = scope.launch {
-            refreshForProfileIfCurrent(targetProfile, gen)
+            refreshForProfileIfCurrent(targetProfile, epoch, gen)
         }
         synchronized(profileLock) {
-            if (refreshGen.get() == gen) {
+            if (profileEpoch == epoch && refreshGen.get() == gen) {
                 profileRefreshJob = nextJob
             }
         }
@@ -698,19 +715,24 @@ class LocalMediaController(
     }
 
     private suspend fun refreshIfProfileMatches(profileId: String) {
-        if (activeProfileIdRef.get() != profileId) return
-        val gen = refreshGen.incrementAndGet()
-        refreshForProfileIfCurrent(profileId, gen)
+        val ticket = synchronized(profileLock) {
+            if (activeProfileIdRef.get() != profileId) return
+            profileEpoch to refreshGen.incrementAndGet()
+        }
+        refreshForProfileIfCurrent(profileId, ticket.first, ticket.second)
     }
 
     private suspend fun refreshForCurrentProfile(fallbackProfileId: String) {
-        val currentProfile = activeProfileIdRef.get().ifBlank { fallbackProfileId }
-        val gen = refreshGen.incrementAndGet()
-        refreshForProfileIfCurrent(currentProfile, gen)
+        val (currentProfile, epoch, gen) = synchronized(profileLock) {
+            val current = activeProfileIdRef.get().ifBlank { fallbackProfileId }
+            Triple(current, profileEpoch, refreshGen.incrementAndGet())
+        }
+        refreshForProfileIfCurrent(currentProfile, epoch, gen)
     }
 
     private suspend fun refreshForProfileIfCurrent(
         targetProfile: String,
+        expectedProfileEpoch: Long,
         gen: Long,
     ): LocalMediaUiState {
         val (roots, editions) = withContext(ioDispatcher) {
@@ -718,18 +740,25 @@ class LocalMediaController(
             val loadedEditions = repository.listEditionsWithDetails(targetProfile)
             loadedRoots to loadedEditions
         }
-        if (refreshGen.get() != gen || activeProfileIdRef.get() != targetProfile) {
-            return _state.value
+        return synchronized(profileLock) {
+            if (
+                profileEpoch != expectedProfileEpoch ||
+                activeProfileIdRef.get() != targetProfile ||
+                gen < appliedRefreshGen
+            ) {
+                return@synchronized _state.value
+            }
+            appliedRefreshGen = gen
+            _state.update { cur ->
+                cur.copy(
+                    roots = roots,
+                    editions = editions,
+                    supportsFolderPicker = platform.supportsFolderPicker,
+                    supportsSingleFilePicker = platform.supportsSingleFilePicker,
+                )
+            }
+            _state.value
         }
-        _state.update { cur ->
-            cur.copy(
-                roots = roots,
-                editions = editions,
-                supportsFolderPicker = platform.supportsFolderPicker,
-                supportsSingleFilePicker = platform.supportsSingleFilePicker,
-            )
-        }
-        return _state.value
     }
 
     private fun normalizeProfileId(raw: String): String =
@@ -745,6 +774,13 @@ class LocalMediaController(
         else ->
             "Scanned ${progress.scannedCount} items"
     }
+
+    private data class ProfileChangeTicket(
+        val isDifferentProfile: Boolean,
+        val epoch: Long,
+        val gen: Long,
+        val prevJob: Job?,
+    )
 
     private data class ReconnectOutcome(
         val success: Boolean,

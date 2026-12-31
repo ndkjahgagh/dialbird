@@ -628,4 +628,82 @@ class G01LocalMediaControllerTest {
             }
         }
     }
+
+    @Test
+    fun overlappingSameProfileRefresh_publishesCompletedSnapshotInsteadOfReturningEmptyState() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        val (ioExec, baseIoDisp) = newDaemonSingleThreadDispatcher("g01-overlap-refresh-io")
+        val blockNextDispatch = AtomicBoolean(false)
+        val pausedTask = CompletableDeferred<Runnable>()
+        val gatedIo = object : CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                if (blockNextDispatch.compareAndSet(true, false)) {
+                    pausedTask.complete(block)
+                } else {
+                    baseIoDisp.dispatch(context, block)
+                }
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + baseIoDisp)
+        val clock = AtomicLong(1_767_000_500_000L)
+        val fs = FakePlatformFs()
+        fs.mountDirectory(
+            accessRef = "file:///local/overlap",
+            volumeId = "VOL-OVERLAP-1",
+            displayName = "Overlap",
+            entries = listOf(
+                FakeFileSpec(providerFileId = "o1", relativePath = "Cinema Classic (2024).mkv", fileName = "Cinema Classic (2024).mkv", content = "video"),
+            ),
+        )
+        val platform = FakeLocalMediaPlatform(platformFs = fs)
+        val writer = LocalMediaController(
+            parent = scope,
+            dbProvider = { db },
+            platform = platform,
+            ioDispatcher = baseIoDisp,
+            nowMs = { clock.incrementAndGet() },
+            initialProfileId = UserProfileEntity.DEFAULT_ID,
+        )
+        val reader = LocalMediaController(
+            parent = scope,
+            dbProvider = { db },
+            platform = platform,
+            ioDispatcher = gatedIo,
+            nowMs = { clock.incrementAndGet() },
+            initialProfileId = UserProfileEntity.DEFAULT_ID,
+        )
+        try {
+            writer.addLibraryRootAndScan("file:///local/overlap", "Overlap", UserProfileEntity.DEFAULT_ID)
+            assertEquals(1, writer.state.value.editions.size)
+            assertTrue(reader.state.value.editions.isEmpty())
+
+            // Start a refresh on reader (gen=1), then overlap with a second same-profile refresh (gen=2)
+            // that is paused in IO before gen=1 finishes. Gen=1 MUST still publish its loaded snapshot!
+            blockNextDispatch.set(true)
+            val firstJob = launch { reader.refresh(UserProfileEntity.DEFAULT_ID) }
+            val pausedFirst = withTimeout(5_000L) { pausedTask.await() }
+
+            // Same-profile onProfileChanged bumps gen to 2 and launches a second refresh,
+            // while gen=1 finishes right after.
+            reader.onProfileChanged(UserProfileEntity.DEFAULT_ID)
+            baseIoDisp.dispatch(kotlin.coroutines.EmptyCoroutineContext, pausedFirst)
+            firstJob.join()
+
+            assertEquals(
+                1,
+                reader.state.value.editions.size,
+                "Completed same-profile refresh must publish loaded editions even when a newer same-profile refresh is in-flight",
+            )
+        } finally {
+            try {
+                closeDatabaseAfterWork(scope = scope, db = db, onBeforeJoin = {
+                    reader.onCleared()
+                    writer.onCleared()
+                })
+            } finally {
+                baseIoDisp.close()
+                ioExec.shutdownNow()
+            }
+        }
+    }
 }
