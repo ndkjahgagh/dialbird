@@ -8,6 +8,7 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinDiscoveredServer
@@ -358,7 +359,37 @@ class JellyfinController(
         positionMs: Long,
         durationMs: Long,
         markedWatched: Boolean,
-    ) = playbackDelegate.queueOfflineProgress(profileId, serverUrl, userId, itemId, positionMs, durationMs, markedWatched)
+        serverId: String = "",
+        mediaSourceId: String = "",
+    ) = playbackDelegate.queueOfflineProgress(
+        profileId = profileId,
+        serverUrl = serverUrl,
+        userId = userId,
+        itemId = itemId,
+        positionMs = positionMs,
+        durationMs = durationMs,
+        markedWatched = markedWatched,
+        serverId = serverId,
+        mediaSourceId = mediaSourceId,
+    )
+
+    suspend fun getOutboxConflicts(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
+        playbackDelegate.getOutboxConflicts(serverMachineId)
+
+    suspend fun getOutboxBlocked(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
+        playbackDelegate.getOutboxBlocked(serverMachineId)
+
+    suspend fun getOutboxActionable(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
+        playbackDelegate.getOutboxActionable(serverMachineId)
+
+    suspend fun resolveOutboxConflictUseLocal(entry: PlexOfflineProgressOutboxEntity): Boolean =
+        playbackDelegate.resolveOutboxConflictUseLocal(entry)
+
+    suspend fun resolveOutboxConflictUseServer(entry: PlexOfflineProgressOutboxEntity): Boolean =
+        playbackDelegate.resolveOutboxConflictUseServer(entry)
+
+    suspend fun retryBlockedOutboxEntry(entry: PlexOfflineProgressOutboxEntity): Boolean =
+        playbackDelegate.retryBlockedOutboxEntry(entry)
 
     fun flushOfflineProgress() = playbackDelegate.flushOfflineProgress()
 

@@ -573,13 +573,113 @@ class VodDownloadController(
                 )
             }
             refreshDownloadsSnapshotForProfile(profileId)
-            if (done.status == VodDownloadEntity.STATUS_COMPLETED) {
-                toasts.showToast(strings.str(VmStringKey.VOD_DOWNLOAD_COMPLETED, done.title))
-            } else if (done.status == VodDownloadEntity.STATUS_FAILED) {
-                toasts.showToast(scrubErrorDetail(done.errorDetail))
-            }
+            notifyDownloadCompletion(done)
         }
         return downloadId
+    }
+
+    private fun isDownloadsStorageReady(
+        manager: VodDownloadManager,
+        downloadId: String,
+        title: String,
+        containerExt: String,
+    ): Boolean {
+        if (managerOverride == null) {
+            val dirPath = platform.downloadsDirPath()?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            if (runCatching { dirPath.toPath() }.isFailure) return false
+        }
+        return runCatching {
+            manager.resolveSafeTargetPath(downloadId, title, containerExt.ifBlank { "mp4" })
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * T05: Preflight eligibility validation for IPTV VOD downloads before interrupting active
+     * playback on 1-connection provider plans.
+     */
+    fun canEnqueueIptvVodDownload(
+        item: VodCatalogItem,
+        episode: VodEpisodeItem? = null,
+        resolvedRequest: ResolvedPlaybackRequest? = null,
+        showToastOnFailure: Boolean = false,
+    ): Boolean {
+        val st = ui.value
+        if (!st.enabledModules.iptvVod) {
+            if (showToastOnFailure) toasts.showToast(strings.str(VmStringKey.ERR_MODULE_DISABLED, "IPTV VOD"))
+            return false
+        }
+        if (!OfflineDownloadPolicy.allowsEnqueue(item.categoryName, item.rating, st, isAdult = item.isAdult)) {
+            if (showToastOnFailure) toasts.showToast(strings.str(VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL))
+            return false
+        }
+        val itemId = episode?.savedItemId ?: item.savedItemId
+        val itemKind = if (episode != null) "iptv_episode" else "iptv_movie"
+        val rawRef = (episode?.streamRef ?: item.streamRef).trim()
+        val effectiveUrl = resolvedRequest?.url?.trim().orEmpty().ifBlank { rawRef }
+        if (itemId.isBlank() || effectiveUrl.isEmpty()) {
+            if (showToastOnFailure) toasts.showToast(strings.str(VmStringKey.ERR_SOURCE_CREDS_UNAVAILABLE))
+            return false
+        }
+        if (resolvedRequest != null && !StreamUrlResolver.isSafeHttpUrl(resolvedRequest.url)) {
+            if (showToastOnFailure) toasts.showToast(strings.str(VmStringKey.ERR_SOURCE_CREDS_UNAVAILABLE))
+            return false
+        }
+        val manager = getOrCreateManager() ?: run {
+            if (showToastOnFailure) toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DIR_UNAVAILABLE))
+            return false
+        }
+        val profileId = st.activeProfile.id
+        val downloadId = VodDownloadManager.resolveIptvDownloadId(
+            profileId = profileId,
+            sourceId = item.sourceId,
+            itemKind = itemKind,
+            itemId = itemId,
+            candidates = st.vodDownloads,
+        )
+        val ext = episode?.containerExt ?: item.containerExt
+        val title = episode?.let { ep ->
+            val epLabel = "S${ep.seasonNumber}E${ep.episodeNumber}"
+            if (ep.title.isNotBlank() && ep.title != item.title) "${item.title} · $epLabel · ${ep.title}"
+            else "${item.title} · $epLabel"
+        } ?: item.title
+        if (!isDownloadsStorageReady(manager, downloadId, title, ext)) {
+            if (showToastOnFailure) toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DIR_UNAVAILABLE))
+            return false
+        }
+        val transferKey = VodDownloadManager.iptvIdentityKey(profileId, item.sourceId, itemKind, itemId)
+        if (activeJobs[transferKey]?.isActive == true) {
+            return false
+        }
+        val existing = st.vodDownloads.firstOrNull { row ->
+            row.profileId == profileId &&
+                row.sourceId == item.sourceId &&
+                row.itemKind == itemKind &&
+                row.itemId == itemId
+        }
+        if (existing != null && existing.status in setOf(
+                VodDownloadEntity.STATUS_QUEUED,
+                VodDownloadEntity.STATUS_DOWNLOADING,
+                VodDownloadEntity.STATUS_COMPLETED,
+            )
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private fun notifyDownloadCompletion(done: VodDownloadEntity) {
+        if (done.status == VodDownloadEntity.STATUS_COMPLETED) {
+            // P04: Surface missing mandatory (forced or selected) external subtitle warning before advertising ready.
+            val subWarning = VodDownloadManager.missingMandatorySubtitleWarning(done)
+            if (subWarning != null) {
+                toasts.showToast(subWarning)
+            } else {
+                toasts.showToast(strings.str(VmStringKey.VOD_DOWNLOAD_COMPLETED, done.title))
+            }
+        } else if (done.status == VodDownloadEntity.STATUS_FAILED) {
+            toasts.showToast(scrubErrorDetail(done.errorDetail))
+        }
     }
 
     fun enqueueIptvVodDownload(
@@ -749,11 +849,7 @@ class VodDownloadController(
                 posterAllowPrivateLan = allowPrivateLan,
             )
             refreshDownloadsSnapshotForProfile(profileId)
-            if (done.status == VodDownloadEntity.STATUS_COMPLETED) {
-                toasts.showToast(strings.str(VmStringKey.VOD_DOWNLOAD_COMPLETED, done.title))
-            } else if (done.status == VodDownloadEntity.STATUS_FAILED) {
-                toasts.showToast(scrubErrorDetail(done.errorDetail))
-            }
+            notifyDownloadCompletion(done)
         }
         return scopedId
     }
@@ -761,6 +857,14 @@ class VodDownloadController(
     /** True when one or more mandatory offline subtitle sidecars failed to download for [entry] (P04). */
     fun hasFailedMandatorySidecars(entry: VodDownloadEntity): Boolean =
         Companion.hasFailedMandatorySidecars(entry)
+
+    /** Viewer-facing diagnostic warning when mandatory (forced or selected) external subtitles are missing (P04). */
+    fun missingMandatorySubtitleWarning(entry: VodDownloadEntity): String? =
+        Companion.missingMandatorySubtitleWarning(entry)
+
+    /** True only when [entry] is completed AND has no missing mandatory offline subtitles (P04). */
+    fun isOfflineDownloadReadyWithMandatorySubtitles(entry: VodDownloadEntity): Boolean =
+        VodDownloadManager.isOfflineDownloadReadyWithMandatorySubtitles(entry)
 
     /** Count of subtitle sidecars whose acquisition failed or went missing for [entry] (P04). */
     fun failedSidecarCount(entry: VodDownloadEntity): Int =
@@ -986,11 +1090,7 @@ class VodDownloadController(
                 )
             }
             refreshDownloadsSnapshotForProfile(profileId)
-            if (done.status == VodDownloadEntity.STATUS_COMPLETED) {
-                toasts.showToast(strings.str(VmStringKey.VOD_DOWNLOAD_COMPLETED, done.title))
-            } else if (done.status == VodDownloadEntity.STATUS_FAILED) {
-                toasts.showToast(scrubErrorDetail(done.errorDetail))
-            }
+            notifyDownloadCompletion(done)
         }
         return downloadId
     }
@@ -1453,11 +1553,7 @@ class VodDownloadController(
                     }
                 }
                 refreshDownloadsSnapshotForProfile(profileId)
-                if (done.status == VodDownloadEntity.STATUS_COMPLETED) {
-                    toasts.showToast(strings.str(VmStringKey.VOD_DOWNLOAD_COMPLETED, done.title))
-                } else if (done.status == VodDownloadEntity.STATUS_FAILED) {
-                    toasts.showToast(scrubErrorDetail(done.errorDetail))
-                }
+                notifyDownloadCompletion(done)
             }
         }
     }
@@ -1847,6 +1943,9 @@ class VodDownloadController(
             val env = OfflineDownloadMetadataCodec.decode(entry.markersJson)
             return env.hasFailedMandatorySidecars || OfflineSidecarCodec.hasFailedMandatorySidecars(entry.subtitleSidecarsJson)
         }
+
+        fun missingMandatorySubtitleWarning(entry: VodDownloadEntity): String? =
+            VodDownloadManager.missingMandatorySubtitleWarning(entry)
 
         fun failedSidecarCount(entry: VodDownloadEntity): Int {
             val env = OfflineDownloadMetadataCodec.decode(entry.markersJson)

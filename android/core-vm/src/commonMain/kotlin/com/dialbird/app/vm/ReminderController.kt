@@ -158,8 +158,24 @@ class ReminderController(
                         if (hidden) {
                             postNotificationIfStillPending(due)
                         } else {
-                            val title = host.enabledChannel(due.channelId)?.title
-                            triggerReminderBanner(due, title ?: due.subtitle, missed = isMissed(due.triggerEpochSec, now))
+                            // D06: Confirm the stored row has not been fired or rescheduled to a different
+                            // triggerEpochSec before raising the in-app banner.
+                            val stored = withContext(ioDispatcher) { store.getById(due.reminderId) }
+                            val staleInStore = stored != null &&
+                                (stored.fired || stored.triggerEpochSec != due.triggerEpochSec)
+                            val latestUi = ui.value
+                            if (!staleInStore &&
+                                latestUi.activeProfile == state.activeProfile &&
+                                latestUi.effectiveParentRules == effRules &&
+                                due in latestUi.reminders &&
+                                latestUi.activeReminderBanner == activeBanner &&
+                                !hostWindowHidden &&
+                                canPresentInApp &&
+                                !latestUi.isReminderPresentationBlocked
+                            ) {
+                                val title = host.enabledChannel(due.channelId)?.title
+                                triggerReminderBanner(due, title ?: due.subtitle, missed = isMissed(due.triggerEpochSec, now))
+                            }
                         }
                     }
                 }
@@ -231,9 +247,19 @@ class ReminderController(
     }
 
     // A rejected notification must remain eligible for a later visible banner.
-    private suspend fun finishDelivery(current: ReminderEntity) {
-        store.markFired(current.reminderId)
-        ui.update { state -> state.copy(reminders = state.reminders.filterNot { it.reminderId == current.reminderId }) }
+    // D06: Conditionally mark fired on exact triggerEpochSec so an interleaved reschedule
+    // between read and mark can never mark a postponed occurrence fired.
+    private suspend fun finishDelivery(current: ReminderEntity): Boolean {
+        val claimed = store.markFiredIfTriggerMatches(current.reminderId, current.triggerEpochSec) > 0
+        if (!claimed) return false
+        ui.update { state ->
+            state.copy(
+                reminders = state.reminders.filterNot {
+                    it.reminderId == current.reminderId && it.triggerEpochSec == current.triggerEpochSec
+                },
+            )
+        }
+        return true
     }
 
     private fun postNotificationIfStillPending(reminder: ReminderEntity) {
@@ -261,12 +287,22 @@ class ReminderController(
                     finishDelivery(current)
                     return@launch
                 }
-                // H52: Only mark fired if the OS notification was actually posted/enqueued.
+                // H52 / D06: Only mark fired if the OS notification was actually posted/enqueued,
+                // and atomically guard on triggerEpochSec so a concurrent reschedule is preserved.
                 if (alarms.postNotificationConfirmed(current)) {
                     val latest = store.getById(current.reminderId)
                     when {
                         latest == null -> alarms.cancel(current.reminderId)
-                        latest == current && hasActiveFollow(current) -> finishDelivery(current)
+                        latest == current && hasActiveFollow(current) -> {
+                            if (!finishDelivery(current)) {
+                                // An interleaved reschedule changed triggerEpochSec between getById and
+                                // markFiredIfTriggerMatches; keep the replacement active and scheduled.
+                                val replacement = store.getById(current.reminderId)
+                                if (replacement != null && !replacement.fired && hasActiveFollow(replacement)) {
+                                    registerPersistedReminder(replacement)
+                                }
+                            }
+                        }
                         !latest.fired && hasActiveFollow(latest) -> registerPersistedReminder(latest)
                         else -> alarms.cancel(current.reminderId)
                     }
@@ -332,22 +368,26 @@ class ReminderController(
         if (alarms.activeBannerReminderId == id) {
             alarms.activeBannerReminderId = null
         }
+        val expectedTrigger = banner.reminder.triggerEpochSec
         ui.update { state ->
-            state.copy(activeReminderBanner = null,
-                reminders = if (acknowledge) state.reminders.filterNot { it.reminderId == id } else state.reminders)
+            state.copy(
+                activeReminderBanner = null,
+                reminders = if (acknowledge) {
+                    state.reminders.filterNot { it.reminderId == id && it.triggerEpochSec == expectedTrigger }
+                } else {
+                    state.reminders
+                },
+            )
         }
         if (acknowledge) scope.launch(ioDispatcher) {
-            val current = store.getById(id)
-            if (current != null && current.triggerEpochSec != banner.reminder.triggerEpochSec) {
-                return@launch
-            }
-            if (current != null) {
-                if (store.markFiredIfTriggerMatches(id, banner.reminder.triggerEpochSec) > 0) {
+            val updated = store.markFiredIfTriggerMatches(id, expectedTrigger)
+            if (updated > 0) {
+                alarms.cancel(id)
+            } else {
+                val current = store.getById(id)
+                if (current == null) {
                     alarms.cancel(id)
                 }
-            } else {
-                store.markFired(id)
-                alarms.cancel(id)
             }
         }
     }

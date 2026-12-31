@@ -1,7 +1,9 @@
 package com.dialbird.app.vm
 
 import com.dialbird.app.ActivePlaybackTarget
+import com.dialbird.app.OutboxSyncStatus
 import com.dialbird.app.PlexUiState
+import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.PlexConfig
@@ -108,6 +110,7 @@ class PlexController(
     private val onAccountReplaced: (() -> Unit)? = null,
     /** Maps a finished download to its current files, or null when they are gone. */
     private val resolveOfflineDownload: (VodDownloadEntity) -> VodDownloadEntity? = { it },
+    private val onFlushJellyfinOutbox: (suspend () -> Unit)? = null,
 ) : DomainController(parent) {
 
     private val ctx = PlexControllerContext(
@@ -136,7 +139,11 @@ class PlexController(
     private val endpointRouter = PlexEndpointRouter(ctx)
     private val libraryDelegate = PlexLibraryDelegate(ctx, endpointRouter)
     private val playbackDelegate = PlexPlaybackDelegate(ctx, endpointRouter)
-    private val timelineDelegate = PlexTimelineAndOutboxDelegate(ctx, endpointRouter)
+    private val timelineDelegate = PlexTimelineAndOutboxDelegate(
+        ctx = ctx,
+        router = endpointRouter,
+        onFlushJellyfin = onFlushJellyfinOutbox,
+    )
     private val authAndHomeDelegate = PlexAuthAndHomeDelegate(
         ctx = ctx,
         router = endpointRouter,
@@ -580,6 +587,9 @@ class PlexController(
     @Throws(Exception::class)
     suspend fun flushOfflineProgressOutbox(): Int = timelineDelegate.flushOfflineProgressOutbox()
 
+    suspend fun refreshOutboxSyncStatus(jellyfinConfig: JellyfinConfig? = null): OutboxSyncStatus =
+        timelineDelegate.refreshOutboxSyncStatus(jellyfinConfig)
+
     suspend fun getOutboxConflicts(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
         timelineDelegate.getOutboxConflicts(serverMachineId)
 
@@ -589,14 +599,20 @@ class PlexController(
     suspend fun getOutboxActionable(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
         timelineDelegate.getOutboxActionable(serverMachineId)
 
-    suspend fun resolveOutboxConflictUseLocal(entry: PlexOfflineProgressOutboxEntity): Boolean =
-        timelineDelegate.resolveOutboxConflictUseLocal(entry)
+    suspend fun resolveOutboxConflictUseLocal(
+        entry: PlexOfflineProgressOutboxEntity,
+        jellyfinConfig: JellyfinConfig? = null,
+    ): Boolean = timelineDelegate.resolveOutboxConflictUseLocal(entry, jellyfinConfig)
 
-    suspend fun resolveOutboxConflictUseServer(entry: PlexOfflineProgressOutboxEntity): Boolean =
-        timelineDelegate.resolveOutboxConflictUseServer(entry)
+    suspend fun resolveOutboxConflictUseServer(
+        entry: PlexOfflineProgressOutboxEntity,
+        jellyfinConfig: JellyfinConfig? = null,
+    ): Boolean = timelineDelegate.resolveOutboxConflictUseServer(entry, jellyfinConfig)
 
-    suspend fun retryBlockedOutboxEntry(entry: PlexOfflineProgressOutboxEntity): Boolean =
-        timelineDelegate.retryBlockedOutboxEntry(entry)
+    suspend fun retryBlockedOutboxEntry(
+        entry: PlexOfflineProgressOutboxEntity,
+        jellyfinConfig: JellyfinConfig? = null,
+    ): Boolean = timelineDelegate.retryBlockedOutboxEntry(entry, jellyfinConfig)
 
     fun bumpHomeRevision() {
         ctx.homeRevision.incrementAndGet()

@@ -38,11 +38,13 @@ import com.dialbird.app.PlexTrackHandoff
 import com.dialbird.app.PlexTrackMatcher
 import com.dialbird.app.data.ingest.SyncRequests
 import com.dialbird.app.localmedia.LocalMediaOpenRequest
+import com.dialbird.app.player.ConversionEvidence
 import com.dialbird.app.player.PlaybackRouteSummary
 import com.dialbird.app.player.PlaybackRouteTier
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.OfflineSidecarCodec
 import com.dialbird.app.vod.VodCatalogItem
+import com.dialbird.app.vod.VodDownloadManager
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
@@ -82,6 +84,13 @@ internal class SinglePlaybackMediaPipelines(
 ) {
     private val plexDownloadResolveJobs = SynchronizedVmMap<String, Job>()
 
+    internal data class AcceptedOfflineAlternateDecision(
+        val downloadId: String,
+        val partId: Long?,
+        val resumePositionMs: Long,
+        val startOver: Boolean,
+    )
+
     private data class PendingPlexAlternateOpen(
         val item: PlexMediaItem,
         val nextEpisode: PlexMediaItem?,
@@ -103,20 +112,38 @@ internal class SinglePlaybackMediaPipelines(
 
     private var pendingPlexAlternateOpen: PendingPlexAlternateOpen? = null
 
-    fun confirmPlayPlexOfflineAlternate() {
+    fun confirmPlayPlexOfflineAlternate(startOver: Boolean? = null) {
         val pending = pendingPlexAlternateOpen ?: return
         pendingPlexAlternateOpen = null
         store.uiStateHolder.update { cur ->
             if (cur.pendingPlexOfflineAlternatePrompt == null) cur
             else cur.copy(pendingPlexOfflineAlternatePrompt = null)
         }
+        val effectiveStartOver = startOver ?: pending.startOver
+        val decision = AcceptedOfflineAlternateDecision(
+            downloadId = pending.prompt.downloadedDownloadId,
+            partId = pending.prompt.downloadedPartId,
+            resumePositionMs = pending.prompt.downloadedResumePositionMs.coerceAtLeast(0L),
+            startOver = effectiveStartOver,
+        )
+        openPlexOfflineAlternate(pending, decision)
+    }
+
+    private fun openPlexOfflineAlternate(
+        pending: PendingPlexAlternateOpen,
+        decision: AcceptedOfflineAlternateDecision,
+    ) {
         planPlexPlayback(
             item = pending.item,
             nextEpisode = pending.nextEpisode,
             episodeQueue = pending.episodeQueue,
-            startOver = pending.startOver,
+            startOver = decision.startOver,
             modeOverride = pending.modeOverride,
-            overrideStartPositionMs = pending.overrideStartPositionMs,
+            overrideStartPositionMs = if (decision.startOver || decision.resumePositionMs <= 0L) {
+                PlaybackConstants.TIME_UNSET
+            } else {
+                decision.resumePositionMs
+            },
             selectedAudioStreamId = pending.selectedAudioStreamId,
             selectedSubtitleStreamId = pending.selectedSubtitleStreamId,
             replacingSession = pending.replacingSession,
@@ -126,7 +153,8 @@ internal class SinglePlaybackMediaPipelines(
             videoDecoderOverride = pending.videoDecoderOverride,
             preferExtAudio = pending.preferExtAudio,
             resumePlayback = pending.resumePlayback,
-            allowAlternateOfflineDownloadId = pending.prompt.downloadedDownloadId,
+            allowAlternateOfflineDownloadId = decision.downloadId,
+            acceptedOfflineAlternate = decision,
         )
     }
 
@@ -584,6 +612,88 @@ internal class SinglePlaybackMediaPipelines(
         )
     }
 
+    fun canEnqueueIptvVodDownload(
+        item: VodCatalogItem,
+        episode: VodEpisodeItem? = null,
+        showToastOnFailure: Boolean = false,
+    ): Boolean {
+        val st = store.uiStateHolder.value
+        if (!st.enabledModules.iptvVod || !st.iptvVodEnabled) {
+            if (showToastOnFailure) store.showToast(store.str(VmStringKey.ERR_MODULE_DISABLED, "IPTV VOD"))
+            return false
+        }
+        val effectiveCategory = store.resolveVodCategoryName(item, st)
+        val effectiveRating = iptvVodParentalRating(item, st)
+        if (!OfflineDownloadPolicy.allowsEnqueue(effectiveCategory, effectiveRating, st, isAdult = item.isAdult)) {
+            if (showToastOnFailure) store.showToast(store.str(VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL))
+            return false
+        }
+        val normalizedItem = if (item.categoryName == effectiveCategory && item.rating == effectiveRating) {
+            item
+        } else {
+            item.copy(categoryName = effectiveCategory, rating = effectiveRating)
+        }
+        val req = iptvVodRequest(normalizedItem, episode)
+        if (req == null || req.url.isBlank()) {
+            if (showToastOnFailure) store.showToast(store.str(VmStringKey.ERR_SOURCE_CREDS_UNAVAILABLE))
+            return false
+        }
+        return store.vodDownloadController.canEnqueueIptvVodDownload(
+            item = normalizedItem,
+            episode = episode,
+            resolvedRequest = req,
+            showToastOnFailure = showToastOnFailure,
+        )
+    }
+
+    /**
+     * T05: Validates IPTV VOD download eligibility (module, parental controls, credentials/URL,
+     * writable storage, not already queued/completed) BEFORE closing active playback on a
+     * 1-connection plan so failed/ineligible downloads never kill active viewing.
+     */
+    fun downloadActiveIptvVodItem(): Boolean {
+        val target = store.activeTarget as? ActivePlaybackTarget.IptvVodItem ?: return false
+        val st = store.uiStateHolder.value
+        if (!st.enabledModules.iptvVod || !st.iptvVodEnabled) {
+            store.showToast(store.str(VmStringKey.ERR_MODULE_DISABLED, "IPTV VOD"))
+            return false
+        }
+        val item = target.item
+        val episode = target.episode
+        val effectiveCategory = store.resolveVodCategoryName(item, st)
+        val effectiveRating = iptvVodParentalRating(item, st)
+        if (!OfflineDownloadPolicy.allowsEnqueue(effectiveCategory, effectiveRating, st, isAdult = item.isAdult)) {
+            store.showToast(store.str(VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL))
+            return false
+        }
+        val normalizedItem = if (item.categoryName == effectiveCategory && item.rating == effectiveRating) {
+            item
+        } else {
+            item.copy(categoryName = effectiveCategory, rating = effectiveRating)
+        }
+        val req = iptvVodRequest(normalizedItem, episode)
+        if (req == null || req.url.isBlank()) {
+            store.showToast(store.str(VmStringKey.ERR_SOURCE_CREDS_UNAVAILABLE))
+            return false
+        }
+        if (!store.vodDownloadController.canEnqueueIptvVodDownload(
+                item = normalizedItem,
+                episode = episode,
+                resolvedRequest = req,
+                showToastOnFailure = true,
+            )
+        ) {
+            return false
+        }
+        val quota = playback.quotaFor(st, normalizedItem.sourceId)
+        if (quota.limit <= 1) {
+            playback.closeSinglePlayer(resumeGuidePreview = false)
+        }
+        return runCatching {
+            store.vodDownloadController.enqueueIptvVodDownload(normalizedItem, episode, req).isNotBlank()
+        }.getOrDefault(false)
+    }
+
     fun enqueueIptvVodDownload(
         item: VodCatalogItem,
         episode: VodEpisodeItem? = null,
@@ -602,7 +712,7 @@ internal class SinglePlaybackMediaPipelines(
             item.copy(categoryName = effectiveCategory, rating = effectiveRating)
         }
         val req = iptvVodRequest(normalizedItem, episode)
-        if (req == null) {
+        if (req == null || req.url.isBlank()) {
             store.showToast(store.str(VmStringKey.ERR_SOURCE_CREDS_UNAVAILABLE))
             return ""
         }
@@ -967,11 +1077,36 @@ internal class SinglePlaybackMediaPipelines(
             externalSubtitles = extSubs,
             trackNonLiveProgress = false,
         )
+        val effectiveEvidence = if (!target.usingTranscode) {
+            ConversionEvidence.SERVER_DECLARED_COPY
+        } else {
+            target.plan.conversionEvidence
+        }
         val requestedMethod = if (target.usingTranscode) "TRANSCODE" else target.plan.playMethod.name
-        val confirmedMethod = when {
-            !target.usingTranscode -> target.plan.playMethod.name
-            target.plan.confirmedVideoTranscode -> "TRANSCODE"
+        val serverDeclaredMethod = when (effectiveEvidence) {
+            ConversionEvidence.SERVER_DECLARED_TRANSCODE -> "TRANSCODE"
+            ConversionEvidence.SERVER_DECLARED_COPY -> target.plan.playMethod.name
             else -> ""
+        }
+        val confirmedMethod = when (effectiveEvidence) {
+            ConversionEvidence.SERVER_DECLARED_TRANSCODE -> "TRANSCODE"
+            ConversionEvidence.SERVER_DECLARED_COPY -> "DIRECT_PLAY"
+            else -> ""
+        }
+        val requestedVideoCodec = if (target.usingTranscode) {
+            target.plan.transcodeHlsUrl
+                ?.toParsedHttpUrlOrNull()
+                ?.let { url -> url.queryParameter("VideoCodec") ?: url.queryParameter("videoCodec") }
+                ?.trim()
+                ?.takeUnless { it.equals("copy", ignoreCase = true) }
+                .orEmpty()
+        } else {
+            ""
+        }
+        val tuneTiming = if (store.playbackEngine.hasSlot(0)) {
+            store.slot0HandleInternal().tuneTimingBreakdown()
+        } else {
+            null
         }
         playback.publishRouteSummary(
             PlaybackRouteSummary(
@@ -981,7 +1116,11 @@ internal class SinglePlaybackMediaPipelines(
                 routeTier = if (target.plan.allowPrivateLan) PlaybackRouteTier.LAN_HTTP else PlaybackRouteTier.WAN,
                 requestedMethod = requestedMethod,
                 confirmedMethod = confirmedMethod,
+                serverDeclaredMethod = serverDeclaredMethod,
+                requestedVideoCodec = requestedVideoCodec,
                 conversionReason = if (target.usingTranscode) "video_transcode" else "",
+                conversionEvidence = effectiveEvidence,
+                tuneTiming = tuneTiming,
             ),
         )
         store.jellyfin.loadMediaSegmentsForPlayback(target.item.id)
@@ -1065,7 +1204,19 @@ internal class SinglePlaybackMediaPipelines(
                     val segments = runSuspendCatching {
                         SyncRequests.run { client.fetchMediaSegments(cfg, normalizedItem.id, devName) }
                     }.getOrDefault(emptyList())
-                    val sidecarsJson = OfflineSidecarCodec.encodeJellyfinSubtitles(plan.externalSubtitles)
+                    val activeSelectedSubIdx = (store.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget)
+                        ?.takeIf { it.item.id == normalizedItem.id }
+                        ?.plan
+                        ?.selectedSubtitleStreamIndex
+                        ?.takeIf { it >= 0 }
+                    val selectedSubIndices = setOfNotNull(
+                        plan.selectedSubtitleStreamIndex?.takeIf { it >= 0 },
+                        activeSelectedSubIdx,
+                    )
+                    val sidecarsJson = OfflineSidecarCodec.encodeJellyfinSubtitles(
+                        subtitles = plan.externalSubtitles,
+                        selectedStreamIndices = selectedSubIndices,
+                    )
                     val markersJson = OfflineSidecarCodec.encodeJellyfinMarkers(segments)
                     store.jellyfin.discardPlaybackPlan(plan)
                     ResolvedJellyfinDownload(
@@ -1337,8 +1488,9 @@ internal class SinglePlaybackMediaPipelines(
         castPartFailure: (() -> Unit)? = null,
         allowPartSpanRetry: Boolean = true,
         allowAlternateOfflineDownloadId: String? = null,
+        acceptedOfflineAlternate: AcceptedOfflineAlternateDecision? = null,
     ) {
-        if (allowAlternateOfflineDownloadId == null) {
+        if (allowAlternateOfflineDownloadId == null && acceptedOfflineAlternate == null) {
             dismissPlexOfflineAlternatePrompt()
         }
         val st = store.uiStateHolder.value
@@ -1374,7 +1526,16 @@ internal class SinglePlaybackMediaPipelines(
         }
 
         val trackScope = PlexOwnership.tracks(playbackOwnerProfileId, st.plex, item)
+        fun resolveAcceptedAlternateStartMs(mediaDurationMs: Long): Long {
+            val alt = acceptedOfflineAlternate ?: return PlaybackConstants.TIME_UNSET
+            if (alt.startOver || alt.resumePositionMs <= 0L) return PlaybackConstants.TIME_UNSET
+            if (mediaDurationMs > 0L && playback.hasReachedWatchedThreshold(alt.resumePositionMs, mediaDurationMs)) {
+                return PlaybackConstants.TIME_UNSET
+            }
+            return playback.applyRewindOnResume(alt.resumePositionMs)
+        }
         fun startAt(media: PlexMediaItem): Long = when {
+            acceptedOfflineAlternate != null -> resolveAcceptedAlternateStartMs(media.durationMs)
             exactPosition != null -> exactPosition
             replacingSession != null -> overrideStartPositionMs
             startOver -> PlaybackConstants.TIME_UNSET
@@ -1405,7 +1566,7 @@ internal class SinglePlaybackMediaPipelines(
                             previousPart = priorPart,
                             savedTracks = trackScope?.let { store.storePlatform.getVodTrackPref(it) },
                             automaticSubtitles = effectiveAutomaticSubtitles,
-                            allowAlternateOfflineDownloadId = allowAlternateOfflineDownloadId,
+                            allowAlternateOfflineDownloadId = acceptedOfflineAlternate?.downloadId ?: allowAlternateOfflineDownloadId,
                         ).also { candidate = it.second }
                     }
                 }
@@ -1558,8 +1719,13 @@ internal class SinglePlaybackMediaPipelines(
                     ) ?: return@launch
                 } else null
                 val incomplete = !plan.isOffline && plan.partSpan == null && (resolvedItem.primaryMedia?.parts?.size ?: 0) > 1
-                val resumePosMs = exactPosition ?: handoff?.positionMs ?:
-                    if (incomplete) PlaybackConstants.TIME_UNSET else startAt(resolvedItem)
+                val resumePosMs = when {
+                    acceptedOfflineAlternate != null -> resolveAcceptedAlternateStartMs(resolvedItem.durationMs)
+                    exactPosition != null -> exactPosition
+                    handoff != null -> handoff.positionMs
+                    incomplete -> PlaybackConstants.TIME_UNSET
+                    else -> startAt(resolvedItem)
+                }
                 if (resumePosMs != PlaybackConstants.TIME_UNSET && plan.partSpan?.contains(resumePosMs.coerceAtLeast(0L)) == false) {
                     if (replacingSession != null && castPartFailure == null && allowPartSpanRetry) {
                         val retryPosMs = resumePosMs.coerceAtLeast(0L)
@@ -1643,6 +1809,12 @@ internal class SinglePlaybackMediaPipelines(
                     else -> "transcode"
                 }
                 val segments = store.plexController.markersToMediaSegments(resolvedItem.markers, resolvedItem.ratingKey)
+                val confirmedOfflineDlId = if (plan.isOffline) {
+                    acceptedOfflineAlternate?.downloadId
+                        ?: allowAlternateOfflineDownloadId?.trim()?.takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
                 playback.beginLocalTargetTransition(
                     target = target,
                     ownerProfileId = playbackOwnerProfileId,
@@ -1650,6 +1822,8 @@ internal class SinglePlaybackMediaPipelines(
                         store.plexController.settlePlayback(plan, true, audioPick, subtitlePick)
                         candidate = null
                         playback.activePlexSessionId = plan.sessionIdentifier
+                        playback.activePlexOfflineDownloadId = confirmedOfflineDlId
+                        playback.activePlexOfflineDownloadProfileId = if (confirmedOfflineDlId != null) playbackOwnerProfileId else null
                         if (replacingSession == null) playback.plexEndRetryUsed = false
                         playback.interruptedPosition = null
                     },
@@ -1856,6 +2030,22 @@ internal class SinglePlaybackMediaPipelines(
             target.plan.isDirectStream -> "DIRECT_STREAM"
             else -> "TRANSCODE"
         }
+        val offlineSubWarning = if (target.plan.isOffline) {
+            val activeDlId = playback.activePlexOfflineDownloadId
+            val matchingDl = store.uiStateHolder.value.vodDownloads.firstOrNull { dl ->
+                (activeDlId != null && dl.downloadId == activeDlId) ||
+                    (dl.sourceId == "plex" && dl.itemId == target.item.ratingKey &&
+                        (dl.localPath == target.plan.primaryUrl || localPathToFileUri(dl.localPath) == req.url))
+            }
+            matchingDl?.let { VodDownloadManager.missingMandatorySubtitleWarning(it) }.orEmpty()
+        } else {
+            ""
+        }
+        val tuneTiming = if (store.playbackEngine.hasSlot(0)) {
+            store.slot0HandleInternal().tuneTimingBreakdown()
+        } else {
+            null
+        }
         playback.publishRouteSummary(
             PlaybackRouteSummary(
                 sessionId = target.plan.sessionIdentifier.ifBlank { target.item.ratingKey },
@@ -1865,6 +2055,8 @@ internal class SinglePlaybackMediaPipelines(
                 requestedMethod = requestedMethod,
                 confirmedMethod = if (target.plan.isTranscode) "" else requestedMethod,
                 conversionReason = if (target.plan.isTranscode) "plex_transcode" else "",
+                tuneTiming = tuneTiming,
+                unavailableSubtitleNote = offlineSubWarning,
             ),
         )
         val span = target.plan.partSpan
@@ -1905,6 +2097,34 @@ internal class SinglePlaybackMediaPipelines(
         return maxOf(local ?: 0L, target.item.primaryPart?.durationMs ?: 0L, target.item.durationMs)
     }
 
+    internal fun persistConfirmedPlexOfflineAlternateProgress(
+        target: ActivePlaybackTarget.PlexItemTarget,
+        titlePosMs: Long,
+        durMs: Long,
+        markCompleted: Boolean,
+    ) {
+        if (!target.plan.isOffline) return
+        val dlId = playback.activePlexOfflineDownloadId?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val profileId = playback.activePlexOfflineDownloadProfileId
+            ?: playback.activePlaybackOwnerProfileId
+            ?: store.uiStateHolder.value.activeProfile.id
+        val key = PlaybackProgressEntity.buildKey("offline_vod", dlId)
+        val effDur = durMs.takeIf { it > 0L } ?: target.item.durationMs.coerceAtLeast(0L)
+        if (markCompleted || (effDur > 0L && playback.hasReachedWatchedThreshold(titlePosMs, effDur))) {
+            playback.progress.clearWatchProgress(key, profileId)
+        } else if (titlePosMs >= 5_000L) {
+            playback.progress.saveWatchProgressInternal(
+                itemType = "offline_vod",
+                itemId = dlId,
+                title = target.item.title,
+                channelId = null,
+                positionMs = titlePosMs,
+                durationMs = effDur,
+                profileId = profileId,
+            )
+        }
+    }
+
     fun reportPlexTimelineTransition(
         target: ActivePlaybackTarget.PlexItemTarget,
         state: String,
@@ -1916,14 +2136,22 @@ internal class SinglePlaybackMediaPipelines(
             ?.takeIf { it > 0L }
             ?: target.item.primaryPart?.durationMs?.takeIf { it > 0L }
             ?: target.item.durationMs
+        val titlePosMs = target.plan.partSpan?.titleTime(posMs) ?: posMs.coerceAtLeast(0L)
+        val reportDurMs = plexReportDuration(target, durMs)
         store.plexController.reportTimelineTransition(
             item = target.item,
             sessionIdentifier = target.plan.sessionIdentifier,
             state = state,
-            positionMs = target.plan.partSpan?.titleTime(posMs) ?: posMs.coerceAtLeast(0L),
-            durationMs = plexReportDuration(target, durMs),
+            positionMs = titlePosMs,
+            durationMs = reportDurMs,
             forceOffline = target.plan.isOffline,
             owner = target.plan.owner,
+        )
+        persistConfirmedPlexOfflineAlternateProgress(
+            target = target,
+            titlePosMs = titlePosMs,
+            durMs = reportDurMs,
+            markCompleted = false,
         )
     }
 
@@ -1950,14 +2178,21 @@ internal class SinglePlaybackMediaPipelines(
             ?.takeIf { it > 0L }
             ?: plexTarget.item.primaryPart?.durationMs?.takeIf { it > 0L }
             ?: plexTarget.item.durationMs
+        val reportDurMs = plexReportDuration(plexTarget, durMs)
         store.plexController.reportTimelineTransition(
             item = plexTarget.item,
             sessionIdentifier = plexTarget.plan.sessionIdentifier,
             state = "stopped",
             positionMs = titlePosMs,
-            durationMs = plexReportDuration(plexTarget, durMs),
+            durationMs = reportDurMs,
             forceOffline = plexTarget.plan.isOffline,
             owner = plexTarget.plan.owner,
+        )
+        persistConfirmedPlexOfflineAlternateProgress(
+            target = plexTarget,
+            titlePosMs = titlePosMs,
+            durMs = reportDurMs,
+            markCompleted = false,
         )
     }
 
@@ -2011,11 +2246,10 @@ internal class SinglePlaybackMediaPipelines(
         } else {
             emptyList()
         }
-        val failedMandatorySubs = OfflineSidecarCodec.failedMandatorySidecars(effectiveDownload.subtitleSidecarsJson)
-        val unavailableSubtitleNote = if (failedMandatorySubs.isNotEmpty()) {
-            "Some offline subtitles could not be downloaded (${failedMandatorySubs.size})"
-        } else {
-            ""
+        // P04: Surface missing mandatory (forced or selected) external subtitle diagnostics when opened offline.
+        val unavailableSubtitleNote = VodDownloadManager.missingMandatorySubtitleWarning(effectiveDownload).orEmpty()
+        if (unavailableSubtitleNote.isNotBlank()) {
+            store.showToast(unavailableSubtitleNote)
         }
 
         playback.beginLocalTargetTransition(

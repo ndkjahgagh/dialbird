@@ -63,6 +63,8 @@ import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.LiveBufferProfile
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.MultiViewBudget
+import com.dialbird.app.player.SeekableRangeMs
+import com.dialbird.app.player.TuneTimingBreakdown
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.player.PlaybackErrorCode
@@ -239,8 +241,11 @@ data class PersonalizationHealthState(
     val followedDamaged: Boolean = false,
     val followedRecoverableCount: Int = 0,
     val message: String = "",
+    val canKeepRecoverableWatchlist: Boolean = watchlistDamaged && watchlistRecoverableCount > 0,
+    val canKeepRecoverableFollowed: Boolean = followedDamaged && followedRecoverableCount > 0,
 ) {
     val hasDamage: Boolean get() = watchlistDamaged || followedDamaged
+    val canKeepRecoverableBase: Boolean get() = canKeepRecoverableWatchlist || canKeepRecoverableFollowed
 }
 
 /** Actionable Plex offline outbox status surfaced for conflict / blocked resolution (S03/S04/P03). */
@@ -521,6 +526,14 @@ data class ActivePlaybackState(
     val activeIntroDbSegments: List<IntroDbSegment> = emptyList(),
     val jellyfinChapters: List<JellyfinChapterInfo> = emptyList(),
     val jellyfinTrickplay: JellyfinTrickplayInfo? = null,
+    /** Backend-reported currently seekable live range (T04). */
+    val liveSeekableRangeMs: SeekableRangeMs? = null,
+    /** Confirmed decoder presentation clock in ms (P06 / T04). */
+    val confirmedPositionMs: Long? = null,
+    /** In-flight seek target awaiting backend confirmation in ms (P06). */
+    val pendingSeekPositionMs: Long? = null,
+    /** Per-stage tune latency breakdown for the active stream open (Live Dispatcharr). */
+    val tuneTiming: TuneTimingBreakdown? = null,
 ) {
     val supportsSkipSegments: Boolean
         get() = isJellyfinPlayback || isPlexPlayback || (isIptvVodPlayback && activeIntroDbSegments.isNotEmpty())

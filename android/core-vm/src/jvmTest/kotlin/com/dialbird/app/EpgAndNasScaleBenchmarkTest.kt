@@ -231,35 +231,116 @@ class EpgAndNasScaleBenchmarkTest {
                 created.epgGuide.rebuildEpgAndSportsIndex()
                 driveUntil("warm 5,000-channel summary cache", scheduler, platform) {
                     created.epgGuide.summaryCacheSnapshotForTest().size == channelCount &&
-                        created.uiState.value.epgByChannelId.size == channelCount
+                        created.uiState.value.epgByChannelId.size == channelCount &&
+                        created.epgGuide.refreshTelemetry.refreshCount >= 1L
                 }
 
                 val baselineUiSummaries = created.uiState.value.epgByChannelId
                 assertEquals(channelCount, baselineUiSummaries.size)
                 assertEquals("Now Airing 0000", baselineUiSummaries["ch-a-0000"]?.firstOrNull()?.title)
+                assertEquals("Now Airing 0042", baselineUiSummaries["ch-a-0042"]?.firstOrNull()?.title)
                 assertEquals("Now Airing 4999", baselineUiSummaries["ch-b-4999"]?.firstOrNull()?.title)
 
-                // Step 2: Apply a SINGLE-AIRING title & end-time correction on ch-a-0000 and bump epgRevision.
-                val targetChannelId = "ch-a-0000"
-                val targetTvg = "tvg-a-0000"
-                val correctedTitle = "Breaking Special Report (Corrected)"
-                val correctedEndSec = startSec + 7_500L
+                // Step 2A (Section 8): Narrow single-programme invalidation on UNFOLLOWED station ch-a-0042 (tvg-a-0042).
+                val unfollowedChannelId = "ch-a-0042"
+                val unfollowedTvg = "tvg-a-0042"
+                val unfollowedCorrectedTitle = "Narrow Single Station Update 0042"
+                val unfollowedCorrectedEndSec = startSec + 7_400L
 
                 val observedSizes = CopyOnWriteArrayList<Int>()
                 val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
                 collectorScope.launch {
                     created.uiState.collect { st -> observedSizes.add(st.epgByChannelId.size) }
                 }
+                val targetChannelId = "ch-a-0000"
+                val targetTvg = "tvg-a-0000"
+                val correctedTitle = "Breaking Special Report (Corrected)"
+                val correctedEndSec = startSec + 7_500L
                 val elapsedRefreshMs: Long
                 try {
-                    val existing = db.epgProgramDao().getOverlappingForChannel(
+                    val existing42 = db.epgProgramDao().getOverlappingForChannel(
+                        sourceId = srcA.id,
+                        tvgIdLower = unfollowedTvg,
+                        windowStart = startSec - 1_000L,
+                        windowEnd = startSec + 1_000L,
+                    )
+                    assertEquals(1, existing42.size, "Expected single overlapping airing for $unfollowedTvg")
+                    db.epgProgramDao().deleteByIds(existing42.map { it.id })
+                    db.epgProgramDao().insertBatch(
+                        listOf(
+                            EpgProgramEntity(
+                                sourceId = srcA.id,
+                                tvgIdLower = unfollowedTvg,
+                                startEpochSec = startSec - 600L,
+                                endEpochSec = unfollowedCorrectedEndSec,
+                                title = unfollowedCorrectedTitle,
+                            ),
+                        ),
+                    )
+
+                    val beforeNarrowUnfollowed = created.epgGuide.refreshTelemetry
+                    val narrowStartNanos = System.nanoTime()
+                    created.epgGuide.notifyGuideTvgIdsChanged(setOf(unfollowedTvg))
+
+                    // Assertion 1: ZERO transient blanking immediately after narrow invalidation.
+                    assertEquals(
+                        channelCount,
+                        created.epgGuide.summaryCacheSnapshotForTest().size,
+                        "Summary cache must remain warm (zero blanking) immediately after narrow invalidation",
+                    )
+
+                    driveUntil("narrow single-programme unfollowed propagation", scheduler, platform) {
+                        val updated = created.uiState.value.epgByChannelId[unfollowedChannelId]?.firstOrNull()
+                        created.epgGuide.refreshTelemetry.refreshCount > beforeNarrowUnfollowed.refreshCount &&
+                            updated?.title == unfollowedCorrectedTitle &&
+                            updated.endEpochSec == unfollowedCorrectedEndSec
+                    }
+                    elapsedRefreshMs = (System.nanoTime() - narrowStartNanos) / 1_000_000L
+
+                    val afterNarrowUnfollowed = created.epgGuide.refreshTelemetry
+                    val unfollowedQueryDelta =
+                        afterNarrowUnfollowed.totalEpgQueryCount - beforeNarrowUnfollowed.totalEpgQueryCount
+                    assertTrue(
+                        afterNarrowUnfollowed.lastWasNarrowInvalidation,
+                        "Single-station notification must use narrow invalidation path",
+                    )
+                    assertEquals(
+                        1,
+                        afterNarrowUnfollowed.lastAffectedChannelsCount,
+                        "Narrow invalidation must touch only 1 affected channel, not all 5,000",
+                    )
+                    assertEquals(
+                        1,
+                        afterNarrowUnfollowed.lastQueriedTvgIdCount,
+                        "Narrow invalidation must query only 1 tvgId, not all 5,000",
+                    )
+                    assertTrue(
+                        unfollowedQueryDelta in 1L..2L,
+                        "Narrow single-station refresh must execute <= 2 SQL queries (not 6 full 900-chunk scans), got $unfollowedQueryDelta",
+                    )
+                    assertTrue(
+                        afterNarrowUnfollowed.lastLoadedProgramRows in 1..10,
+                        "Narrow single-station refresh must load <= 10 rows (not 10,000+), got ${afterNarrowUnfollowed.lastLoadedProgramRows}",
+                    )
+                    assertEquals(
+                        0,
+                        afterNarrowUnfollowed.lastFollowEvaluations,
+                        "Unfollowed station update must not re-scan 100 follow rules across 5,000 channels",
+                    )
+                    assertTrue(
+                        afterNarrowUnfollowed.lastRefreshDurationMs >= 0L,
+                        "Telemetry must record non-negative refresh duration",
+                    )
+
+                    // Step 2B (Section 8): Narrow single-programme invalidation on FOLLOWED station ch-a-0000 (tvg-a-0000).
+                    val existing0 = db.epgProgramDao().getOverlappingForChannel(
                         sourceId = srcA.id,
                         tvgIdLower = targetTvg,
                         windowStart = startSec - 1_000L,
                         windowEnd = startSec + 1_000L,
                     )
-                    assertEquals(1, existing.size, "Expected single overlapping airing for $targetTvg")
-                    db.epgProgramDao().deleteByIds(existing.map { it.id })
+                    assertEquals(1, existing0.size, "Expected single overlapping airing for $targetTvg")
+                    db.epgProgramDao().deleteByIds(existing0.map { it.id })
                     db.epgProgramDao().insertBatch(
                         listOf(
                             EpgProgramEntity(
@@ -272,27 +353,40 @@ class EpgAndNasScaleBenchmarkTest {
                         ),
                     )
 
-                    val startNanos = System.nanoTime()
-                    SyncRepository.invalidateGuideProjection()
+                    val beforeNarrowFollowed = created.epgGuide.refreshTelemetry
+                    created.epgGuide.notifyGuideTvgIdsChanged(setOf(targetTvg))
 
-                    // Assertion 1: ZERO transient blanking immediately after revision bump.
-                    val warmSnapshotAfterBump = created.epgGuide.summaryCacheSnapshotForTest()
-                    assertEquals(
-                        channelCount,
-                        warmSnapshotAfterBump.size,
-                        "Summary cache must remain warm (zero blanking) immediately after epgRevision bump",
-                    )
-
-                    driveUntil("single-airing correction propagation", scheduler, platform) {
+                    driveUntil("narrow single-programme followed propagation", scheduler, platform) {
                         val updated = created.uiState.value.epgByChannelId[targetChannelId]?.firstOrNull()
-                        updated?.title == correctedTitle && updated.endEpochSec == correctedEndSec
+                        created.epgGuide.refreshTelemetry.refreshCount > beforeNarrowFollowed.refreshCount &&
+                            updated?.title == correctedTitle &&
+                            updated.endEpochSec == correctedEndSec
                     }
-                    elapsedRefreshMs = (System.nanoTime() - startNanos) / 1_000_000L
+
+                    val afterNarrowFollowed = created.epgGuide.refreshTelemetry
+                    val followedQueryDelta =
+                        afterNarrowFollowed.totalEpgQueryCount - beforeNarrowFollowed.totalEpgQueryCount
+                    assertTrue(afterNarrowFollowed.lastWasNarrowInvalidation)
+                    assertEquals(1, afterNarrowFollowed.lastAffectedChannelsCount)
+                    assertEquals(1, afterNarrowFollowed.lastQueriedTvgIdCount)
+                    assertTrue(
+                        followedQueryDelta in 1L..2L,
+                        "Followed narrow refresh must execute <= 2 SQL queries, got $followedQueryDelta",
+                    )
+                    assertTrue(
+                        afterNarrowFollowed.lastLoadedProgramRows in 1..10,
+                        "Followed narrow refresh must load <= 10 rows, got ${afterNarrowFollowed.lastLoadedProgramRows}",
+                    )
+                    assertTrue(
+                        afterNarrowFollowed.lastFollowEvaluations <= 1,
+                        "Follow evaluation on narrow update must stay bounded (<= 1), got ${afterNarrowFollowed.lastFollowEvaluations}",
+                    )
+                    assertTrue(afterNarrowFollowed.lastRefreshDurationMs >= 0L)
                 } finally {
                     collectorScope.cancel()
                 }
 
-                // Assertion 1b: UI state NEVER transiently shrank below 5,000 entries during refresh.
+                // Assertion 1b: UI state NEVER transiently shrank below 5,000 entries during narrow refreshes.
                 assertTrue(
                     observedSizes.isNotEmpty() && observedSizes.all { it == channelCount },
                     "UI epgByChannelId must never blank or shrink during single-correction refresh; min=${observedSizes.minOrNull()}",
@@ -305,10 +399,12 @@ class EpgAndNasScaleBenchmarkTest {
                 )
                 val refreshedSummaries = created.uiState.value.epgByChannelId
                 assertEquals(channelCount, refreshedSummaries.size)
+                assertEquals(unfollowedCorrectedTitle, refreshedSummaries[unfollowedChannelId]?.firstOrNull()?.title)
+                assertEquals(unfollowedCorrectedEndSec, refreshedSummaries[unfollowedChannelId]?.firstOrNull()?.endEpochSec)
                 assertEquals(correctedTitle, refreshedSummaries[targetChannelId]?.firstOrNull()?.title)
                 assertEquals(correctedEndSec, refreshedSummaries[targetChannelId]?.firstOrNull()?.endEpochSec)
                 for (ch in channels) {
-                    if (ch.channelId == targetChannelId) continue
+                    if (ch.channelId == targetChannelId || ch.channelId == unfollowedChannelId) continue
                     assertEquals(
                         baselineUiSummaries[ch.channelId]?.map { it.title to it.endEpochSec },
                         refreshedSummaries[ch.channelId]?.map { it.title to it.endEpochSec },

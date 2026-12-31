@@ -33,17 +33,37 @@ import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.sports.ProviderEvents
 import com.dialbird.app.sports.SportsChannelMatcher
 import com.dialbird.app.vm.core.VmAtomicLong
+import com.dialbird.app.vm.core.VmAtomicReference
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlin.concurrent.Volatile
 import kotlin.math.abs
+
+/**
+ * Real SQL query, loaded-row, affected-station, follow-evaluation, and refresh-duration telemetry
+ * collected on every guide summary refresh pass (Section 8 EPG Performance).
+ */
+data class EpgRefreshTelemetry(
+    val lastAffectedChannelsCount: Int = 0,
+    val lastQueriedTvgIdCount: Int = 0,
+    val lastLoadedProgramRows: Int = 0,
+    val lastFollowEvaluations: Int = 0,
+    val lastRefreshDurationMs: Long = 0L,
+    val totalEpgQueryCount: Long = 0L,
+    val totalLoadedProgramRows: Long = 0L,
+    val totalFollowEvaluations: Long = 0L,
+    val lastWasNarrowInvalidation: Boolean = false,
+    val refreshCount: Long = 0L,
+)
 
 /**
  * Owns EPG summary refresh, window/catch-up program queries, guide health, directory search,
@@ -71,6 +91,111 @@ internal class EpgGuideCoordinator(
     private val cachedSummaryChannelSig = HashMap<String, String>()
     @Volatile private var lastReplayLoadKey: Pair<EpgRebuildKey, Int>? = null
 
+    // Section 8: Narrow tvgIdLower invalidation queue + real query/row/follow telemetry.
+    private val narrowInvalidationLock = SynchronizedObject()
+    private val pendingChangedTvgIds = HashSet<String>()
+    private var pendingFullRefreshRequested: Boolean = false
+    private val narrowInvalidationSignal = MutableStateFlow(0L)
+
+    private val telemetryLock = SynchronizedObject()
+    private var cumulativeEpgQueryCount: Long = 0L
+    private var cumulativeLoadedProgramRows: Long = 0L
+    private var cumulativeFollowEvaluations: Long = 0L
+    private var cumulativeRefreshCount: Long = 0L
+    private val _refreshTelemetry = VmAtomicReference(EpgRefreshTelemetry())
+
+    /** Real EPG query/row/affected-channel/follow/duration telemetry updated on every guide refresh. */
+    val refreshTelemetry: EpgRefreshTelemetry get() = _refreshTelemetry.get()
+
+    internal fun resetRefreshTelemetry() {
+        synchronized(telemetryLock) {
+            cumulativeEpgQueryCount = 0L
+            cumulativeLoadedProgramRows = 0L
+            cumulativeFollowEvaluations = 0L
+            cumulativeRefreshCount = 0L
+            _refreshTelemetry.set(EpgRefreshTelemetry())
+        }
+    }
+
+    private fun recordSqlChunkTelemetry(rowCount: Int) {
+        synchronized(telemetryLock) {
+            cumulativeEpgQueryCount += 1L
+            cumulativeLoadedProgramRows += rowCount.toLong()
+            val cur = _refreshTelemetry.get()
+            _refreshTelemetry.set(
+                cur.copy(
+                    totalEpgQueryCount = cumulativeEpgQueryCount,
+                    totalLoadedProgramRows = cumulativeLoadedProgramRows,
+                ),
+            )
+        }
+    }
+
+    private fun recordFollowEvaluationTelemetry() {
+        synchronized(telemetryLock) {
+            cumulativeFollowEvaluations += 1L
+            val cur = _refreshTelemetry.get()
+            _refreshTelemetry.set(cur.copy(totalFollowEvaluations = cumulativeFollowEvaluations))
+        }
+    }
+
+    private fun publishSweepTelemetry(
+        affectedChannelsCount: Int,
+        queriedTvgIdCount: Int,
+        loadedProgramRows: Int,
+        followEvaluations: Int,
+        refreshDurationMs: Long,
+        wasNarrowInvalidation: Boolean,
+    ) {
+        synchronized(telemetryLock) {
+            cumulativeRefreshCount += 1L
+            _refreshTelemetry.set(
+                EpgRefreshTelemetry(
+                    lastAffectedChannelsCount = affectedChannelsCount,
+                    lastQueriedTvgIdCount = queriedTvgIdCount,
+                    lastLoadedProgramRows = loadedProgramRows,
+                    lastFollowEvaluations = followEvaluations,
+                    lastRefreshDurationMs = refreshDurationMs.coerceAtLeast(0L),
+                    totalEpgQueryCount = cumulativeEpgQueryCount,
+                    totalLoadedProgramRows = cumulativeLoadedProgramRows,
+                    totalFollowEvaluations = cumulativeFollowEvaluations,
+                    lastWasNarrowInvalidation = wasNarrowInvalidation,
+                    refreshCount = cumulativeRefreshCount,
+                ),
+            )
+        }
+    }
+
+    /**
+     * Section 8: Signals that guide rows changed for a specific set of `tvgIdLower` station IDs.
+     * When [changedTvgIds] is non-empty and policy/source/mapping signatures are unchanged, only
+     * channels mapped to those `tvgIdLower`s are invalidated and re-queried while keeping the warm
+     * summary cache, channel signatures, and refresh deadlines intact for all unaffected stations.
+     * Passing an empty set triggers the full warm refresh fallback.
+     */
+    fun notifyGuideTvgIdsChanged(
+        changedTvgIds: Set<String>,
+        bumpGuideRevision: Boolean = false,
+    ) {
+        val normalized = changedTvgIds
+            .asSequence()
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .toHashSet()
+        synchronized(narrowInvalidationLock) {
+            if (normalized.isEmpty()) {
+                pendingChangedTvgIds.clear()
+                pendingFullRefreshRequested = true
+            } else if (!pendingFullRefreshRequested) {
+                pendingChangedTvgIds.addAll(normalized)
+            }
+            narrowInvalidationSignal.value = narrowInvalidationSignal.value + 1L
+        }
+        if (bumpGuideRevision) {
+            SyncRepository.invalidateGuideProjection()
+        }
+    }
+
     internal fun clearSummaryCache() {
         synchronized(summaryCacheLock) {
             cachedSummaryPolicy = null
@@ -80,6 +205,10 @@ internal class EpgGuideCoordinator(
             cachedSummaryByChannelId.clear()
             cachedSummaryRefreshAt.clear()
             cachedSummaryChannelSig.clear()
+        }
+        synchronized(narrowInvalidationLock) {
+            pendingChangedTvgIds.clear()
+            pendingFullRefreshRequested = false
         }
     }
 
@@ -324,7 +453,25 @@ internal class EpgGuideCoordinator(
                     put(ch.channelId, "$effTvg\u0000${ch.sourceId}\u0000$offMin")
                 }
             }
+            fun buildChannelIdsByEffectiveTvg(
+                channels: List<ChannelEntity>,
+                effIds: Map<String, String>,
+            ): Map<String, List<String>> = HashMap<String, MutableList<String>>().apply {
+                for (ch in channels) {
+                    val effTvg = customTvgLowerByChannelId[ch.channelId]
+                        ?: effIds[ch.channelId]?.takeIf { it.isNotEmpty() }
+                        ?: ch.tvgIdLower
+                    if (effTvg.isNotEmpty()) {
+                        getOrPut(effTvg) { ArrayList(2) }.add(ch.channelId)
+                    }
+                }
+            }
             var sigByChannelId: Map<String, String> = buildChannelSigMap(epgChannels, resolvedEffectiveIds)
+            var channelIdsByEffectiveTvg: Map<String, List<String>> = buildChannelIdsByEffectiveTvg(epgChannels, resolvedEffectiveIds)
+            var handledNarrowSignal = narrowInvalidationSignal.value
+            var sweepQueriedTvgs = 0
+            var sweepLoadedRows = 0
+            var sweepFollowEvals = 0
             synchronized(summaryCacheLock) {
                 val hardInvalidation = enabledSources.isEmpty() ||
                     cachedSummaryPolicy != policy ||
@@ -352,6 +499,7 @@ internal class EpgGuideCoordinator(
             var nextEventRefresh = 0L
             var deferredSportsSweepDueAtMs = Long.MIN_VALUE
             val sportsChannels = state.visibleChannels.filter(ProviderEvents::candidate)
+            val sportsChannelIdSet = sportsChannels.mapTo(HashSet(sportsChannels.size)) { it.channelId }
             val maxSrcOff = enabledSources.maxOfOrNull { abs(it.epgOffsetMinutes) } ?: 0
 
             suspend fun pauseWhileZapping() {
@@ -370,13 +518,17 @@ internal class EpgGuideCoordinator(
                 isFastPass: Boolean,
                 fastNeedsHorizonFill: MutableList<ChannelEntity>?,
             ) {
-                val rows = queryChannelPrograms(
+                val rows = resolveWindow(
                     channels = batch,
                     windowStartSec = nowSec,
                     windowEndSec = nowSec + horizonSec,
                     sourcesByIdOverride = allSourcesById,
                     maxSrcOffOverride = maxSrcOff,
                     slim = true,
+                    onChunkQueried = { tvgCount, rowCount ->
+                        sweepQueriedTvgs += tvgCount
+                        sweepLoadedRows += rowCount
+                    },
                 )
                 synchronized(summaryCacheLock) {
                     if (cachedSummaryEpgRev == revision && cachedSummaryPolicy == policy &&
@@ -512,6 +664,8 @@ internal class EpgGuideCoordinator(
                     if (revision != lastFollowRevision || nowSec < lastFollowEvaluation || nowSec - lastFollowEvaluation >= 300L) {
                         lastFollowEvaluation = nowSec
                         lastFollowRevision = revision
+                        sweepFollowEvals += 1
+                        recordFollowEvaluationTelemetry()
                         store.uxPersonalization.evaluateFollowedProgrammesAsync()
                     }
                     outcome
@@ -535,58 +689,118 @@ internal class EpgGuideCoordinator(
 
             var publishedInitialForRebuild = false
             while (true) {
+                val sweepStartElapsedMs = store.storePlatform.elapsedRealtimeMs()
+                sweepQueriedTvgs = 0
+                sweepLoadedRows = 0
+                sweepFollowEvals = 0
+                var sweepWasNarrow = false
+                var narrowNoOpWake = false
+                var forceFollowEvalOnNarrow = false
+
                 val published = SyncRepository.epgRevision.value
-                if (published != revision) {
+                val currentNarrowSignal = narrowInvalidationSignal.value
+                if (published != revision || currentNarrowSignal != handledNarrowSignal) {
+                    val (changedTvgs, forceFull) = synchronized(narrowInvalidationLock) {
+                        val copy = HashSet(pendingChangedTvgIds)
+                        val full = pendingFullRefreshRequested
+                        pendingChangedTvgIds.clear()
+                        pendingFullRefreshRequested = false
+                        copy to full
+                    }
                     revision = published
-                    invalidateEffectiveGuideIdsCache()
+                    handledNarrowSignal = currentNarrowSignal
                     val latestState = store.uiStateHolder.value
-                    val stateForResolve = if (latestState.activeProfile.id == state.activeProfile.id &&
+                    val sameScope = latestState.activeProfile.id == state.activeProfile.id &&
                         latestState.effectiveParentRules == effParent &&
                         latestState.catalogRevision == state.catalogRevision
-                    ) {
-                        latestState
-                    } else {
-                        state
-                    }
-                    resolvedEffectiveIds = ensureEffectiveGuideIds(
-                        state = stateForResolve,
-                        safeChPrefs = safeChPrefs,
-                        enabledSources = enabledSources,
-                        forceRefresh = true,
-                    )
-                    ensureActive()
-                    if (epgIndexGen.get() != expectedEpgGen) break
-                    epgChannels = buildEpgChannels(resolvedEffectiveIds)
-                    epgChannelIdSet = epgChannels.mapTo(HashSet(epgChannels.size)) { it.channelId }
-                    sigByChannelId = buildChannelSigMap(epgChannels, resolvedEffectiveIds)
-                    synchronized(summaryCacheLock) {
-                        // Section 9 Fix 1: Keep cachedSummaryByChannelId warm during the refresh sweep;
-                        // dropped channel IDs are purged only once the sweep completes.
-                        if (cachedSummaryPolicy == policy &&
-                            cachedSummarySourcesSig == sourcesSig &&
-                            cachedSummaryMappingSig == mappingSig
-                        ) {
-                            cachedSummaryRefreshAt.clear()
-                            cachedSummaryChannelSig.clear()
-                            cachedSummaryEpgRev = revision
-                        } else {
-                            cachedSummaryPolicy = policy
-                            cachedSummarySourcesSig = sourcesSig
-                            cachedSummaryMappingSig = mappingSig
-                            cachedSummaryByChannelId.clear()
-                            cachedSummaryRefreshAt.clear()
-                            cachedSummaryChannelSig.clear()
+                    val canUseNarrow = !forceFull &&
+                        changedTvgs.isNotEmpty() &&
+                        sameScope &&
+                        epgChannels.isNotEmpty() &&
+                        synchronized(summaryCacheLock) {
+                            cachedSummaryPolicy == policy &&
+                                cachedSummarySourcesSig == sourcesSig &&
+                                cachedSummaryMappingSig == mappingSig &&
+                                cachedSummaryChannelSig.isNotEmpty()
+                        }
+                    if (canUseNarrow) {
+                        // Section 8: Narrow invalidation — keep warm summaries, signatures, and refresh
+                        // deadlines intact for all unaffected stations and re-query ONLY changed tvgIdLowers.
+                        sweepWasNarrow = true
+                        val affectedChannelIds = HashSet<String>()
+                        for (tvg in changedTvgs) {
+                            channelIdsByEffectiveTvg[tvg]?.let { affectedChannelIds.addAll(it) }
+                        }
+                        synchronized(summaryCacheLock) {
+                            for (chId in affectedChannelIds) {
+                                cachedSummaryRefreshAt.remove(chId)
+                            }
                             cachedSummaryEpgRev = revision
                         }
+                        val hasAffectedFollow = affectedChannelIds.isNotEmpty() &&
+                            latestState.followedProgrammes.any { rule ->
+                                !rule.deleted && (rule.channelId.isNullOrBlank() || rule.channelId in affectedChannelIds)
+                            }
+                        if (!hasAffectedFollow) {
+                            lastFollowRevision = revision
+                        } else {
+                            // Ensure follow evaluation runs on this narrow update even if revision didn't bump.
+                            forceFollowEvalOnNarrow = true
+                        }
+                        if (affectedChannelIds.any { it in sportsChannelIdSet }) {
+                            nextEventRefresh = 0L
+                            deferredSportsSweepDueAtMs = Long.MIN_VALUE
+                        }
+                        if (affectedChannelIds.isEmpty()) {
+                            narrowNoOpWake = true
+                        }
+                    } else {
+                        invalidateEffectiveGuideIdsCache()
+                        val stateForResolve = if (sameScope) latestState else state
+                        resolvedEffectiveIds = ensureEffectiveGuideIds(
+                            state = stateForResolve,
+                            safeChPrefs = safeChPrefs,
+                            enabledSources = enabledSources,
+                            forceRefresh = true,
+                        )
+                        ensureActive()
+                        if (epgIndexGen.get() != expectedEpgGen) break
+                        epgChannels = buildEpgChannels(resolvedEffectiveIds)
+                        epgChannelIdSet = epgChannels.mapTo(HashSet(epgChannels.size)) { it.channelId }
+                        sigByChannelId = buildChannelSigMap(epgChannels, resolvedEffectiveIds)
+                        channelIdsByEffectiveTvg = buildChannelIdsByEffectiveTvg(epgChannels, resolvedEffectiveIds)
+                        synchronized(summaryCacheLock) {
+                            // Section 9 Fix 1: Keep cachedSummaryByChannelId warm during the refresh sweep;
+                            // dropped channel IDs are purged only once the sweep completes.
+                            if (cachedSummaryPolicy == policy &&
+                                cachedSummarySourcesSig == sourcesSig &&
+                                cachedSummaryMappingSig == mappingSig
+                            ) {
+                                cachedSummaryRefreshAt.clear()
+                                cachedSummaryChannelSig.clear()
+                                cachedSummaryEpgRev = revision
+                            } else {
+                                cachedSummaryPolicy = policy
+                                cachedSummarySourcesSig = sourcesSig
+                                cachedSummaryMappingSig = mappingSig
+                                cachedSummaryByChannelId.clear()
+                                cachedSummaryRefreshAt.clear()
+                                cachedSummaryChannelSig.clear()
+                                cachedSummaryEpgRev = revision
+                            }
+                        }
+                        lastSummaryClock = Long.MIN_VALUE
+                        nextEventRefresh = 0L
+                        deferredSportsSweepDueAtMs = Long.MIN_VALUE
+                        publishedInitialForRebuild = false
                     }
-                    lastSummaryClock = Long.MIN_VALUE
-                    nextEventRefresh = 0L
-                    deferredSportsSweepDueAtMs = Long.MIN_VALUE
-                    publishedInitialForRebuild = false
                 }
                 val now = store.storePlatform.currentTimeMs() / 1000L
                 val clockMovedBack = now < lastSummaryClock
                 lastSummaryClock = now
+                if (forceFollowEvalOnNarrow) {
+                    lastFollowRevision = Long.MIN_VALUE
+                }
                 val dueChannels = synchronized(summaryCacheLock) {
                     epgChannels.filter { ch ->
                         clockMovedBack ||
@@ -669,6 +883,14 @@ internal class EpgGuideCoordinator(
                     }
                     publishedInitialForRebuild = publishSummarySnapshot(now)
                     recordRebuildResult(publishedInitialForRebuild)
+                    publishSweepTelemetry(
+                        affectedChannelsCount = dueChannels.size,
+                        queriedTvgIdCount = sweepQueriedTvgs,
+                        loadedProgramRows = sweepLoadedRows,
+                        followEvaluations = sweepFollowEvals,
+                        refreshDurationMs = store.storePlatform.elapsedRealtimeMs() - sweepStartElapsedMs,
+                        wasNarrowInvalidation = sweepWasNarrow,
+                    )
                 } else if (!publishedInitialForRebuild) {
                     synchronized(summaryCacheLock) {
                         if (cachedSummaryEpgRev == revision && cachedSummaryPolicy == policy &&
@@ -681,6 +903,23 @@ internal class EpgGuideCoordinator(
                     }
                     publishedInitialForRebuild = isFreshForegroundReturn || publishSummarySnapshot(now)
                     recordRebuildResult(publishedInitialForRebuild)
+                    publishSweepTelemetry(
+                        affectedChannelsCount = 0,
+                        queriedTvgIdCount = sweepQueriedTvgs,
+                        loadedProgramRows = sweepLoadedRows,
+                        followEvaluations = sweepFollowEvals,
+                        refreshDurationMs = store.storePlatform.elapsedRealtimeMs() - sweepStartElapsedMs,
+                        wasNarrowInvalidation = sweepWasNarrow,
+                    )
+                } else if (narrowNoOpWake) {
+                    publishSweepTelemetry(
+                        affectedChannelsCount = 0,
+                        queriedTvgIdCount = 0,
+                        loadedProgramRows = 0,
+                        followEvaluations = 0,
+                        refreshDurationMs = store.storePlatform.elapsedRealtimeMs() - sweepStartElapsedMs,
+                        wasNarrowInvalidation = true,
+                    )
                 }
                 var sportsWaitMs: Long? = null
                 if (now >= nextEventRefresh) {
@@ -847,7 +1086,10 @@ internal class EpgGuideCoordinator(
                     summaryWaitMs
                 }
                 withTimeoutOrNull(waitMs) {
-                    SyncRepository.epgRevision.first { it != revision }
+                    combine(
+                        SyncRepository.epgRevision,
+                        narrowInvalidationSignal,
+                    ) { rev, sig -> rev != revision || sig != handledNarrowSignal }.first { it }
                 }
             }
         }
@@ -958,6 +1200,7 @@ internal class EpgGuideCoordinator(
         slim: Boolean = false,
         sportsMatchSlim: Boolean = false,
         ratingCheck: Boolean = false,
+        onChunkQueried: ((tvgCount: Int, rowCount: Int) -> Unit)? = null,
     ): Map<String, List<EpgProgramEntity>> {
         if (channels.isEmpty()) return emptyMap()
         val st = store.uiStateHolder.value
@@ -982,22 +1225,27 @@ internal class EpgGuideCoordinator(
         val padSec = (maxSrcOff + maxChOff) * 60L
         val allTvgs = tvgs.toList()
         val epgDao = store.db.epgProgramDao()
-        suspend fun fetchChunk(chunk: List<String>): List<EpgProgramEntity> = when {
-            slim -> epgDao.getSlimProgramsForTvgsInWindow(
-                tvgIdsLower = chunk,
-                windowStartSec = windowStartSec - padSec,
-                windowEndSec = windowEndSec + padSec,
-            )
-            sportsMatchSlim -> epgDao.getSportsMatchProgramsForTvgsInWindow(
-                tvgIdsLower = chunk,
-                windowStartSec = windowStartSec - padSec,
-                windowEndSec = windowEndSec + padSec,
-            )
-            else -> epgDao.getProgramsForTvgsInWindow(
-                tvgIdsLower = chunk,
-                windowStartSec = windowStartSec - padSec,
-                windowEndSec = windowEndSec + padSec,
-            )
+        suspend fun fetchChunk(chunk: List<String>): List<EpgProgramEntity> {
+            val fetched = when {
+                slim -> epgDao.getSlimProgramsForTvgsInWindow(
+                    tvgIdsLower = chunk,
+                    windowStartSec = windowStartSec - padSec,
+                    windowEndSec = windowEndSec + padSec,
+                )
+                sportsMatchSlim -> epgDao.getSportsMatchProgramsForTvgsInWindow(
+                    tvgIdsLower = chunk,
+                    windowStartSec = windowStartSec - padSec,
+                    windowEndSec = windowEndSec + padSec,
+                )
+                else -> epgDao.getProgramsForTvgsInWindow(
+                    tvgIdsLower = chunk,
+                    windowStartSec = windowStartSec - padSec,
+                    windowEndSec = windowEndSec + padSec,
+                )
+            }
+            recordSqlChunkTelemetry(fetched.size)
+            onChunkQueried?.invoke(chunk.size, fetched.size)
+            return fetched
         }
         val rows = if (allTvgs.size <= 450) {
             fetchChunk(allTvgs)

@@ -29,6 +29,7 @@ import com.dialbird.app.player.alternateLiveFormat
 import com.dialbird.app.data.ingest.SyncRequests
 import com.dialbird.app.data.ingest.DispatcharrFailoverPolicy
 import com.dialbird.app.player.FailoverCircuitBreaker
+import com.dialbird.app.player.ConversionEvidence
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackEventDisposition
 import com.dialbird.app.player.PlaybackFailureCategory
@@ -1556,17 +1557,31 @@ internal class SinglePlaybackRecoveryDelegate(
                     return@launchTracked
                 }
                 if (transcodePlan?.transcodeHlsUrl != null) {
-                    if (curTarget.plan.playSessionId != transcodePlan.playSessionId) {
+                    // G03: Preserve original source mediaStreams when transcode PlaybackInfo omits them
+                    // so decoder video-format confirmation can compare decoded codec against source codec.
+                    val enrichedPlan = if (transcodePlan.mediaStreams.isEmpty() && curTarget.plan.mediaStreams.isNotEmpty()) {
+                        transcodePlan.copy(mediaStreams = curTarget.plan.mediaStreams)
+                    } else {
+                        transcodePlan
+                    }
+                    if (curTarget.plan.playSessionId != enrichedPlan.playSessionId) {
                         playback.mediaPipelines.stopActiveJellyfinSessionIfNeeded(
                             target = curTarget,
                             posMs = resumePos.takeIf { it != PlaybackConstants.TIME_UNSET && it >= 0L } ?: 0L,
                             isPaused = true,
                         )
                     }
-                    val upgraded = curTarget.copy(plan = transcodePlan, usingTranscode = true)
+                    val upgraded = curTarget.copy(plan = enrichedPlan, usingTranscode = true)
                     store.activeTarget = upgraded
                     store.uiStateHolder.update { cur ->
-                        cur.copy(singlePlayer = cur.singlePlayer.copy(isJellyfinTranscoding = true, isBuffering = true, errorMessage = null, errorCode = PlaybackErrorCode.NONE))
+                        cur.copy(
+                            singlePlayer = cur.singlePlayer.copy(
+                                isJellyfinTranscoding = enrichedPlan.conversionEvidence != ConversionEvidence.SERVER_DECLARED_COPY,
+                                isBuffering = true,
+                                errorMessage = null,
+                                errorCode = PlaybackErrorCode.NONE,
+                            ),
+                        )
                     }
                     playback.mediaPipelines.startJellyfinSlotPlayback(
                         upgraded,

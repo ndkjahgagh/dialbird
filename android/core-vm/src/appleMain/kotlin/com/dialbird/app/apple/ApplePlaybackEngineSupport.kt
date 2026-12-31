@@ -42,6 +42,7 @@ import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.SlotErrorEvent
+import com.dialbird.app.player.api.SlotLeaseState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.ProviderQuota
@@ -161,6 +162,7 @@ class AppleViewerCapacityLeases(
 
     private val lock = SynchronizedObject()
     private val tokens = HashMap<Int, ViewerLease>()
+    private val leaseRequired = HashSet<Int>()
     private val held = HashSet<Int>()
     private val generationCounter = VmAtomicLong(0L)
     private val slotGenerations = HashMap<Int, Long>()
@@ -182,9 +184,11 @@ class AppleViewerCapacityLeases(
         isAudible: () -> Boolean,
         onPreempted: () -> Unit,
     ): AcquireResult {
+        var newlyRequired = false
         val token: ViewerLease = synchronized(lock) {
             if (slotGenerations[slotId] != generation) return AcquireResult.SUPERSEDED
             val leaseToken = tokens.getOrPut(slotId) { ViewerLease(slotId) }
+            newlyRequired = leaseRequired.add(slotId)
             held.add(slotId)
             leaseToken
         }
@@ -203,10 +207,11 @@ class AppleViewerCapacityLeases(
         }
         val stillCurrent = synchronized(lock) { slotGenerations[slotId] == generation }
         if (!stillCurrent) {
-            if (acquired) {
-                synchronized(lock) { held.remove(slotId) }
-                capacity.release(token)
+            synchronized(lock) {
+                if (acquired) held.remove(slotId)
+                if (newlyRequired) leaseRequired.remove(slotId)
             }
+            if (acquired) capacity.release(token)
             return AcquireResult.SUPERSEDED
         }
         return if (acquired) AcquireResult.ACQUIRED else AcquireResult.LIMIT_REACHED
@@ -221,7 +226,15 @@ class AppleViewerCapacityLeases(
         if (tokenToRelease != null) capacity.release(tokenToRelease)
     }
 
-    fun forget(slotId: Int) = release(slotId)
+    fun forget(slotId: Int) {
+        val tokenToRelease: ViewerLease? = synchronized(lock) {
+            slotGenerations[slotId] = generationCounter.incrementAndGet()
+            leaseRequired.remove(slotId)
+            held.remove(slotId)
+            tokens[slotId]
+        }
+        if (tokenToRelease != null) capacity.release(tokenToRelease)
+    }
 
     fun release(slotId: Int) {
         val tokenToRelease: ViewerLease? = synchronized(lock) {
@@ -240,11 +253,22 @@ class AppleViewerCapacityLeases(
         return capacity.owns(token)
     }
 
+    fun leaseState(slotId: Int): SlotLeaseState {
+        val (required, token) = synchronized(lock) {
+            val req = slotId in leaseRequired
+            val tok = if (slotId in held) tokens[slotId] else null
+            req to tok
+        }
+        if (!required) return SlotLeaseState.UNMETERED
+        return if (token != null && capacity.owns(token)) SlotLeaseState.HELD else SlotLeaseState.LOST
+    }
+
     fun releaseAll() {
         val allTokens = synchronized(lock) {
             for (slotId in tokens.keys) {
                 slotGenerations[slotId] = generationCounter.incrementAndGet()
             }
+            leaseRequired.clear()
             held.clear()
             tokens.values.toList()
         }
@@ -270,6 +294,9 @@ abstract class ApplePlayerSlotHandleBase(
 
     override fun ownsCapacityLease(): Boolean =
         ownerEngine?.ownsCapacityLease(slotId) ?: false
+
+    override fun capacityLeaseState(): SlotLeaseState =
+        ownerEngine?.capacityLeaseState(slotId) ?: SlotLeaseState.UNMETERED
 
     /** Releases any active network provider capacity lease held by this slot (T05). */
     fun releaseCapacityLease() {
@@ -382,6 +409,8 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
     override fun capacityLeaseOwner(slotId: Int): Any = capacityLeases.capacityOwner(slotId)
 
     fun ownsCapacityLease(slotId: Int): Boolean = capacityLeases.ownsLease(slotId)
+
+    fun capacityLeaseState(slotId: Int): SlotLeaseState = capacityLeases.leaseState(slotId)
 
     fun releaseCapacityLease(slotId: Int) = capacityLeases.forget(slotId)
 

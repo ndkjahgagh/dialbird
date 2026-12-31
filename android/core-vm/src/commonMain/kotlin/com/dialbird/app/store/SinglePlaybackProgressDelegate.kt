@@ -10,6 +10,7 @@ import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.localmedia.LocalMultipartResolver
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.player.PlaybackConstants
@@ -17,6 +18,7 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.UxPersonalizationAndDiagnosticsController
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
+import com.dialbird.app.vod.OfflineDownloadMetadataEnvelope
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineScope
@@ -472,6 +474,11 @@ internal class SinglePlaybackProgressDelegate(
                 store.jobs.launchTracked(store.parentScope) {
                     if (offline.sourceId == "jellyfin") {
                         val owner = OfflineDownloadMetadataCodec.decode(offline.markersJson)
+                        // P03: Forward the download's stored verified serverId & mediaSourceId instead of deriving
+                        // a URL-scoped key from a potentially rotated LAN/WAN route URL.
+                        val verifiedServerId = owner.jellyfinServerId.trim()
+                            .ifBlank { offline.plexServerMachineId.trim() }
+                        val mediaSourceId = extractJellyfinMediaSourceId(offline, owner)
                         store.jellyfin.queueOfflineProgress(
                             profileId = offline.profileId,
                             serverUrl = owner.serverIdentity,
@@ -480,6 +487,8 @@ internal class SinglePlaybackProgressDelegate(
                             positionMs = reportedMs,
                             durationMs = durMs,
                             markedWatched = reachedThreshold,
+                            serverId = verifiedServerId,
+                            mediaSourceId = mediaSourceId,
                         )
                     } else {
                         store.plexController.queueOfflineProgress(
@@ -550,7 +559,14 @@ internal class SinglePlaybackProgressDelegate(
             is ActivePlaybackTarget.PlexItemTarget -> {
                 // M88: Skip online timeline transitions if the session was already stopped (keep offline outbox writes).
                 val canReport = target.plan.isOffline || playback.activePlexSessionId == target.plan.sessionIdentifier
-                if (!markCompleted && canReport) {
+                if (markCompleted && target.plan.isOffline) {
+                    playback.mediaPipelines.persistConfirmedPlexOfflineAlternateProgress(
+                        target = target,
+                        titlePosMs = target.plan.partSpan?.titleTime(posMs) ?: posMs,
+                        durMs = durMs,
+                        markCompleted = true,
+                    )
+                } else if (!markCompleted && canReport) {
                     playback.mediaPipelines.reportPlexTimelineTransition(
                         target = target,
                         state = if (store.uiStateHolder.value.singlePlayer.isPaused) "paused" else "playing",
@@ -593,11 +609,25 @@ internal class SinglePlaybackProgressDelegate(
         }
     }
 
+    private fun extractJellyfinMediaSourceId(
+        offline: VodDownloadEntity,
+        owner: OfflineDownloadMetadataEnvelope,
+    ): String {
+        val parsed = offline.streamRef.trim().toParsedHttpUrlOrNull()
+        val fromQuery = parsed?.let { url ->
+            url.queryParameter("mediaSourceId")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: url.queryParameter("MediaSourceId")?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        if (!fromQuery.isNullOrBlank()) return fromQuery
+        return owner.plexVersionKey.trim()
+    }
+
     fun startWatchProgressTracker() {
         store.jobs.launchKeyed(store.parentScope, HostLifecycleCoordinator.JOB_WATCH_PROGRESS) {
             while (store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen && !store.uiStateHolder.value.singlePlayer.isLiveStream) {
                 delay(10_000L)
                 if (!store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen || store.uiStateHolder.value.singlePlayer.isLiveStream) break
+                playback.syncSlot0ClockAndRangeToState()
                 if (!store.uiStateHolder.value.singlePlayer.isPaused) {
                     persistCurrentNonLiveProgress()
                 }

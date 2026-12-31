@@ -71,9 +71,65 @@ internal class DispatcharrDvrDelegate(
         null
     }
 
+    private suspend fun quarantineMismatchedForSourceLocked(
+        dao: DispatcharrPendingBookingDao,
+        sourceId: String,
+        currentBindingKey: String,
+    ): Int = runSuspendCatching {
+        dao.quarantineMismatchedForSource(
+            sourceId = sourceId,
+            expectedBindingKey = currentBindingKey,
+            reason = STATUS_MSG_QUARANTINED,
+        )
+    }.getOrDefault(0)
+
+    /**
+     * D01: Computes a credential-free destination binding digest from normalized Dispatcharr URL,
+     * API account identity, and Dispatcharr channel profile (never embedding tokens or passwords).
+     */
+    internal fun destinationBindingKeyFor(secrets: SourceSecrets): String =
+        DispatcharrDvrClient.computeDestinationBindingKey(
+            baseUrl = secrets.dispatcharrUrl,
+            accountIdentity = secrets.dispatcharrApiUsername,
+            profileId = secrets.dispatcharrProfile,
+        )
+
     private suspend fun refreshPendingBookingsFlow() {
         val dao = pendingBookingDaoOrNull() ?: return
-        _pendingBookings.value = runSuspendCatching { dao.getAllPending() }.getOrDefault(emptyList())
+        val provider = ctx.sourceSecretProvider
+        var rows = runSuspendCatching { dao.getAllPending() }.getOrDefault(emptyList())
+        if (provider != null && rows.any { it.status in ACTIVE_PENDING_STATUSES }) {
+            var quarantinedAny = false
+            for ((srcId, srcRows) in rows.filter { it.status in ACTIVE_PENDING_STATUSES }.groupBy { it.sourceId }) {
+                val secrets = runCatching { provider.getSecrets(srcId) }.getOrNull()
+                val currentBindingKey = secrets?.let(::destinationBindingKeyFor).orEmpty()
+                val hasMismatch = srcRows.any { row ->
+                    currentBindingKey.isBlank() ||
+                        row.destinationBindingKey.isBlank() ||
+                        row.destinationBindingKey != currentBindingKey
+                }
+                if (hasMismatch) {
+                    val count = quarantineMismatchedForSourceLocked(dao, srcId, currentBindingKey)
+                    if (count > 0) {
+                        quarantinedAny = true
+                        srcRows
+                            .filter { it.destinationBindingKey.isBlank() || it.destinationBindingKey != currentBindingKey }
+                            .forEach(::removePendingWindowFor)
+                    }
+                }
+            }
+            if (quarantinedAny) {
+                rows = runSuspendCatching { dao.getAllPending() }.getOrDefault(rows)
+            }
+        }
+        _pendingBookings.value = rows
+    }
+
+    /** D01: Refreshes pending Dispatcharr bookings from Room after quarantining mismatched destinations. */
+    suspend fun refreshPendingBookings() {
+        withContext(ctx.ioDispatcher) {
+            refreshPendingBookingsFlow()
+        }
     }
 
     private fun generateClientRequestId(
@@ -369,7 +425,7 @@ internal class DispatcharrDvrDelegate(
                             ) {
                                 val account = DispatcharrProgress.scope(src.id, latest)
                                 rows.mapTo(recs) { it.copy(accountScope = account) }
-                                reconcilePendingForSourceRows(src.id, rows)
+                                reconcilePendingForSourceRows(src.id, rows, destinationBindingKeyFor(latest))
                             } else {
                                 privMap.remove(src.id)
                             }
@@ -550,12 +606,19 @@ internal class DispatcharrDvrDelegate(
                         if (pendingWindows.size >= 128 && key !in pendingWindows) pendingWindows.remove(pendingWindows.keys.first())
                     }
                     val dao = pendingBookingDaoOrNull()
+                    val currentBindingKey = destinationBindingKeyFor(currentSecrets)
+                    if (dao != null) {
+                        quarantineMismatchedForSourceLocked(dao, rawChannel.sourceId, currentBindingKey)
+                    }
                     val existingPending = dao?.let { d ->
                         runSuspendCatching { d.getForSource(rawChannel.sourceId) }
                             .getOrDefault(emptyList())
                             .firstOrNull { row ->
                                 row.channelId == serverChannelId &&
                                     row.status in ACTIVE_PENDING_STATUSES &&
+                                    currentBindingKey.isNotBlank() &&
+                                    row.destinationBindingKey.isNotBlank() &&
+                                    row.destinationBindingKey == currentBindingKey &&
                                     ((row.rawStartEpochSec == rawStartSec && row.rawEndEpochSec == rawEndSec) ||
                                         (row.paddedStartEpochSec == key.from / 1000L && row.paddedEndEpochSec == key.to / 1000L))
                             }
@@ -635,6 +698,7 @@ internal class DispatcharrDvrDelegate(
                                 status = DispatcharrPendingBookingEntity.STATUS_SUBMITTING,
                                 matchedRecordingId = null,
                                 lastError = "",
+                                destinationBindingKey = currentBindingKey,
                             ),
                         )
                         refreshPendingBookingsFlow()
@@ -774,6 +838,20 @@ internal class DispatcharrDvrDelegate(
                     continue
                 }
                 val secrets = runCatching { provider.getSecrets(srcId) }.getOrNull() ?: continue
+                val currentBindingKey = destinationBindingKeyFor(secrets)
+                val quarantinedCount = quarantineMismatchedForSourceLocked(dao, srcId, currentBindingKey)
+                if (quarantinedCount > 0) {
+                    pendingForSource
+                        .filter { it.destinationBindingKey.isBlank() || it.destinationBindingKey != currentBindingKey }
+                        .forEach(::removePendingWindowFor)
+                }
+                val reconcilable = pendingForSource.filter { row ->
+                    row.status in ACTIVE_PENDING_STATUSES &&
+                        currentBindingKey.isNotBlank() &&
+                        row.destinationBindingKey.isNotBlank() &&
+                        row.destinationBindingKey == currentBindingKey
+                }
+                if (reconcilable.isEmpty()) continue
                 val cfg = DispatcharrConfig.fromSecrets(secrets) ?: continue
                 if (!DispatcharrDvrClient.hasDvrCredentials(secrets)) continue
                 val tokenTracker = tokenRefreshCallback(srcId, secrets)
@@ -789,7 +867,7 @@ internal class DispatcharrDvrDelegate(
                 } catch (c: CancellationException) {
                     throw c
                 } catch (_: Exception) {
-                    for (row in pendingForSource) {
+                    for (row in reconcilable) {
                         if (row.status == DispatcharrPendingBookingEntity.STATUS_SUBMITTING) {
                             runSuspendCatching {
                                 dao.updateStatus(
@@ -803,7 +881,7 @@ internal class DispatcharrDvrDelegate(
                     }
                     continue
                 }
-                if (reconcilePendingListLocked(dao, pendingForSource, serverRows, nowSec)) {
+                if (reconcilePendingListLocked(dao, reconcilable, serverRows, nowSec)) {
                     adopted = true
                 }
             }
@@ -818,17 +896,25 @@ internal class DispatcharrDvrDelegate(
     private suspend fun reconcilePendingForSourceRows(
         sourceId: String,
         serverRows: List<DispatcharrServerRecording>,
+        currentBindingKey: String,
     ) {
         val dao = pendingBookingDaoOrNull() ?: return
         val nowMs = ctx.nowMs()
+        quarantineMismatchedForSourceLocked(dao, sourceId, currentBindingKey)
         val pendingForSource = runSuspendCatching { dao.getForSource(sourceId) }
             .getOrDefault(emptyList())
             .filter { row ->
                 row.status in ACTIVE_PENDING_STATUSES &&
+                    currentBindingKey.isNotBlank() &&
+                    row.destinationBindingKey.isNotBlank() &&
+                    row.destinationBindingKey == currentBindingKey &&
                     !(row.status == DispatcharrPendingBookingEntity.STATUS_SUBMITTING &&
                         (nowMs - row.submittedAtEpochMs) in 0L until IN_FLIGHT_SUBMIT_GRACE_MS)
             }
-        if (pendingForSource.isEmpty()) return
+        if (pendingForSource.isEmpty()) {
+            refreshPendingBookingsFlow()
+            return
+        }
         reconcilePendingListLocked(dao, pendingForSource, serverRows, nowMs / 1000L)
         refreshPendingBookingsFlow()
     }
@@ -979,11 +1065,33 @@ internal class DispatcharrDvrDelegate(
                 ) {
                     return@withLock ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
                 }
+                if (pending.status == DispatcharrPendingBookingEntity.STATUS_QUARANTINED) {
+                    refreshPendingBookingsFlow()
+                    return@withLock ERR_MSG_QUARANTINED_RETRY
+                }
                 val src = latestState.sources.firstOrNull {
                     it.id == pending.sourceId && it.enabled && SourceType.fromString(it.sourceType) == SourceType.DISPATCHARR
                 } ?: return@withLock ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_NOT_CONFIGURED)
                 val secrets = runCatching { provider.getSecrets(pending.sourceId) }.getOrNull()
                     ?: return@withLock ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_NOT_CONFIGURED)
+                val currentBindingKey = destinationBindingKeyFor(secrets)
+                if (currentBindingKey.isBlank() ||
+                    pending.destinationBindingKey.isBlank() ||
+                    pending.destinationBindingKey != currentBindingKey
+                ) {
+                    quarantineMismatchedForSourceLocked(dao, pending.sourceId, currentBindingKey)
+                    runSuspendCatching {
+                        dao.updateStatus(
+                            requestId = pending.requestId,
+                            status = DispatcharrPendingBookingEntity.STATUS_QUARANTINED,
+                            matchedRecordingId = null,
+                            lastError = STATUS_MSG_QUARANTINED,
+                        )
+                    }
+                    removePendingWindowFor(pending)
+                    refreshPendingBookingsFlow()
+                    return@withLock ERR_MSG_QUARANTINED_RETRY
+                }
                 val cfg = DispatcharrConfig.fromSecrets(secrets)
                     ?: return@withLock ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_NOT_CONFIGURED)
                 if (!DispatcharrDvrClient.hasDvrCredentials(secrets)) {
@@ -1061,6 +1169,22 @@ internal class DispatcharrDvrDelegate(
                         removePendingWindowFor(pending)
                         refreshPendingBookingsFlow()
                         return@withLock ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_SCHEDULE_FAILED)
+                    }
+                    val latestRetrySecrets = runCatching { provider.getSecrets(pending.sourceId) }.getOrNull()
+                    val latestRetryBindingKey = latestRetrySecrets?.let(::destinationBindingKeyFor).orEmpty()
+                    if (latestRetryBindingKey.isBlank() || latestRetryBindingKey != pending.destinationBindingKey) {
+                        quarantineMismatchedForSourceLocked(dao, pending.sourceId, latestRetryBindingKey)
+                        runSuspendCatching {
+                            dao.updateStatus(
+                                requestId = pending.requestId,
+                                status = DispatcharrPendingBookingEntity.STATUS_QUARANTINED,
+                                matchedRecordingId = null,
+                                lastError = STATUS_MSG_QUARANTINED,
+                            )
+                        }
+                        removePendingWindowFor(pending)
+                        refreshPendingBookingsFlow()
+                        return@withLock ERR_MSG_QUARANTINED_RETRY
                     }
                     dao.upsert(
                         pending.copy(
@@ -1164,6 +1288,9 @@ internal class DispatcharrDvrDelegate(
         const val IN_FLIGHT_SUBMIT_GRACE_MS = 60_000L
         const val STATUS_MSG_CHECKING = "Checking recording"
         const val STATUS_MSG_AMBIGUOUS = "Checking recording — multiple matches require review"
+        const val STATUS_MSG_QUARANTINED = "Dispatcharr server changed; create a new recording."
+        const val ERR_MSG_QUARANTINED_RETRY =
+            "This pending recording belongs to a previous Dispatcharr server configuration. Dismiss it and schedule a new recording."
     }
 
     fun stopDispatcharrRecording(rec: DispatcharrServerRecording) {

@@ -27,6 +27,7 @@ import com.dialbird.app.plex.PlexPlaybackPlanner
 import com.dialbird.app.plex.PlexSessionOwner
 import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.PlexController
+import com.dialbird.app.vm.UxPersonalizationAndDiagnosticsController
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.VodDownloadManager
@@ -503,15 +504,11 @@ internal class PlexPlaybackDelegate(
                     .takeIf { it.isNotEmpty() }
             }
         val languages = (streamLanguages + sidecarLanguages).distinct()
-        val resumeMs = withContext(ctx.ioDispatcher) {
-            runSuspendCatching {
-                ctx.db.playbackProgressDao()
-                    .getByKey(PlaybackProgressEntity.buildKey("offline_vod", altDl.downloadId), profileId)
-                    ?.positionMs
-                    ?.coerceAtLeast(0L)
-                    ?: 0L
-            }.getOrDefault(0L)
-        }
+        val resumeMs = loadOfflineDownloadResumeMs(
+            downloadId = altDl.downloadId,
+            profileId = profileId,
+            fallbackDurationMs = downloadedDurationMs,
+        )
         return PlexOfflineAlternatePrompt(
             ratingKey = item.ratingKey,
             title = item.title,
@@ -530,6 +527,26 @@ internal class PlexPlaybackDelegate(
             isLegacyAmbiguousCopy = isLegacy,
             localPath = altDl.localPath,
         )
+    }
+
+    private suspend fun loadOfflineDownloadResumeMs(
+        downloadId: String,
+        profileId: String,
+        fallbackDurationMs: Long,
+    ): Long = withContext(ctx.ioDispatcher) {
+        runSuspendCatching {
+            val saved = ctx.db.playbackProgressDao()
+                .getByKey(PlaybackProgressEntity.buildKey("offline_vod", downloadId), profileId)
+            val pos = saved?.positionMs?.coerceAtLeast(0L) ?: 0L
+            if (pos < 5_000L) return@runSuspendCatching 0L
+            val effDur = saved?.durationMs?.takeIf { it > 0L } ?: fallbackDurationMs.coerceAtLeast(0L)
+            val watchedPct = ctx.ui.value.watchedThresholdPercent
+            if (effDur > 0L && UxPersonalizationAndDiagnosticsController.hasReachedWatchedThreshold(pos, effDur, watchedPct)) {
+                0L
+            } else {
+                pos
+            }
+        }.getOrDefault(0L)
     }
 
     private fun alternateExceptionFor(prompt: PlexOfflineAlternatePrompt): PlexOfflineAlternateAvailableException {
@@ -647,11 +664,32 @@ internal class PlexPlaybackDelegate(
             } else {
                 item
             }
+            val downloadedVersion = if (isConfirmedAlternate) {
+                resolveDownloadedVersion(offlineDl, mergedItem)
+            } else {
+                null
+            }
             val offlinePart = if (isConfirmedAlternate) {
                 // Bind the confirmed alternate copy to its own version/part rather than the pinned edition.
-                resolveDownloadedVersion(offlineDl, mergedItem)?.startPart ?: mergedItem.primaryPart
+                downloadedVersion?.startPart ?: mergedItem.primaryPart
             } else {
                 resolveTargetPart(item, mergedItem, part)
+            }
+            val downloadedDurationMs = if (isConfirmedAlternate) {
+                downloadedVersion?.parts?.sumOf { it.durationMs }?.takeIf { it > 0L }
+                    ?: offlinePart?.durationMs?.takeIf { it > 0L }
+                    ?: mergedItem.durationMs.coerceAtLeast(0L)
+            } else {
+                mergedItem.durationMs
+            }
+            val confirmedAlternateResumeMs = if (isConfirmedAlternate) {
+                loadOfflineDownloadResumeMs(
+                    downloadId = offlineDl.downloadId,
+                    profileId = profileId,
+                    fallbackDurationMs = downloadedDurationMs,
+                )
+            } else {
+                mergedItem.viewOffsetMs
             }
             if (registerActiveSession && offlinePart != null && offlinePart.id > 0L) {
                 // P01: Never overwrite explicitSelectedPartIds (or tracked part) when confirming an alternate copy.
@@ -692,10 +730,20 @@ internal class PlexPlaybackDelegate(
                     withContext(ctx.ioDispatcher) { ctx.stopTranscodeSessionBestEffort(plexClient, prevTranscode) }
                 }
             }
-            val updatedOfflineItem = if (offlinePart != null && offlinePart.id > 0L) {
+            val selectedOfflineItem = if (offlinePart != null && offlinePart.id > 0L) {
                 ctx.applySelectionToMediaItem(mergedItem, offlinePart.id, effAudio, effSub)
             } else {
                 mergedItem
+            }
+            // P01: Bind confirmed alternate offline copies to their own duration and saved resume position
+            // so the original pinned edition's viewOffsetMs or duration never leaks into playback/progress.
+            val updatedOfflineItem = if (isConfirmedAlternate) {
+                selectedOfflineItem.copy(
+                    durationMs = downloadedDurationMs,
+                    viewOffsetMs = confirmedAlternateResumeMs,
+                )
+            } else {
+                selectedOfflineItem
             }
             return updatedOfflineItem to plan.copy(
                 activePartId = offlinePart?.id,

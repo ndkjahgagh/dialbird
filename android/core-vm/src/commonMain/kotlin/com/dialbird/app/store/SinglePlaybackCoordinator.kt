@@ -55,6 +55,7 @@ import com.dialbird.app.vod.VodKind
 import com.dialbird.app.player.VodTrackMatcher
 import com.dialbird.app.player.VodTrackScope
 import com.dialbird.app.player.BackgroundAudioPolicy
+import com.dialbird.app.player.ConversionEvidence
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackRecoveryAction
 import com.dialbird.app.player.PlaybackRouteSummary
@@ -64,6 +65,7 @@ import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotErrorEvent
+import com.dialbird.app.player.api.SlotLeaseState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
@@ -131,6 +133,14 @@ internal class SinglePlaybackCoordinator(
 
     @Volatile
     var activeOfflineDownload: VodDownloadEntity? = null
+
+    // P01: Tracks confirmed alternate offline Plex download identity so subsequent progress writes
+    // also persist cleanly to that alternate download's offline_vod progress slot.
+    @Volatile
+    var activePlexOfflineDownloadId: String? = null
+
+    @Volatile
+    var activePlexOfflineDownloadProfileId: String? = null
 
     var promotedMultiViewSnapshot: MultiViewController.PromotedMultiViewSnapshot?
         get() = store.multiView.promotedMultiViewSnapshot
@@ -226,6 +236,146 @@ internal class SinglePlaybackCoordinator(
                 confirmedPositionMs = confirmedPosMs ?: cur.confirmedPositionMs,
             )
         }
+    }
+
+    /**
+     * T04 + TuneTiming: Synchronizes backend-reported live seekable range, confirmed clock,
+     * pending seek position, and tune timing breakdown from slot 0 into [ActivePlaybackState]
+     * and [PlaybackRouteSummary], skipping state churn when unchanged.
+     */
+    internal fun syncSlot0ClockAndRangeToState() {
+        val sp = store.uiStateHolder.value.singlePlayer
+        if (!sp.isSinglePlayerOpen || isSlot0CallbackStale() || !store.playbackEngine.hasSlot(0)) return
+        val slot0 = store.slot0HandleInternal()
+        val seekableRange = if (sp.isLiveStream) {
+            slot0.seekableRangeMs()?.takeIf { it.startMs >= 0L && it.endMs >= it.startMs }
+        } else {
+            null
+        }
+        val confirmedPos = slot0.confirmedPositionMs()?.takeIf { it >= 0L }
+        if (confirmedPos != null) {
+            lastConfirmedPositionMs = singlePlayerTargetSeq to confirmedPos
+        }
+        val pendingSeek = slot0.pendingSeekPositionMs()?.takeIf { it >= 0L }
+        val timing = slot0.tuneTimingBreakdown()
+        if (sp.liveSeekableRangeMs != seekableRange ||
+            sp.confirmedPositionMs != confirmedPos ||
+            sp.pendingSeekPositionMs != pendingSeek ||
+            sp.tuneTiming != timing
+        ) {
+            store.uiStateHolder.update { cur ->
+                val curSp = cur.singlePlayer
+                if (!curSp.isSinglePlayerOpen ||
+                    (curSp.liveSeekableRangeMs == seekableRange &&
+                        curSp.confirmedPositionMs == confirmedPos &&
+                        curSp.pendingSeekPositionMs == pendingSeek &&
+                        curSp.tuneTiming == timing)
+                ) {
+                    cur
+                } else {
+                    cur.copy(
+                        singlePlayer = curSp.copy(
+                            liveSeekableRangeMs = seekableRange,
+                            confirmedPositionMs = confirmedPos,
+                            pendingSeekPositionMs = pendingSeek,
+                            tuneTiming = timing,
+                        ),
+                    )
+                }
+            }
+        }
+        val curSummary = store.uxPersonalization.playbackDiagnosticsFlow.value.routeSummary
+        if (curSummary != null && curSummary.selectionRevision == singlePlayerTargetSeq) {
+            val nextConfirmed = confirmedPos ?: curSummary.confirmedPositionMs
+            val nextTiming = timing ?: curSummary.tuneTiming
+            if (curSummary.confirmedPositionMs != nextConfirmed ||
+                curSummary.pendingSeekPositionMs != pendingSeek ||
+                curSummary.tuneTiming != nextTiming
+            ) {
+                store.uxPersonalization.updateRouteSummary(
+                    curSummary.copy(
+                        confirmedPositionMs = nextConfirmed,
+                        pendingSeekPositionMs = pendingSeek,
+                        tuneTiming = nextTiming,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun startLiveSeekableRangeSync() {
+        store.jobs.launchKeyed(store.parentScope, JOB_LIVE_CLOCK_RANGE_SYNC) {
+            while (store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen &&
+                store.uiStateHolder.value.singlePlayer.isLiveStream
+            ) {
+                delay(LIVE_CLOCK_RANGE_SYNC_MS)
+                val sp = store.uiStateHolder.value.singlePlayer
+                if (!sp.isSinglePlayerOpen || !sp.isLiveStream) break
+                syncSlot0ClockAndRangeToState()
+            }
+        }
+    }
+
+    private fun applyDecoderFormatToRouteSummary(
+        diagSnap: StreamDiagnosticsSnapshot?,
+        confirmedPosMs: Long? = null,
+    ) {
+        val timing = if (store.playbackEngine.hasSlot(0)) {
+            store.slot0HandleInternal().tuneTimingBreakdown()
+        } else {
+            null
+        }
+        val rawVideoCodec = diagSnap?.videoCodec?.trim().orEmpty()
+            .ifBlank { diagSnap?.videoMime?.trim().orEmpty() }
+        val observedVideo = normalizeCodecToken(rawVideoCodec)
+        val confirmedAudio = diagSnap?.audioMime?.trim().orEmpty()
+        updateRouteSummary { cur ->
+            val jf = store.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget
+            val nextObservedVideo = observedVideo.ifBlank { cur.observedVideoCodec }
+            val nextConfirmedVideo = rawVideoCodec.ifBlank { cur.confirmedVideoCodec }
+            val nextConfirmedAudio = confirmedAudio.ifBlank { cur.confirmedAudioCodec }
+            var nextEvidence = cur.conversionEvidence
+            var nextConfirmedMethod = cur.confirmedMethod
+            if (cur.providerKind == "JELLYFIN" && jf != null) {
+                if (jf.usingTranscode) {
+                    val sourceVideoCodec = normalizeCodecToken(
+                        jf.plan.mediaStreams.firstOrNull { it.type.equals("Video", ignoreCase = true) }?.codec,
+                    )
+                    val positiveDecoderTranscode = nextObservedVideo.isNotBlank() &&
+                        sourceVideoCodec.isNotBlank() &&
+                        nextObservedVideo != sourceVideoCodec
+                    if (positiveDecoderTranscode) {
+                        if (nextEvidence == null || nextEvidence == ConversionEvidence.UNKNOWN) {
+                            nextEvidence = ConversionEvidence.DECODER_OBSERVED_TRANSCODE
+                        }
+                        if (nextEvidence == ConversionEvidence.SERVER_DECLARED_TRANSCODE ||
+                            nextEvidence == ConversionEvidence.DECODER_OBSERVED_TRANSCODE
+                        ) {
+                            nextConfirmedMethod = "TRANSCODE"
+                        }
+                    } else if (nextEvidence == ConversionEvidence.SERVER_DECLARED_TRANSCODE) {
+                        nextConfirmedMethod = "TRANSCODE"
+                    } else if (nextEvidence == ConversionEvidence.SERVER_DECLARED_COPY) {
+                        nextConfirmedMethod = "DIRECT_PLAY"
+                    }
+                } else {
+                    if (nextEvidence == null) nextEvidence = ConversionEvidence.SERVER_DECLARED_COPY
+                    nextConfirmedMethod = nextConfirmedMethod.ifBlank { "DIRECT_PLAY" }
+                }
+            } else {
+                nextConfirmedMethod = nextConfirmedMethod.ifBlank { cur.requestedMethod }
+            }
+            cur.copy(
+                confirmedMethod = nextConfirmedMethod,
+                confirmedVideoCodec = nextConfirmedVideo,
+                observedVideoCodec = nextObservedVideo,
+                confirmedAudioCodec = nextConfirmedAudio,
+                conversionEvidence = nextEvidence,
+                confirmedPositionMs = confirmedPosMs ?: cur.confirmedPositionMs,
+                tuneTiming = timing ?: cur.tuneTiming,
+            )
+        }
+        syncSlot0ClockAndRangeToState()
     }
 
     internal fun recordNonLivePosition(posMs: Long) {
@@ -376,6 +526,8 @@ internal class SinglePlaybackCoordinator(
         store.activeTarget = target
         activePlaybackOwnerProfileId = ownerProfileId
         activeOfflineDownload = offlineDownload
+        activePlexOfflineDownloadId = null
+        activePlexOfflineDownloadProfileId = null
         beforeStateCommit()
         store.uxPersonalization.syncCaptionOffsetForActiveTarget()
         store.uiStateHolder.update(stateUpdate)
@@ -472,6 +624,8 @@ internal class SinglePlaybackCoordinator(
         )
         if (!isLive && trackNonLiveProgress && playWhenReady) {
             startWatchProgressTracker()
+        } else if (isLive && sp.isSinglePlayerOpen) {
+            startLiveSeekableRangeSync()
         }
     }
 
@@ -577,6 +731,7 @@ internal class SinglePlaybackCoordinator(
             if (startWatchdog) {
                 restartStallWatchdog(liveSlot?.prepGen ?: 0L)
             }
+            syncSlot0ClockAndRangeToState()
         }
     }
 
@@ -700,28 +855,7 @@ internal class SinglePlaybackCoordinator(
                 }
                 refreshTrackOptions(0)
                 val diagSnap = captureCurrentDiagnostics(0)
-                updateRouteSummary { cur ->
-                    val confirmedCodec = diagSnap?.videoCodec?.trim().orEmpty().ifBlank { cur.confirmedVideoCodec }
-                    val confirmedAudio = diagSnap?.audioMime?.trim().orEmpty().ifBlank { cur.confirmedAudioCodec }
-                    val confirmedMeth = cur.confirmedMethod.ifBlank {
-                        when {
-                            cur.providerKind == "JELLYFIN" -> {
-                                val jf = store.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget
-                                if (jf?.usingTranscode == true) {
-                                    if (jf.plan.confirmedVideoTranscode) "TRANSCODE" else cur.confirmedMethod
-                                } else {
-                                    cur.requestedMethod
-                                }
-                            }
-                            else -> cur.requestedMethod
-                        }
-                    }
-                    cur.copy(
-                        confirmedMethod = confirmedMeth,
-                        confirmedVideoCodec = confirmedCodec,
-                        confirmedAudioCodec = confirmedAudio,
-                    )
-                }
+                applyDecoderFormatToRouteSummary(diagSnap)
                 val spState = store.uiStateHolder.value.singlePlayer
                 val liveChId = spState.activeChannelId
                 val liveTitle = store.catalogProjection.rawEnabledChannelsById[liveChId]?.title ?: spState.title
@@ -810,24 +944,7 @@ internal class SinglePlaybackCoordinator(
                     } else null
                     if (confirmedNow != null) recordConfirmedSlot0Position(confirmedNow)
                     val firstFrameDiag = captureCurrentDiagnostics(0)
-                    updateRouteSummary { cur ->
-                        val jf = store.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget
-                        cur.copy(
-                            confirmedMethod = cur.confirmedMethod.ifBlank {
-                                if (cur.providerKind == "JELLYFIN" &&
-                                    jf?.usingTranscode == true &&
-                                    !jf.plan.confirmedVideoTranscode
-                                ) {
-                                    cur.confirmedMethod
-                                } else {
-                                    cur.requestedMethod
-                                }
-                            },
-                            confirmedVideoCodec = firstFrameDiag?.videoCodec?.trim().orEmpty().ifBlank { cur.confirmedVideoCodec },
-                            confirmedAudioCodec = firstFrameDiag?.audioMime?.trim().orEmpty().ifBlank { cur.confirmedAudioCodec },
-                            confirmedPositionMs = confirmedNow ?: cur.confirmedPositionMs,
-                        )
-                    }
+                    applyDecoderFormatToRouteSummary(firstFrameDiag, confirmedPosMs = confirmedNow)
                     armSustainedPlay(slot)
                 } else if (store.uiStateHolder.value.activeSection == NavSection.MULTI_VIEW) {
                     store.multiView.onTileFirstFrame(slotId)
@@ -902,6 +1019,7 @@ internal class SinglePlaybackCoordinator(
                     store.setPlayerEngineUnavailable(false)
                     maybeRestoreSavedVodTracksAndRefresh(0)
                 }
+                syncSlot0ClockAndRangeToState()
             }
         }
 
@@ -927,6 +1045,7 @@ internal class SinglePlaybackCoordinator(
                         if (cur.singlePlayer.isSeekable == isSeekable) cur
                         else cur.copy(singlePlayer = cur.singlePlayer.copy(isSeekable = isSeekable))
                     }
+                    syncSlot0ClockAndRangeToState()
                 }
             }
         }
@@ -939,6 +1058,7 @@ internal class SinglePlaybackCoordinator(
                 if (expectedSeq != singlePlayerTargetSeq || isSlot0CallbackStale()) return@launchTracked
                 recordConfirmedSlot0Position(safeConfirmed)
                 updateRouteSummarySeekState(pendingSeekMs = null, confirmedPosMs = safeConfirmed)
+                syncSlot0ClockAndRangeToState()
                 val state = store.uiStateHolder.value
                 when (val active = store.activeTarget) {
                     is ActivePlaybackTarget.PlexItemTarget -> {
@@ -1602,9 +1722,12 @@ internal class SinglePlaybackCoordinator(
         store.plexController.cancelPendingPlaybackPlan()
         store.jellyfin.clearMediaSegments()
         activeOfflineDownload = null
+        activePlexOfflineDownloadId = null
+        activePlexOfflineDownloadProfileId = null
         store.castBridge.castToLocalHandoffJob?.cancel()
         store.castBridge.castToLocalHandoffJob = null
         store.jobs.cancel(HostLifecycleCoordinator.JOB_WATCH_PROGRESS)
+        store.jobs.cancel(JOB_LIVE_CLOCK_RANGE_SYNC)
         store.jobs.cancel(SettingsCoordinator.JOB_ZAP_DEBOUNCE)
         cancelSlot0Recovery()
         store.jobs.cancel(HostLifecycleCoordinator.JOB_AFR_RESYNC)
@@ -3096,6 +3219,8 @@ internal class SinglePlaybackCoordinator(
         store.jellyfin.clearMediaSegments()
         store.uxPersonalization.cancelIntroDbLookup()
         activeOfflineDownload = null
+        activePlexOfflineDownloadId = null
+        activePlexOfflineDownloadProfileId = null
         mediaPipelines.stopActiveJellyfinSessionIfNeeded(
             target = if (!isCasting) closingTarget else null,
             posMs = closingPosMs,
@@ -3109,6 +3234,7 @@ internal class SinglePlaybackCoordinator(
         store.castBridge.castToLocalHandoffJob = null
         cancelPendingSlot0Open()
         store.jobs.cancel(HostLifecycleCoordinator.JOB_WATCH_PROGRESS)
+        store.jobs.cancel(JOB_LIVE_CLOCK_RANGE_SYNC)
         store.jobs.cancel(SettingsCoordinator.JOB_ZAP_DEBOUNCE)
         cancelSlot0Recovery()
         store.jobs.cancel(HostLifecycleCoordinator.JOB_AFR_RESYNC)
@@ -3239,7 +3365,13 @@ internal class SinglePlaybackCoordinator(
             return
         }
         val slot0 = store.slot0HandleInternal()
-        val hasLease = slot0.ownsCapacityLease()
+        // T05: Distinguish UNMETERED slots (Plex, Jellyfin VOD, Local Media, offline/recordings)
+        // from quota-bound IPTV targets whose provider lease was actually LOST.
+        val leaseState = slot0.capacityLeaseState()
+        val hasLease = when (leaseState) {
+            SlotLeaseState.UNMETERED, SlotLeaseState.HELD -> true
+            SlotLeaseState.LOST -> !requiresProviderCapacityLease(store.activeTarget)
+        }
         if (hasLease && state0.isConnecting && state0.channelId == state.singlePlayer.activeChannelId) {
             slot0.setPlayWhenReady(true)
             if (state.singlePlayer.isLiveStream) recovery.startTuneDeadline()
@@ -3385,21 +3517,39 @@ internal class SinglePlaybackCoordinator(
         }
     }
 
+    internal fun requiresProviderCapacityLease(target: ActivePlaybackTarget?): Boolean = when (target) {
+        is ActivePlaybackTarget.LiveChannel -> target.channel.sourceId != SourceType.JELLYFIN_LIVE_SOURCE_ID
+        is ActivePlaybackTarget.CatchupProgram,
+        is ActivePlaybackTarget.ReplayVod,
+        is ActivePlaybackTarget.IptvVodItem,
+        -> true
+        is ActivePlaybackTarget.PlexItemTarget,
+        is ActivePlaybackTarget.JellyfinItemTarget,
+        is ActivePlaybackTarget.LocalMediaItem,
+        null,
+        -> false
+    }
+
     internal fun resolveLiveSeekBounds(slot0: PlayerSlotHandle, liveTimeshiftSec: Int): Pair<Long, Long> {
-        val curPos = (slot0.pendingSeekPositionMs() ?: slot0.currentPositionMs() ?: 0L).coerceAtLeast(0L)
+        // T04: Anchor live-edge estimation to confirmed/current playback position (never an outstanding
+        // pendingSeekPositionMs, which would corrupt `curPos + liveOffset` during repeated seeks).
+        val actualPos = (slot0.confirmedPositionMs() ?: slot0.currentPositionMs() ?: 0L).coerceAtLeast(0L)
         val liveOffset = slot0.currentLiveOffsetMs()
         val dur = slot0.durationMs()
         val rawLiveEdgeMs = when {
-            liveOffset != null && liveOffset >= 0L -> curPos + liveOffset
+            liveOffset != null && liveOffset >= 0L -> actualPos + liveOffset
             dur != null && dur > 0L -> dur
-            else -> maxOf(slot0.bufferedPositionMs(), curPos)
+            else -> maxOf(slot0.bufferedPositionMs(), actualPos)
         }.coerceAtLeast(0L)
         val maxBackMs = minOf(liveTimeshiftSec.coerceAtLeast(0) * 1000L, PlaybackConstants.MAX_LIVE_BACK_BUFFER_MS.toLong())
-        val configuredMin = (rawLiveEdgeMs - maxBackMs).coerceAtLeast(0L)
         // T04: Intersect configured back-buffer with backend-reported live seekable range when available.
         val seekable = slot0.seekableRangeMs()
         if (seekable != null && seekable.startMs >= 0L && seekable.endMs >= seekable.startMs) {
-            val effectiveMax = minOf(rawLiveEdgeMs, seekable.endMs).coerceAtLeast(0L)
+            if (seekable.endMs == seekable.startMs) {
+                return seekable.endMs to seekable.endMs
+            }
+            val effectiveMax = seekable.endMs.coerceAtLeast(0L)
+            val configuredMin = (effectiveMax - maxBackMs).coerceAtLeast(0L)
             val effectiveMin = maxOf(configuredMin, seekable.startMs).coerceAtLeast(0L)
             return if (effectiveMin >= effectiveMax) {
                 effectiveMax to effectiveMax
@@ -3407,6 +3557,7 @@ internal class SinglePlaybackCoordinator(
                 effectiveMin to effectiveMax
             }
         }
+        val configuredMin = (rawLiveEdgeMs - maxBackMs).coerceAtLeast(0L)
         return configuredMin to rawLiveEdgeMs
     }
 
@@ -3453,6 +3604,7 @@ internal class SinglePlaybackCoordinator(
                 if (target < (slot0.pendingSeekPositionMs() ?: slot0.currentPositionMs() ?: Long.MAX_VALUE)) leftLiveEdge = true
                 updateRouteSummarySeekState(pendingSeekMs = target)
                 slot0.seekTo(target)
+                syncSlot0ClockAndRangeToState()
             }
             return
         }
@@ -3471,6 +3623,7 @@ internal class SinglePlaybackCoordinator(
                 updateRouteSummarySeekState(pendingSeekMs = local)
                 // P06: Never send an optimistic remote Plex timeline report before backend seek confirmation.
                 slot0.seekTo(local)
+                syncSlot0ClockAndRangeToState()
             }
             return
         }
@@ -3480,6 +3633,7 @@ internal class SinglePlaybackCoordinator(
             updateRouteSummarySeekState(pendingSeekMs = target)
             // P06: Remote timeline/progress updates wait for PlaybackEngineListener.onSeekCompleted.
             slot0.seekTo(target)
+            syncSlot0ClockAndRangeToState()
         }
     }
 
@@ -3499,19 +3653,23 @@ internal class SinglePlaybackCoordinator(
                 if (deltaMs > 0L) jumpToLiveEdgeSinglePlayer()
                 return
             }
-            val curPos = (slot0.pendingSeekPositionMs() ?: slot0.currentPositionMs() ?: 0L).coerceAtLeast(0L)
             val (minPos, liveEdgeMs) = resolveLiveSeekBounds(slot0, state.liveTimeshiftSec)
             if (minPos >= liveEdgeMs) {
                 if (deltaMs > 0L) jumpToLiveEdgeSinglePlayer()
                 return
             }
-            val target = (curPos + deltaMs).coerceIn(minPos, liveEdgeMs)
+            // T04: Anchor relative step to pending seek (for repeated steps) or confirmed/current pos,
+            // clamped into the active live window so HLS discontinuities cannot step out of bounds.
+            val rawBasePos = (slot0.pendingSeekPositionMs() ?: slot0.confirmedPositionMs() ?: slot0.currentPositionMs() ?: liveEdgeMs).coerceAtLeast(0L)
+            val basePos = rawBasePos.coerceIn(minPos, liveEdgeMs)
+            val target = (basePos + deltaMs).coerceIn(minPos, liveEdgeMs)
             if (deltaMs > 0L && (liveEdgeMs - target) <= 1_500L) {
                 jumpToLiveEdgeSinglePlayer()
             } else {
                 if (deltaMs < 0L) leftLiveEdge = true
                 updateRouteSummarySeekState(pendingSeekMs = target)
                 slot0.seekTo(target)
+                syncSlot0ClockAndRangeToState()
             }
             return
         }
@@ -3531,6 +3689,7 @@ internal class SinglePlaybackCoordinator(
             updateRouteSummarySeekState(pendingSeekMs = target)
             // P06: Never send an optimistic remote Plex timeline report before backend seek confirmation.
             slot0.seekTo(target)
+            syncSlot0ClockAndRangeToState()
         }
     }
 
@@ -3557,6 +3716,7 @@ internal class SinglePlaybackCoordinator(
             slot0.play()
             store.uiStateHolder.update { cur -> cur.copy(singlePlayer = cur.singlePlayer.copy(isPaused = false)) }
         }
+        syncSlot0ClockAndRangeToState()
     }
 
     internal var liveWatchChannelId: String = ""
@@ -4240,6 +4400,22 @@ internal class SinglePlaybackCoordinator(
             return !rules.restricted || (!rules.blockAdult && rules.maxRating.isNullOrBlank())
         }
 
+        internal fun normalizeCodecToken(raw: String?): String {
+            val token = raw?.trim()?.lowercase()?.substringAfter('/')?.substringBefore('.')?.substringBefore(' ').orEmpty()
+            return when (token) {
+                "avc", "avc1", "avc3", "h264", "h.264", "x264" -> "h264"
+                "hevc", "hvc1", "hev1", "h265", "h.265", "x265" -> "hevc"
+                "vp09", "vp9", "x-vnd.on2.vp9" -> "vp9"
+                "vp08", "vp8", "x-vnd.on2.vp8" -> "vp8"
+                "av01", "av1" -> "av1"
+                "mp4v", "mpeg4" -> "mpeg4"
+                "mpeg2", "mp2v" -> "mpeg2"
+                else -> token
+            }
+        }
+
+        internal const val JOB_LIVE_CLOCK_RANGE_SYNC = "liveClockAndRangeSync"
+        internal const val LIVE_CLOCK_RANGE_SYNC_MS = 1_000L
         internal const val ZAP_IDLE_WINDOW_MS = 350L
         internal const val ZAP_RAPID_DEBOUNCE_MS = 130L
         internal const val ZAP_QUIET_WINDOW_MS = 1_500L

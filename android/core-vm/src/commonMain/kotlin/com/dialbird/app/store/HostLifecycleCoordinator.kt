@@ -60,31 +60,80 @@ internal class HostLifecycleCoordinator(
     var pausedByAfrResync: Boolean = false
     var backgroundGuidePreviewChannelId: String? = null
     var autoResumedOnce: Boolean = false
+    private val nextPipOwnerToken = VmAtomicLong(0L)
+    @Volatile private var activePipOwnerToken: Long = 0L
+    @Volatile private var activeSinglePlayerPipToken: Long = 0L
     private val _pipPlaybackGeneration = VmAtomicLong(0L)
     val pipPlaybackGeneration: Long get() = _pipPlaybackGeneration.get()
 
     var savedRecordingPipActive: Boolean = false
     var savedRecordingPipGeneration: Long = 0L
     private var savedRecordingPausedByBackgroundStop: Boolean = false
+    @Volatile private var savedRecordingOpenBacking: Boolean = false
+
+    val savedRecordingPlaybackActive: Boolean get() = savedRecordingOpenBacking
 
     private val _backgroundPipEndedRevision = MutableStateFlow(0)
     val backgroundPipEndedRevision: StateFlow<Int> = _backgroundPipEndedRevision.asStateFlow()
 
     var onSavedRecordingBackgroundPipEnded: (() -> Unit)? = null
 
+    /**
+     * U02: Allocates a monotonic opaque PiP owner token owned by [HostLifecycleCoordinator] for a
+     * saved-recording playback session. Native hosts (e.g. Swift AVPlayer PiP delegates) echo this
+     * exact token back into [onPictureInPictureStoppedWhileBackgrounded] instead of passing their
+     * own unrelated native slot open counter.
+     */
+    fun beginSavedRecordingSession(): Long {
+        val token = nextPipOwnerToken.incrementAndGet()
+        savedRecordingOpenBacking = true
+        activePipOwnerToken = token
+        _pipPlaybackGeneration.set(token)
+        savedRecordingPipActive = false
+        savedRecordingPipGeneration = 0L
+        savedRecordingPausedByBackgroundStop = false
+        return token
+    }
+
+    /** U02: Returns the currently active opaque saved-recording PiP owner token, or `0L` if inactive. */
+    fun currentSavedRecordingPipToken(): Long = activePipOwnerToken
+
+    /**
+     * U02: Backwards-compatible saved-recording session toggle returning the freshly allocated
+     * opaque PiP owner token when [active] is `true`, or `0L` when `false` (clearing active token).
+     */
+    fun setSavedRecordingPlaybackActive(active: Boolean): Long =
+        if (active) {
+            beginSavedRecordingSession()
+        } else {
+            savedRecordingOpen = false
+            0L
+        }
+
     fun advancePipPlaybackGeneration(): Long {
         savedRecordingPipActive = false
         savedRecordingPipGeneration = 0L
         savedRecordingPausedByBackgroundStop = false
-        return _pipPlaybackGeneration.incrementAndGet()
+        activeSinglePlayerPipToken = 0L
+        val token = nextPipOwnerToken.incrementAndGet()
+        _pipPlaybackGeneration.set(token)
+        activePipOwnerToken = if (savedRecordingOpenBacking) token else 0L
+        return token
     }
 
-    @Volatile var savedRecordingOpen: Boolean = false
+    var savedRecordingOpen: Boolean
+        get() = savedRecordingOpenBacking
         set(value) {
-            val changed = field != value
-            field = value
-            if (value || changed) {
-                advancePipPlaybackGeneration()
+            val changed = savedRecordingOpenBacking != value
+            if (value) {
+                beginSavedRecordingSession()
+            } else if (changed) {
+                savedRecordingOpenBacking = false
+                activePipOwnerToken = 0L
+                savedRecordingPipActive = false
+                savedRecordingPipGeneration = 0L
+                savedRecordingPausedByBackgroundStop = false
+                _pipPlaybackGeneration.set(nextPipOwnerToken.incrementAndGet())
             }
         }
 
@@ -196,6 +245,7 @@ internal class HostLifecycleCoordinator(
         savedRecordingPipActive = false
         savedRecordingPipGeneration = 0L
         savedRecordingPausedByBackgroundStop = false
+        activeSinglePlayerPipToken = 0L
         store.prefs.edit(commit = false) { putBoolean(StoreBootstrapCoordinator.PREF_DB_CLEAN_SHUTDOWN, false) }
         activeBgHandoffAttemptId = 0L
         val effectiveLang = store.localeHost.readEffectiveLanguageTag()
@@ -384,6 +434,12 @@ internal class HostLifecycleCoordinator(
                 !state.singlePlayer.isPaused &&
                 store.canEnterPictureInPicture()
             if (canKeepPip || canKeepBgAudio) {
+                if (canKeepPip) {
+                    activeSinglePlayerPipToken = pipPlaybackGeneration.takeIf { it != 0L }
+                        ?: nextPipOwnerToken.incrementAndGet().also { _pipPlaybackGeneration.set(it) }
+                } else {
+                    activeSinglePlayerPipToken = 0L
+                }
                 activeBgHandoffAttemptId = if (canKeepBgAudio) bgHandoffAttemptId else 0L
                 backgroundLiveAudioActive = canKeepBgAudio
                 pausedByBackgroundStop = false
@@ -412,8 +468,9 @@ internal class HostLifecycleCoordinator(
                     state.enabledModules.effectiveDvr &&
                     ParentalGate.allowsExternalHandoff(state.effectiveParentRules)
                 if (canKeepSavedRecordingPip) {
+                    val token = activePipOwnerToken.takeIf { it != 0L } ?: beginSavedRecordingSession()
                     savedRecordingPipActive = true
-                    savedRecordingPipGeneration = pipPlaybackGeneration
+                    savedRecordingPipGeneration = token
                     savedRecordingPausedByBackgroundStop = false
                 } else {
                     savedRecordingPipActive = false
@@ -543,16 +600,21 @@ internal class HostLifecycleCoordinator(
 
     /**
      * H40 / U02: Suspends slot 0 when iOS/iPadOS Picture-in-Picture closes or fails while the app is still
-     * backgrounded, unless live background audio is explicitly allowed. Guards against stale close events
-     * from an older playback generation so a newly started player or recording is never paused.
+     * backgrounded, unless live background audio is explicitly allowed.
+     *
+     * [generation] carries the opaque `pipOwnerToken` allocated by [beginSavedRecordingSession] /
+     * [currentSavedRecordingPipToken] (or `null` for legacy callers). Stale tokens from an older session
+     * or unrelated native slot open counters are ignored completely without pausing the active session
+     * or bumping [backgroundPipEndedRevision].
      */
     fun onPictureInPictureStoppedWhileBackgrounded(generation: Long? = null) {
         if (isHostForeground || backgroundLiveAudioActive) return
-        val currentGeneration = pipPlaybackGeneration
-        if (generation != null && generation != currentGeneration) return
         val state = store.uiStateHolder.value
         if (!state.singlePlayer.isSinglePlayerOpen) {
             if (!savedRecordingOpen) return
+            val expectedToken = activePipOwnerToken
+            if (expectedToken == 0L) return
+            if (generation != null && (generation == 0L || generation != expectedToken)) return
             val alreadyPaused = savedRecordingPausedByBackgroundStop
             savedRecordingPipActive = false
             savedRecordingPipGeneration = 0L
@@ -569,6 +631,11 @@ internal class HostLifecycleCoordinator(
             onSavedRecordingBackgroundPipEnded?.invoke()
             return
         }
+        if (generation != null) {
+            val activeSpToken = activeSinglePlayerPipToken.takeIf { it != 0L } ?: pipPlaybackGeneration
+            if (generation == 0L || generation != activeSpToken) return
+        }
+        activeSinglePlayerPipToken = 0L
         val canKeepBgAudio = !state.isTvDevice &&
             state.bgAudioEnabled &&
             SinglePlaybackCoordinator.permitsUnattendedAudio(state) &&
@@ -713,6 +780,9 @@ internal class HostLifecycleCoordinator(
         pausedByAfrResync = false
         pausedByBackgroundStop = false
         backgroundLiveAudioActive = false
+        savedRecordingOpenBacking = false
+        activePipOwnerToken = 0L
+        activeSinglePlayerPipToken = 0L
         savedRecordingPipActive = false
         savedRecordingPipGeneration = 0L
         savedRecordingPausedByBackgroundStop = false

@@ -425,12 +425,16 @@ internal class JellyfinAuthDelegate(
                     if (!stored) retired?.sessionIds?.forEach { ctx.setSessionRetired(it, false) }
                 }
                 ctx.updateActiveServerId(updated.serverId)
-                // P03: Migrate legacy URL-keyed outbox rows ONLY after verifying both serverId and userId match.
+                // P03: Migrate legacy URL-keyed outbox rows ONLY after verifying serverId + userId match.
+                // Unpinned legacy rows (blank providerServerId) are migrated ONLY when continuity with the
+                // previous verified serverId is proven (same serverId & userId across URL rotation).
                 val db = ctx.dbProvider?.invoke()
+                val provenSameVerifiedServer = prev.serverId.isNotBlank() &&
+                    prev.serverId.trim().equals(updated.serverId.trim(), ignoreCase = true)
                 if (db != null &&
                     sameUserSession &&
                     updated.serverId.isNotBlank() &&
-                    (prev.serverId.isBlank() || prev.serverId.trim().equals(updated.serverId.trim(), ignoreCase = true))
+                    (prev.serverId.isBlank() || provenSameVerifiedServer)
                 ) {
                     runSuspendCatching {
                         PlexOfflineOutboxSyncer.migrateJellyfinOutboxScope(
@@ -438,6 +442,7 @@ internal class JellyfinAuthDelegate(
                             previousServerUrl = prev.serverUrl,
                             serverId = updated.serverId,
                             userId = updated.userId,
+                            allowUnpinnedLegacy = provenSameVerifiedServer,
                         )
                     }
                 }

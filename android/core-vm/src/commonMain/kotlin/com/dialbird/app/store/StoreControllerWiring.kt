@@ -223,6 +223,7 @@ internal fun DialbirdStore.createUserSync(): UserSyncController = UserSyncContro
         applyStep { bootstrap.applySyncedModules() }
         applyStep { refreshPersonalizationHealth() }
         applyStep { refreshOutboxSyncStatus() }
+        applyStep { refreshUnifiedWorkCopyGroups() }
         if (failed) {
             storePlatform.recordSyncFeedbackEvent(false)
             error("Synced state could not be fully applied")
@@ -446,6 +447,8 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
                         sportsReplays = filteredReplays,
                         epgSearchResults = emptyList(),
                         ftsSearchChannelIds = null,
+                        outboxSyncStatus = OutboxSyncStatus(),
+                        unifiedWorkCopyGroups = emptyList(),
                         iptvVod = if (lockVod) {
                             IptvVodUiState()
                         } else {
@@ -504,6 +507,8 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
             }
             localMediaController.onProfileChanged(next.id)
             refreshPersonalizationHealth()
+            com.dialbird.app.data.config.runSuspendCatching { refreshOutboxSyncStatus() }
+            scheduleUnifiedWorkCopyGroupsRefresh()
             if (curSt.enabledModules.iptvLive) {
                 val rawAll = catalogProjection.catalogIndex.channels
                 if (rawAll.isNotEmpty()) {
@@ -580,6 +585,7 @@ internal fun DialbirdStore.createVodDownloadController(): VodDownloadController 
     onRawDownloadsRefreshed = { rows ->
         catalogProjection.rawVodDownloads = rows
         catalogProjection.hasLoadedVodDownloads = true
+        scheduleUnifiedWorkCopyGroupsRefresh()
     },
     iptvResumeRequestResolver = { entry ->
         val cached = vod.repo?.findCachedItemOrEpisode(
@@ -697,6 +703,7 @@ internal fun DialbirdStore.createDvr(): DvrController = DvrController(
         override fun onLocalTrashChanged() {
             uxPersonalization.refreshUnifiedContinueWatching()
             catalogProjection.scheduleTvHomeWatchNextSync(uiStateHolder.value.continueWatching)
+            scheduleUnifiedWorkCopyGroupsRefresh()
         }
         override fun recordProgressDeleted(profileId: String, itemKey: String, previousUpdatedAtMs: Long) =
             userSync.recordProgressDeleted(profileId, itemKey, previousUpdatedAtMs)
@@ -873,6 +880,7 @@ internal fun DialbirdStore.createPlexController(): PlexController = PlexControll
     },
     onAccountReplaced = { vodDownloadController.cancelPlexSmartSync() },
     resolveOfflineDownload = { vodDownloadController.playableOfflineDownload(it) },
+    onFlushJellyfinOutbox = { jellyfin.flushOfflineProgress() },
 )
 
 

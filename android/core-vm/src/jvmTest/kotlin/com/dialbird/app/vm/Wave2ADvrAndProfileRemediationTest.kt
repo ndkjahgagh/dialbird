@@ -281,6 +281,7 @@ class Wave2ADvrAndProfileRemediationTest {
                     paddedEndEpochSec = endSec + 7200,
                     submittedAtEpochMs = nowMs,
                     status = DispatcharrPendingBookingEntity.STATUS_CHECKING,
+                    destinationBindingKey = DispatcharrDvrClient.computeDestinationBindingKey("https://a.example.com"),
                 ),
             )
             recordingsJson.set(

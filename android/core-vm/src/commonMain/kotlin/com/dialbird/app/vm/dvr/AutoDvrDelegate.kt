@@ -598,50 +598,88 @@ internal class AutoDvrDelegate(
 
     /**
      * D07: Applies a guide-shift retime decision to a rule-owned scheduled recording (guarded by
-     * `status='Scheduled' AND userOverridden=0`) and reschedules its platform alarm/task.
+     * `status='Scheduled' AND userOverridden=0`) through ID-based [com.dialbird.app.vm.core.DvrPlatform.retimeAutoDvrRecording]
+     * without re-entering [com.dialbird.app.vm.core.DvrPlatform.scheduleAutoDvrRecording] (which would
+     * conflict with the recording's own existing channel slot).
      */
     private suspend fun applyRetimeDecision(decision: AutoDvrReconcileDecision.Retime) {
-        val updatedRecording = ctx.db.runInWriteTransaction {
-            val existing = ctx.db.recordingDao().find(decision.recordingId) ?: return@runInWriteTransaction null
-            if (existing.status != Recording.SCHEDULED || existing.userOverridden) {
-                return@runInWriteTransaction null
-            }
-            if (decision.newStartMs != existing.startMs) {
-                ctx.db.recordingDao().deleteDismissedAtSlot(existing.channelId, decision.newStartMs)
-                val slotOccupant = ctx.db.recordingDao().findBySlot(existing.channelId, decision.newStartMs)
-                if (slotOccupant != null && slotOccupant.id != existing.id) {
-                    return@runInWriteTransaction null
-                }
-            }
-            val updatedRows = ctx.db.recordingDao().updateScheduledWindow(
-                id = decision.recordingId,
-                startTimeMs = decision.newStartMs,
-                endTimeMs = decision.newEndMs,
-                title = decision.newTitle,
+        if (decision.newEndMs <= decision.newStartMs || decision.newEndMs <= ctx.nowMs()) return
+        val preCheck = ctx.db.recordingDao().find(decision.recordingId) ?: return
+        if (preCheck.status != Recording.SCHEDULED || preCheck.userOverridden) return
+
+        val handledByPlatform = runSuspendCatching {
+            ctx.platform.retimeAutoDvrRecording(
+                recordingId = decision.recordingId,
+                newStartMs = decision.newStartMs,
+                newEndMs = decision.newEndMs,
+                newTitle = decision.newTitle,
                 programUid = decision.programUid,
             )
-            if (updatedRows > 0) ctx.db.recordingDao().find(decision.recordingId) else null
+        }.getOrDefault(false)
+
+        val updatedRecording = if (handledByPlatform) {
+            val afterPlatform = ctx.db.recordingDao().find(decision.recordingId)
+            if (afterPlatform != null &&
+                afterPlatform.startMs == decision.newStartMs &&
+                afterPlatform.endMs == decision.newEndMs &&
+                afterPlatform.title == decision.newTitle &&
+                afterPlatform.programUid == decision.programUid
+            ) {
+                afterPlatform
+            } else {
+                persistRetimedWindowInDb(decision)
+            }
+        } else {
+            // Headless stub / default DvrPlatform returning false: update Room cleanly without
+            // calling scheduleAutoDvrRecording (which would reject the row as a duplicate/overlap).
+            persistRetimedWindowInDb(decision)
         } ?: return
 
         val windowChanged = decision.newStartMs != decision.oldStartMs || decision.newEndMs != decision.oldEndMs
         if (!windowChanged) return
-        val customRescheduler = rescheduleRetimedRecording
-        if (customRescheduler != null) {
-            customRescheduler(updatedRecording)
-        } else {
-            val rawStartMs = (updatedRecording.startMs + updatedRecording.prePaddingMinutes * 60_000L)
-                .coerceAtMost(updatedRecording.endMs)
-            val rawEndMs = (updatedRecording.endMs - updatedRecording.postPaddingMinutes * 60_000L)
-                .coerceAtLeast(rawStartMs)
-            runSuspendCatching {
-                ctx.platform.scheduleAutoDvrRecording(
-                    updatedRecording.copy(startMs = rawStartMs, endMs = rawEndMs),
-                    updatedRecording.prePaddingMinutes,
-                    updatedRecording.postPaddingMinutes,
-                    emptyList(),
-                )
+        if (!handledByPlatform) {
+            rescheduleRetimedRecording?.invoke(updatedRecording)
+        }
+    }
+
+    private suspend fun persistRetimedWindowInDb(
+        decision: AutoDvrReconcileDecision.Retime,
+    ): Recording? = ctx.db.runInWriteTransaction {
+        val existing = ctx.db.recordingDao().find(decision.recordingId) ?: return@runInWriteTransaction null
+        if (existing.status != Recording.SCHEDULED || existing.userOverridden) {
+            return@runInWriteTransaction null
+        }
+        if (existing.startMs == decision.newStartMs &&
+            existing.endMs == decision.newEndMs &&
+            existing.title == decision.newTitle &&
+            existing.programUid == decision.programUid
+        ) {
+            return@runInWriteTransaction existing
+        }
+        val otherPending = ctx.db.recordingDao().pending().filter { it.id != existing.id }
+        if (otherPending.any {
+                it.channelId == existing.channelId &&
+                    it.startMs < decision.newEndMs &&
+                    decision.newStartMs < it.endMs
+            }
+        ) {
+            return@runInWriteTransaction null
+        }
+        if (decision.newStartMs != existing.startMs) {
+            ctx.db.recordingDao().deleteDismissedAtSlot(existing.channelId, decision.newStartMs)
+            val slotOccupant = ctx.db.recordingDao().findBySlot(existing.channelId, decision.newStartMs)
+            if (slotOccupant != null && slotOccupant.id != existing.id) {
+                return@runInWriteTransaction null
             }
         }
+        val updatedRows = ctx.db.recordingDao().updateScheduledWindow(
+            id = decision.recordingId,
+            startTimeMs = decision.newStartMs,
+            endTimeMs = decision.newEndMs,
+            title = decision.newTitle,
+            programUid = decision.programUid,
+        )
+        if (updatedRows > 0) ctx.db.recordingDao().find(decision.recordingId) else null
     }
 
     private fun buildRuleExplanations(

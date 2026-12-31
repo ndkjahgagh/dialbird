@@ -2246,6 +2246,8 @@ class DialbirdAppleContainer(
             keepLiveAudioAlive = keepLiveAudioAlive,
             keepPictureInPicture = keepPictureInPicture,
         )
+    fun beginSavedRecordingPipSession(): Long = store.beginSavedRecordingPipSession()
+    fun currentSavedRecordingPipToken(): Long = store.currentSavedRecordingPipToken()
     fun onPictureInPictureStoppedWhileBackgrounded() = store.onPictureInPictureStoppedWhileBackgrounded()
 
     fun onPictureInPictureStoppedWhileBackgrounded(generation: Long?) =
@@ -2352,6 +2354,9 @@ class DialbirdAppleContainer(
 
     fun buildRedactedPlaybackDetailsText(): String =
         store.buildRedactedPlaybackDetailsText()
+
+    fun onChannelLogoLoadFailed(channelId: String, sourceId: String = "") =
+        store.onChannelLogoLoadFailed(channelId, sourceId)
 
     // Personalization Health & Offline Outbox Resolution (S01 / S03 / S04 / P03)
     fun repairPersonalizationStore(

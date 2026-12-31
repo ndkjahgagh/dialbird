@@ -31,6 +31,7 @@ import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.SerializationException
 import okio.IOException
 
 /**
@@ -182,12 +183,8 @@ internal class JellyfinLiveTuner(
                     closePartialIds(opened)
                     ensureWanted(opened)
                     val stillClosing = collectActiveSameAccountReleases(opened, releasedPairs, leftoverJob)
-                    val capacityError = isTunerCapacityError(firstFailure)
-                    val authError = isAuthOrClientNotFoundError(firstFailure)
-                    if ((stillClosing.isNotEmpty() || hadActiveReleaseBeforeAttempt1) &&
-                        firstFailure is IOException &&
-                        !authError
-                    ) {
+                    val capacityError = isPositiveTunerCapacityError(firstFailure)
+                    if (capacityError && (stillClosing.isNotEmpty() || hadActiveReleaseBeforeAttempt1)) {
                         if (stillClosing.isNotEmpty()) {
                             setWaiting(opened, true)
                             onRecoveryAction?.invoke(
@@ -220,9 +217,11 @@ internal class JellyfinLiveTuner(
                             if (retryFailure is CancellationException) throw retryFailure
                             closePartialIds(opened)
                             ensureWanted(opened)
-                            if (isAuthOrClientNotFoundError(retryFailure)) throw retryFailure
                             if (retryFailure is JellyfinTunerBusyException) throw retryFailure
-                            throw JellyfinTunerBusyException(STATUS_ALL_TUNERS_BUSY, retryFailure)
+                            if (isPositiveTunerCapacityError(retryFailure)) {
+                                throw JellyfinTunerBusyException(STATUS_ALL_TUNERS_BUSY, retryFailure)
+                            }
+                            throw retryFailure
                         }
                     } else if (capacityError) {
                         throw JellyfinTunerBusyException(STATUS_ALL_TUNERS_BUSY, firstFailure)
@@ -476,22 +475,83 @@ internal class JellyfinLiveTuner(
         const val START_LIMIT_MS = 15_000L
         const val LEFTOVER_LIFETIME_MS = 86_400_000L
         private val PLAYING = setOf(SlotPlaybackStatus.BUFFERING, SlotPlaybackStatus.READY)
-        private val CAPACITY_ERROR_TOKENS = listOf(
+        private val NON_CAPACITY_ERROR_TOKENS = listOf(
+            "http 400",
+            "(400)",
+            "http 401",
+            "(401)",
+            "http 403",
+            "(403)",
+            "http 404",
+            "(404)",
+            "unauthorized",
+            "forbidden",
+            "malformed",
+            "serialization",
+            "unexpected json",
+            "invalid json",
+            "json",
+            "parse error",
+            "failed to parse",
+            "blank url",
+            "empty url",
+            "missing url",
+            "blank stream",
+            "empty stream url",
+            "no stream url",
+            "protocol error",
+            "unexpected eof",
+        )
+        private val POSITIVE_CAPACITY_TOKENS = listOf(
             "quota",
-            "tuner",
-            "busy",
-            "capacity",
-            "exhaust",
-            "limit",
-            "no available",
-            "too many",
-            "in use",
+            "all tuners",
+            "all jellyfin live tv tuners",
+            "all live tv tuners",
+            "tuners are busy",
+            "tuners busy",
+            "tuner busy",
+            "tuner limit",
+            "tuner quota",
+            "tuner exhausted",
+            "tuner capacity",
+            "tuner unavailable",
+            "tuner in use",
+            "no available tuner",
+            "no free tuner",
+            "no tuner available",
+            "live stream limit",
+            "max streams",
+            "maximum streams",
+            "maximum number of streams",
+            "stream limit",
+            "simultaneous stream",
+            "too many streams",
+            "too many active streams",
+            "too many concurrent streams",
+            "capacity exceeded",
+            "capacity exhausted",
+            "capacity reached",
+            "no available stream",
+            "limit reached",
+        )
+        private val CAPACITY_HTTP_STATUS_TOKENS = listOf(
+            "http 409",
+            "(409)",
             "http 429",
             "(429)",
             "http 503",
             "(503)",
-            "http 500",
-            "(500)",
+        )
+        private val CAPACITY_HTTP_QUALIFIERS = listOf(
+            "tuner",
+            "stream",
+            "quota",
+            "limit",
+            "capacity",
+            "busy",
+            "exhaust",
+            "in use",
+            "too many",
         )
 
         internal fun sameAccount(a: JellyfinConfig, b: JellyfinConfig): Boolean =
@@ -520,13 +580,35 @@ internal class JellyfinLiveTuner(
             return false
         }
 
-        internal fun isTunerCapacityError(failure: Throwable): Boolean {
+        /**
+         * T03: Returns `true` ONLY for positive tuner-quota / capacity exhaustion signals.
+         * Never classifies parse/serialization, malformed responses, blank URLs, HTTP 400/401/403/404,
+         * or generic HTTP 500/503 errors as busy tuners.
+         */
+        internal fun isPositiveTunerCapacityError(failure: Throwable): Boolean {
+            if (failure is JellyfinTunerBusyException) return true
             var cur: Throwable? = failure
             var depth = 0
             while (cur != null && depth < 6) {
+                if (cur is SerializationException || cur is IllegalArgumentException) return false
+                val msg = cur.message.orEmpty().lowercase()
+                if (NON_CAPACITY_ERROR_TOKENS.any { token -> token in msg }) {
+                    return false
+                }
+                cur = cur.cause
+                depth++
+            }
+            cur = failure
+            depth = 0
+            while (cur != null && depth < 6) {
                 if (cur is JellyfinTunerBusyException) return true
                 val msg = cur.message.orEmpty().lowercase()
-                if (CAPACITY_ERROR_TOKENS.any { token -> token in msg }) {
+                if (POSITIVE_CAPACITY_TOKENS.any { token -> token in msg }) {
+                    return true
+                }
+                if (CAPACITY_HTTP_STATUS_TOKENS.any { status -> status in msg } &&
+                    CAPACITY_HTTP_QUALIFIERS.any { qualifier -> qualifier in msg }
+                ) {
                     return true
                 }
                 cur = cur.cause
@@ -534,5 +616,8 @@ internal class JellyfinLiveTuner(
             }
             return false
         }
+
+        internal fun isTunerCapacityError(failure: Throwable): Boolean =
+            isPositiveTunerCapacityError(failure)
     }
 }

@@ -3,6 +3,8 @@ package com.dialbird.app.vm.ux
 import com.dialbird.app.ContinueWatchingSource
 import com.dialbird.app.MainUiState
 import com.dialbird.app.UnifiedContinueWatchingItem
+import com.dialbird.app.data.config.EnabledAppModules
+import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.db.LocalMediaAssetEntity
@@ -12,6 +14,7 @@ import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.WorkCopyGroupingDao
 import com.dialbird.app.data.db.WorkCopyGroupingOverrideEntity
 import com.dialbird.app.localmedia.LocalMediaEditionWithDetails
+import com.dialbird.app.localmedia.decodeExternalIdsJson
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.vm.OfflineDownloadPolicy
@@ -138,13 +141,32 @@ object WorkCopyGroupingService {
             if (cleanVal.isEmpty()) continue
             when (k.trim().lowercase()) {
                 "imdb", "imdb_id", "imdbid" -> {
-                    if (IMDB_VALUE_RE.matches(cleanVal)) out["imdb"] = cleanVal
+                    val matched = if (IMDB_VALUE_RE.matches(cleanVal)) {
+                        cleanVal
+                    } else {
+                        IMDB_GUID_RE.find(cleanVal)?.groupValues?.get(1)?.lowercase()
+                    }
+                    if (!matched.isNullOrEmpty()) out["imdb"] = matched
                 }
                 "tmdb", "tmdb_id", "tmdbid" -> {
-                    if (NUMERIC_OR_TYPED_ID_RE.matches(cleanVal)) out["tmdb"] = cleanVal
+                    val matched = if (NUMERIC_OR_TYPED_ID_RE.matches(cleanVal)) {
+                        cleanVal
+                    } else {
+                        TMDB_GUID_RE.find(cleanVal)?.let { m ->
+                            val kind = m.groupValues[1].lowercase()
+                            val num = m.groupValues[2]
+                            if (kind.isNotEmpty()) "$kind:$num" else num
+                        }
+                    }
+                    if (!matched.isNullOrEmpty()) out["tmdb"] = matched
                 }
                 "tvdb", "tvdb_id", "tvdbid" -> {
-                    if (NUMERIC_OR_TYPED_ID_RE.matches(cleanVal)) out["tvdb"] = cleanVal
+                    val matched = if (NUMERIC_OR_TYPED_ID_RE.matches(cleanVal)) {
+                        cleanVal
+                    } else {
+                        TVDB_GUID_RE.find(cleanVal)?.groupValues?.get(1)
+                    }
+                    if (!matched.isNullOrEmpty()) out["tvdb"] = matched
                 }
             }
         }
@@ -306,7 +328,8 @@ object WorkCopyGroupingService {
                 val bucket = buckets[i]
                 val normExt = normalizeReliableExternalIds(copy.externalIds)
                 for ((ns, idVal) in normExt) {
-                    val key = bucket to "$ns:$idVal"
+                    val matchVal = if (ns == "tmdb" || ns == "tvdb") idVal.substringAfter(':') else idVal
+                    val key = bucket to "$ns:$matchVal"
                     val existing = extIdIndex[key]
                     if (existing == null) {
                         extIdIndex[key] = i
@@ -474,7 +497,8 @@ object WorkCopyGroupingService {
         if (px != null) {
             return when (px.type.trim().lowercase()) {
                 "episode" -> "episode:${px.parentIndex ?: 0}x${px.index ?: 0}"
-                "show", "season" -> "series:${px.type.trim().lowercase()}"
+                "show" -> "series:show"
+                "season" -> "series:season"
                 else -> "work"
             }
         }
@@ -482,7 +506,8 @@ object WorkCopyGroupingService {
         if (jf != null) {
             return when (jf.type.trim().lowercase()) {
                 "episode" -> "episode:${jf.seasonNumber ?: 0}x${jf.episodeNumber ?: 0}"
-                "series", "season" -> "series:${jf.type.trim().lowercase()}"
+                "series" -> "series:show"
+                "season" -> "series:season"
                 else -> "work"
             }
         }
@@ -681,12 +706,44 @@ object WorkCopyGroupingService {
 }
 
 /**
+ * Owner-identity snapshot for discarding in-flight or stale Work Copy Chooser projections
+ * whenever the active profile, parental rules, enabled modules, or provider session changes (G02).
+ */
+data class WorkCopyProjectionOwner(
+    val profileId: String,
+    val parentRules: ParentRules,
+    val enabledModules: EnabledAppModules,
+    val plexSessionRevision: Int,
+    val plexAccountScope: String?,
+    val plexActiveHomeUserUuid: String,
+    val plexHomeSessionLocked: Boolean,
+    val jellyfinSessionRevision: Int,
+    val jellyfinServerId: String,
+    val jellyfinServerUrl: String,
+    val jellyfinUserId: String,
+)
+
+/**
  * Fail-closed Unified Continue Watching projection across IPTV VOD, Offline Downloads,
  * DVR Recordings, Replays, Catch-Up, Plex, Jellyfin, and Local Media (G02).
  */
 internal class UnifiedContinueWatchingProjector(
     private val ctx: UxSharedContext,
 ) {
+    fun captureProjectionOwner(state: MainUiState = ctx.ui.value): WorkCopyProjectionOwner =
+        WorkCopyProjectionOwner(
+            profileId = state.activeProfile.id,
+            parentRules = state.effectiveParentRules,
+            enabledModules = state.enabledModules,
+            plexSessionRevision = state.plex.sessionRevision,
+            plexAccountScope = state.plex.accountScope,
+            plexActiveHomeUserUuid = state.plex.activeHomeUserUuid,
+            plexHomeSessionLocked = state.plex.homeSessionLocked,
+            jellyfinSessionRevision = state.jellyfin.sessionRevision,
+            jellyfinServerId = state.jellyfin.serverId,
+            jellyfinServerUrl = state.jellyfin.serverUrl,
+            jellyfinUserId = state.jellyfin.userId,
+        )
     fun computeUnifiedContinueWatching(state: MainUiState = ctx.ui.value): List<UnifiedContinueWatchingItem> {
         val threshold = state.watchedThresholdPercent.coerceIn(75, 98)
         val out = ArrayList<UnifiedContinueWatchingItem>()
@@ -867,11 +924,17 @@ internal class UnifiedContinueWatchingProjector(
         state: MainUiState = ctx.ui.value,
         localEditions: List<LocalMediaEditionWithDetails> = emptyList(),
     ): List<WorkCopyOption> {
+        if (state.isProfileSelectionRequired) return emptyList()
         val activeProfileId = state.activeProfile.id
         val replaysLocked = state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays
         val unifiedItems = computeUnifiedContinueWatching(state)
+        val effectiveLocalEditions = when {
+            localEditions.isNotEmpty() -> localEditions
+            state.enabledModules.localMedia -> state.localMedia.editions
+            else -> emptyList()
+        }
         val downloadsById = state.vodDownloads.associateBy { it.downloadId }
-        val out = ArrayList<WorkCopyOption>(unifiedItems.size + localEditions.size)
+        val out = ArrayList<WorkCopyOption>(unifiedItems.size + effectiveLocalEditions.size)
 
         for (item in unifiedItems) {
             when (item.source) {
@@ -918,12 +981,15 @@ internal class UnifiedContinueWatchingProjector(
                 ContinueWatchingSource.JELLYFIN -> {
                     val jf = item.jellyfinItem ?: continue
                     val jfOnline = state.jellyfin.isConfigured && state.jellyfin.serverUrl.isNotBlank()
+                    val jfExtIds = WorkCopyGroupingService.normalizeReliableExternalIds(jf.providerIds)
+                    val jfGroupKey = jfExtIds.entries.firstOrNull()?.let { "${it.key}:${it.value}" } ?: item.key
+                    val jfServerKey = state.jellyfin.serverId.ifBlank { state.jellyfin.serverUrl }
                     out.add(
                         WorkCopyOption(
                             copyKey = item.key,
-                            workGroupKey = item.key,
+                            workGroupKey = jfGroupKey,
                             sourceKind = WorkCopySourceKind.JELLYFIN,
-                            accountScope = "jellyfin:${state.jellyfin.serverUrl}:${state.jellyfin.userId}",
+                            accountScope = "jellyfin:$jfServerKey:${state.jellyfin.userId}",
                             itemId = jf.id,
                             mediaSourceId = jf.primaryMediaSourceId,
                             title = item.title,
@@ -934,6 +1000,7 @@ internal class UnifiedContinueWatchingProjector(
                             exclusionReason = if (!jfOnline) "Jellyfin server unavailable" else "",
                             timelineVerifiedCompatible = true,
                             lastVerifiedEpochMs = item.updatedAtEpochMs,
+                            externalIds = jfExtIds,
                             underlyingItem = item,
                             posterUrl = item.posterUrl,
                             profileId = activeProfileId,
@@ -945,7 +1012,7 @@ internal class UnifiedContinueWatchingProjector(
                     val dl = downloadsById[dlId] ?: continue
                     val accountScope = when (dl.sourceId) {
                         "plex" -> "plex:${dl.plexServerMachineId}:${dl.plexUserUuid}"
-                        "jellyfin" -> "jellyfin:${state.jellyfin.serverUrl}:${state.jellyfin.userId}"
+                        "jellyfin" -> "jellyfin:${state.jellyfin.serverId.ifBlank { state.jellyfin.serverUrl }}:${state.jellyfin.userId}"
                         else -> "${dl.sourceId}:${dl.profileId}"
                     }
                     out.add(
@@ -1018,11 +1085,19 @@ internal class UnifiedContinueWatchingProjector(
             }
         }
 
-        if (!replaysLocked && (state.enabledModules.localMedia || localEditions.isNotEmpty())) {
+        // G02: Project ALL available Local Media editions (including zero-progress signed-out local files)
+        // while strictly isolating per-profile resume positions and pre-projection parental rules.
+        if (!replaysLocked && (state.enabledModules.localMedia || effectiveLocalEditions.isNotEmpty())) {
             val threshold = state.watchedThresholdPercent.coerceIn(75, 98)
-            for (ed in localEditions) {
-                val prog = ed.progress
-                if (prog != null && prog.profileId != activeProfileId) continue
+            for (ed in effectiveLocalEditions) {
+                if (state.effectiveParentRules.restricted &&
+                    !ParentalGate.allowsVodCategory(ed.edition.title, state.effectiveParentRules)
+                ) {
+                    continue
+                }
+                // Scope progress strictly to activeProfileId so another profile's resume never leaks
+                // and signed-out / first-play editions with zero progress remain immediately discoverable.
+                val prog = ed.progress?.takeIf { it.profileId == activeProfileId }
                 if (prog != null && prog.completed) continue
                 val posMs = prog?.confirmedPartPositionMs ?: 0L
                 val durMs = ed.edition.durationMs.takeIf { it > 0L } ?: (prog?.durationMs ?: 0L)
@@ -1042,11 +1117,18 @@ internal class UnifiedContinueWatchingProjector(
                     !isEdAvailable -> "Local file unavailable"
                     else -> ""
                 }
+                val rawLocalExtIds = ed.externalIds.ifEmpty {
+                    decodeExternalIdsJson(ed.edition.externalIdsJson)
+                }
+                val localExtIds = WorkCopyGroupingService.normalizeReliableExternalIds(rawLocalExtIds)
                 val copyKey = "local:${ed.edition.editionId}"
+                val workGroupKey = ed.edition.workGroupKey.ifBlank {
+                    localExtIds.entries.firstOrNull()?.let { "${it.key}:${it.value}" } ?: copyKey
+                }
                 out.add(
                     WorkCopyOption(
                         copyKey = copyKey,
-                        workGroupKey = ed.edition.workGroupKey.ifBlank { copyKey },
+                        workGroupKey = workGroupKey,
                         sourceKind = WorkCopySourceKind.LOCAL_FILE,
                         accountScope = "local:${ed.root.deviceId}:${ed.root.rootId}",
                         itemId = ed.edition.editionId,
@@ -1059,6 +1141,7 @@ internal class UnifiedContinueWatchingProjector(
                         exclusionReason = exclusionReason,
                         timelineVerifiedCompatible = ed.edition.matchConfidence != LocalMediaEditionEntity.CONFIDENCE_AMBIGUOUS,
                         lastVerifiedEpochMs = prog?.updatedAtEpochMs ?: ed.edition.updatedAtEpochMs,
+                        externalIds = localExtIds,
                         profileId = activeProfileId,
                         hasCaptions = ed.tracks.any { it.parseStatus == "OK" },
                     ),
@@ -1131,6 +1214,12 @@ internal class UnifiedContinueWatchingProjector(
      */
     fun openUnifiedContinueWatchingCopy(copy: WorkCopyOption, startOver: Boolean = false): Boolean {
         if (copy.available == WorkCopyAvailability.RESTRICTED || copy.available == WorkCopyAvailability.UNAVAILABLE) {
+            return false
+        }
+        val state = ctx.ui.value
+        if (state.isProfileSelectionRequired ||
+            (copy.profileId.isNotBlank() && copy.profileId != state.activeProfile.id)
+        ) {
             return false
         }
         if (copy.sourceKind == WorkCopySourceKind.LOCAL_FILE) {

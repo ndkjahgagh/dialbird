@@ -1,9 +1,12 @@
 package com.dialbird.app.vm.plex
 
 import com.dialbird.app.ActivePlaybackTarget
+import com.dialbird.app.OutboxSyncStatus
+import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.plex.PlexClient
@@ -20,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.concurrent.Volatile
 
 /**
  * Handles Plex real-time `/:/timeline` heartbeats (strictly off-Main for Keystore/Room/network I/O),
@@ -29,7 +33,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal class PlexTimelineAndOutboxDelegate(
     private val ctx: PlexControllerContext,
     private val router: PlexEndpointRouter,
+    private val onFlushJellyfin: (suspend () -> Unit)? = null,
 ) {
+    /** S04: Optional Jellyfin outbox flush callback dispatched when resolving/retrying `jellyfin:*` rows. */
+    @Volatile var onFlushJellyfinOutbox: (suspend () -> Unit)? = onFlushJellyfin
     private var heartbeatJob: Job? = null
     private var debouncedOutboxFlushJob: Job? = null
     // A slow network operation holds plexReportMutex. Local shutdown checkpoints must
@@ -533,47 +540,141 @@ internal class PlexTimelineAndOutboxDelegate(
         if (shutdown) checkpointedSession = sessionIdentifier else scheduleDebouncedOutboxFlush()
     }
 
-    suspend fun getOutboxConflicts(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
-        withContext(ctx.ioDispatcher) {
-            PlexOfflineOutboxSyncer.getConflicts(ctx.db, serverMachineId)
+    internal data class ScopedOutboxScope(
+        val profileId: String,
+        val serverMachineIds: List<String>,
+        val authorizedUsersByServer: Map<String, Set<String>>,
+    ) {
+        fun authorizes(entry: PlexOfflineProgressOutboxEntity): Boolean {
+            if (profileId.isEmpty() || entry.profileId.trim() != profileId) return false
+            val serverKey = entry.serverMachineId.trim()
+            if (serverKey.isEmpty() || serverKey !in serverMachineIds) return false
+            val allowedUsers = authorizedUsersByServer[serverKey] ?: return false
+            if (allowedUsers.isEmpty()) return false
+            val entryUser = entry.plexUserUuid.trim()
+            return allowedUsers.any { it.equals(entryUser, ignoreCase = true) }
         }
+    }
 
-    suspend fun getOutboxBlocked(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
-        withContext(ctx.ioDispatcher) {
-            val targetServer = serverMachineId?.trim()?.takeIf { it.isNotEmpty() }
-                ?: runCatching { ctx.secretStore.getPlexConfig() }.getOrNull()?.let { ctx.serverMachineId(it) }
-                    ?.takeIf { it.isNotEmpty() }
-            if (targetServer != null) {
-                PlexOfflineOutboxSyncer.getBlocked(ctx.db, targetServer)
-            } else {
-                PlexOfflineOutboxSyncer.getActionable(ctx.db, null)
-                    .filter { it.syncState == PlexOfflineProgressOutboxEntity.SYNC_STATE_BLOCKED }
+    private fun currentScopedOutboxScope(jellyfinConfig: JellyfinConfig? = null): ScopedOutboxScope {
+        val state = ctx.ui.value
+        if (state.isProfileSelectionRequired) {
+            return ScopedOutboxScope("", emptyList(), emptyMap())
+        }
+        val storedPlex = runCatching { ctx.secretStore.getPlexConfig() }.getOrNull()
+        val plexCfg = storedPlex?.takeIf { it.isConfigured }
+        val plexLocked = if (plexCfg != null) ctx.isPlexSessionLocked(plexCfg, state) else state.plex.homeSessionLocked
+        val fallbackPlexServerId = if (state.plex.isConfigured) {
+            state.plex.serverMachineId.trim().ifBlank { ctx.activeEndpoint?.machineIdentifier?.trim().orEmpty() }
+        } else {
+            ""
+        }
+        val fallbackPlexUser = if (state.plex.isConfigured) state.plex.activeHomeUserUuid.trim() else ""
+        val jfUi = state.jellyfin
+        return buildScopedOutboxScope(
+            profileId = state.activeProfile.id,
+            plexConfig = plexCfg,
+            jellyfinConfig = jellyfinConfig,
+            plexEnabled = state.enabledModules.plex,
+            jellyfinEnabled = state.enabledModules.jellyfin,
+            plexLocked = plexLocked,
+            fallbackPlexServerId = fallbackPlexServerId,
+            fallbackPlexUserUuid = fallbackPlexUser,
+            fallbackJellyfinServerUrl = if (jfUi.isConfigured) jfUi.serverUrl else "",
+            fallbackJellyfinServerId = if (jfUi.isConfigured) jfUi.serverId else "",
+            fallbackJellyfinUserId = if (jfUi.isConfigured) jfUi.userId else "",
+        )
+    }
+
+    private fun dispatchFlushForEntry(entry: PlexOfflineProgressOutboxEntity) {
+        if (isJellyfinOutboxEntry(entry)) {
+            val jfFlush = onFlushJellyfinOutbox
+            if (jfFlush != null) {
+                ctx.scope.launch {
+                    runSuspendCatching { jfFlush() }
+                }
+            }
+        } else {
+            scheduleDebouncedOutboxFlush()
+        }
+    }
+
+    /** S04: Computes and publishes profile- and account-scoped outbox status across Plex and Jellyfin. */
+    suspend fun refreshOutboxSyncStatus(jellyfinConfig: JellyfinConfig? = null): OutboxSyncStatus {
+        val startProfileId = ctx.ui.value.activeProfile.id
+        val status = withContext(ctx.ioDispatcher) {
+            val scope = currentScopedOutboxScope(jellyfinConfig)
+            queryScopedOutboxStatus(ctx.db, scope)
+        }
+        withContext(ctx.mainImmediate) {
+            ctx.ui.update { cur ->
+                if (cur.activeProfile.id != startProfileId || cur.outboxSyncStatus == status) {
+                    cur
+                } else {
+                    cur.copy(outboxSyncStatus = status)
+                }
             }
         }
+        return status
+    }
+
+    suspend fun getOutboxConflicts(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
+        getOutboxActionable(serverMachineId)
+            .filter { it.syncState == PlexOfflineProgressOutboxEntity.SYNC_STATE_CONFLICT }
+
+    suspend fun getOutboxBlocked(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
+        getOutboxActionable(serverMachineId)
+            .filter { it.syncState == PlexOfflineProgressOutboxEntity.SYNC_STATE_BLOCKED }
 
     suspend fun getOutboxActionable(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
         withContext(ctx.ioDispatcher) {
-            PlexOfflineOutboxSyncer.getActionable(ctx.db, serverMachineId)
+            val scope = currentScopedOutboxScope()
+            if (scope.serverMachineIds.isEmpty()) return@withContext emptyList()
+            val cleanFilter = serverMachineId?.trim()?.takeIf { it.isNotEmpty() }
+            val targetServers = if (cleanFilter == null) {
+                scope.serverMachineIds
+            } else {
+                scope.serverMachineIds.filter { it == cleanFilter }
+            }
+            if (targetServers.isEmpty()) return@withContext emptyList()
+            PlexOfflineOutboxSyncer.getActionableForProfileAndServers(
+                db = ctx.db,
+                profileId = scope.profileId,
+                serverMachineIds = targetServers,
+                allowedUsersByServer = scope.authorizedUsersByServer,
+            )
         }
 
-    suspend fun resolveOutboxConflictUseLocal(entry: PlexOfflineProgressOutboxEntity): Boolean =
-        withContext(ctx.ioDispatcher) {
-            val resolved = PlexOfflineOutboxSyncer.resolveConflictUseLocal(ctx.db, entry, ctx.clock())
-            if (resolved) scheduleDebouncedOutboxFlush()
-            resolved
-        }
+    suspend fun resolveOutboxConflictUseLocal(
+        entry: PlexOfflineProgressOutboxEntity,
+        jellyfinConfig: JellyfinConfig? = null,
+    ): Boolean = withContext(ctx.ioDispatcher) {
+        val scope = currentScopedOutboxScope(jellyfinConfig)
+        if (!scope.authorizes(entry)) return@withContext false
+        val resolved = PlexOfflineOutboxSyncer.resolveConflictUseLocal(ctx.db, entry, ctx.clock())
+        if (resolved) dispatchFlushForEntry(entry)
+        resolved
+    }
 
-    suspend fun resolveOutboxConflictUseServer(entry: PlexOfflineProgressOutboxEntity): Boolean =
-        withContext(ctx.ioDispatcher) {
-            PlexOfflineOutboxSyncer.resolveConflictUseServer(ctx.db, entry, ctx.clock())
-        }
+    suspend fun resolveOutboxConflictUseServer(
+        entry: PlexOfflineProgressOutboxEntity,
+        jellyfinConfig: JellyfinConfig? = null,
+    ): Boolean = withContext(ctx.ioDispatcher) {
+        val scope = currentScopedOutboxScope(jellyfinConfig)
+        if (!scope.authorizes(entry)) return@withContext false
+        PlexOfflineOutboxSyncer.resolveConflictUseServer(ctx.db, entry, ctx.clock())
+    }
 
-    suspend fun retryBlockedOutboxEntry(entry: PlexOfflineProgressOutboxEntity): Boolean =
-        withContext(ctx.ioDispatcher) {
-            val retried = PlexOfflineOutboxSyncer.retryBlocked(ctx.db, entry, ctx.clock())
-            if (retried) scheduleDebouncedOutboxFlush()
-            retried
-        }
+    suspend fun retryBlockedOutboxEntry(
+        entry: PlexOfflineProgressOutboxEntity,
+        jellyfinConfig: JellyfinConfig? = null,
+    ): Boolean = withContext(ctx.ioDispatcher) {
+        val scope = currentScopedOutboxScope(jellyfinConfig)
+        if (!scope.authorizes(entry)) return@withContext false
+        val retried = PlexOfflineOutboxSyncer.retryBlocked(ctx.db, entry, ctx.clock())
+        if (retried) dispatchFlushForEntry(entry)
+        retried
+    }
 
     private fun scheduleDebouncedOutboxFlush() {
         val st = ctx.ui.value
@@ -836,5 +937,134 @@ internal class PlexTimelineAndOutboxDelegate(
         private const val SHUTDOWN_STOP_TIMEOUT_MS = 2_500L
         private const val OUTBOX_FLUSH_DEBOUNCE_MS = 5_000L
         private const val MAX_SCROBBLED_KEYS = 64
+
+        internal fun isJellyfinOutboxEntry(entry: PlexOfflineProgressOutboxEntity): Boolean =
+            entry.serverMachineId.trim().startsWith("jellyfin:", ignoreCase = true)
+
+        private fun resolveAuthorizedPlexUsers(
+            plexConfig: PlexConfig?,
+            fallbackActiveHomeUserUuid: String,
+        ): Set<String> {
+            if (plexConfig != null && plexConfig.isConfigured) {
+                if (plexConfig.homeSessionLocked) return emptySet()
+                val activeUser = plexConfig.activeHomeUserUuid.trim()
+                    .ifBlank { fallbackActiveHomeUserUuid.trim() }
+                if (activeUser.isNotEmpty()) return setOf(activeUser)
+                if (!plexConfig.hasTrackedHomeUsers) return setOf("")
+                return plexConfig.ownerUserUuid.trim()
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { setOf(it) }
+                    ?: emptySet()
+            }
+            val fallbackUser = fallbackActiveHomeUserUuid.trim()
+            return if (fallbackUser.isNotEmpty()) setOf(fallbackUser) else setOf("")
+        }
+
+        internal fun buildScopedOutboxScope(
+            profileId: String,
+            plexConfig: PlexConfig?,
+            jellyfinConfig: JellyfinConfig?,
+            plexEnabled: Boolean = true,
+            jellyfinEnabled: Boolean = true,
+            plexLocked: Boolean = plexConfig?.homeSessionLocked == true,
+            fallbackPlexServerId: String = "",
+            fallbackPlexUserUuid: String = "",
+            fallbackJellyfinServerUrl: String = "",
+            fallbackJellyfinServerId: String = "",
+            fallbackJellyfinUserId: String = "",
+        ): ScopedOutboxScope {
+            val cleanProfile = profileId.trim()
+            if (cleanProfile.isEmpty()) {
+                return ScopedOutboxScope("", emptyList(), emptyMap())
+            }
+            val servers = LinkedHashSet<String>()
+            val usersByServer = LinkedHashMap<String, Set<String>>()
+
+            val plexConfigured = plexConfig?.isConfigured == true || fallbackPlexServerId.trim().isNotEmpty()
+            if (plexEnabled && plexConfigured && !plexLocked) {
+                val plexServerId = plexConfig?.serverMachineId?.trim().orEmpty()
+                    .ifBlank { fallbackPlexServerId.trim() }
+                if (plexServerId.isNotEmpty()) {
+                    val allowedUsers = resolveAuthorizedPlexUsers(plexConfig, fallbackPlexUserUuid)
+                    if (allowedUsers.isNotEmpty()) {
+                        servers.add(plexServerId)
+                        usersByServer[plexServerId] = allowedUsers
+                    }
+                }
+            }
+
+            val jfConfigured = jellyfinConfig?.isConfigured == true ||
+                (fallbackJellyfinServerUrl.trim().isNotEmpty() && fallbackJellyfinUserId.trim().isNotEmpty())
+            if (jellyfinEnabled && jfConfigured) {
+                val jfUrl = jellyfinConfig?.serverUrl?.trim().orEmpty()
+                    .ifBlank { fallbackJellyfinServerUrl.trim() }
+                val jfServerId = jellyfinConfig?.serverId?.trim().orEmpty()
+                    .ifBlank { fallbackJellyfinServerId.trim() }
+                val jfUserId = jellyfinConfig?.userId?.trim().orEmpty()
+                    .ifBlank { fallbackJellyfinUserId.trim() }
+                val jfScopeId = PlexOfflineOutboxSyncer.jellyfinServerId(jfUrl, jfServerId)
+                if (jfScopeId.isNotEmpty() && jfUserId.isNotEmpty()) {
+                    servers.add(jfScopeId)
+                    usersByServer[jfScopeId] = setOf(jfUserId)
+                }
+            }
+
+            return ScopedOutboxScope(
+                profileId = cleanProfile,
+                serverMachineIds = servers.toList(),
+                authorizedUsersByServer = usersByServer,
+            )
+        }
+
+        private suspend fun queryScopedOutboxStatus(
+            db: DialbirdDatabase,
+            scope: ScopedOutboxScope,
+        ): OutboxSyncStatus {
+            if (scope.serverMachineIds.isEmpty()) return OutboxSyncStatus()
+            val actionable = PlexOfflineOutboxSyncer.getActionableForProfileAndServers(
+                db = db,
+                profileId = scope.profileId,
+                serverMachineIds = scope.serverMachineIds,
+                allowedUsersByServer = scope.authorizedUsersByServer,
+            )
+            val pendingCount = actionable.count {
+                it.syncState == PlexOfflineProgressOutboxEntity.SYNC_STATE_PENDING ||
+                    it.syncState == PlexOfflineProgressOutboxEntity.SYNC_STATE_TIMELINE_SENT
+            }
+            val conflicts = actionable.filter { it.syncState == PlexOfflineProgressOutboxEntity.SYNC_STATE_CONFLICT }
+            val blocked = actionable.filter { it.syncState == PlexOfflineProgressOutboxEntity.SYNC_STATE_BLOCKED }
+            return OutboxSyncStatus(
+                pendingCount = pendingCount,
+                conflictCount = conflicts.size,
+                blockedCount = blocked.size,
+                conflicts = conflicts,
+                blocked = blocked,
+            )
+        }
+
+        /**
+         * S04: Computes profile- and account-scoped [OutboxSyncStatus] across BOTH configured Plex
+         * and Jellyfin providers using [PlexOfflineOutboxSyncer.getActionableForProfileAndServers].
+         * Guarantees zero cross-profile, cross-server, or cross-user leakage.
+         */
+        suspend fun computeScopedOutboxStatus(
+            db: DialbirdDatabase,
+            profileId: String,
+            plexConfig: PlexConfig?,
+            jellyfinConfig: JellyfinConfig?,
+            plexEnabled: Boolean = true,
+            jellyfinEnabled: Boolean = true,
+            plexLocked: Boolean = plexConfig?.homeSessionLocked == true,
+        ): OutboxSyncStatus {
+            val scope = buildScopedOutboxScope(
+                profileId = profileId,
+                plexConfig = plexConfig,
+                jellyfinConfig = jellyfinConfig,
+                plexEnabled = plexEnabled,
+                jellyfinEnabled = jellyfinEnabled,
+                plexLocked = plexLocked,
+            )
+            return queryScopedOutboxStatus(db, scope)
+        }
     }
 }
