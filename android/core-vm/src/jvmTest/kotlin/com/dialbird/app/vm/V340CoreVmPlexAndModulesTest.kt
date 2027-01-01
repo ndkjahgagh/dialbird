@@ -1067,7 +1067,19 @@ class V340CoreVmPlexAndModulesTest {
             assertNotNull(db.vodDownloadDao().getById(dlId))
 
             // Once outbox row is marked synced, auto-prune deletes DB row and local file!
-            db.plexOfflineProgressOutboxDao().markSyncedIfRevisionMatches("default", "u-admin", "srv-machine-1", "555", 1_000L, 2_000L)
+            val queuedRev = db.plexOfflineProgressOutboxDao()
+                .getByKey("default", "u-admin", "srv-machine-1", "555")
+                ?.queueRevision
+                ?: 0L
+            db.plexOfflineProgressOutboxDao().markSyncedIfRevisionMatches(
+                profileId = "default",
+                plexUserUuid = "u-admin",
+                serverMachineId = "srv-machine-1",
+                ratingKey = "555",
+                expectedUpdatedAtEpochMs = 1_000L,
+                expectedQueueRevision = queuedRev,
+                syncedAtEpochMs = 2_000L,
+            )
             assertEquals(1, controller.pruneWatchedPlexDownloadsIfSynced(profileId = "default", watchedRatingKeys = setOf("555")))
             assertFalse(File(savedDl.localPath).exists())
             assertNull(db.vodDownloadDao().getById(dlId))

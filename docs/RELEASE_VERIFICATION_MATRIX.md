@@ -161,16 +161,16 @@ Verified automatically in `android/core-vm/src/jvmTest/kotlin/com/dialbird/app/E
 | **EPG Single-Airing Correction** | 5,000 channels × 2 sources × 100 pinned follows | Zero transient blanking (`summaryCacheSnapshotForTest()` retains all 5,000 warm entries immediately on `epgRevision` bump; UI never emits a blank/shrunk map); single corrected airing updates accurately while 4,999 unaffected channels remain differentially identical; profile switch & parental rule change still clear cache immediately. |
 | **Shared NAS Deleted-Recording Progress Cleanup** | 1,000–1,100 cross-profile `playback_progress` rows across 2 profiles; `M ∈ {1, 50, 500}` confirmed-deleted shared recording IDs | **Zero** `getAllAcrossProfiles()` full-table scans; total `playback_progress` SQL queries scale as `O(ceil(M / 450))` (`<= 4` for `M = 1`, `<= 4` for `M = 50`, `<= 6` for `M = 500`); all `2 × M` deleted progress rows removed while surviving rows remain intact. |
 
-### 5.3 Per-Release Scorecard Recording Template
+### 5.3 Per-Release Scorecard Recording Template (Illustrative Snippet)
 
-Copy the structure below into `docs/verification/scorecards/<appVersion>-build<versionCode>.json`, populate **all 7 distinct environments** and **all 5 distinct release demonstrations** with observed hardware/CI measurements (marking unavailable physical hardware honestly as `unavailable_env` with `passed: false` and explicit `limitations`), and validate against [release-verification-schema.json](verification/release-verification-schema.json) using `python android/scripts/verify_release_scorecard.py --scorecard <path>`:
+Copy the structure below into `docs/verification/scorecards/<appVersion>-build<versionCode>.json`, populate **all 7 distinct environments**, **all 5 distinct release demonstrations**, and **all 12 required automated modules** (`core-model`, `core-player-api`, `core-data`, `core-vm`, `shared-ui`, `dvr-agent`, `app-desktop`, `app`, `androidTest`, `apple-iphone`, `apple-ipad`, `apple-tvos`) with observed hardware/CI measurements (marking unavailable physical hardware honestly as `unavailable_env` with `passed: false` and explicit non-blank `limitations`/`notes`), replace `<sha256-from-manifest.json>`, and validate against [release-verification-schema.json](verification/release-verification-schema.json) with `jsonschema` installed using `python android/scripts/verify_release_scorecard.py --scorecard <path>` (add `--require-all-passed` for release sign-off). *Note: this single-environment / single-demo snippet is illustrative and will intentionally fail validation until expanded to all 7 environments, 5 demonstrations, and real values.*
 
 ```json
 {
   "schemaVersion": "1.0.0",
   "release": {
-    "appVersion": "3.9.1",
-    "versionCode": 394,
+    "appVersion": "3.11.0",
+    "versionCode": 396,
     "commitSha": "0000000000000000000000000000000000000000",
     "generatedAtUtc": "2026-12-30T20:00:00Z",
     "mediaFixtureVersion": "2026.12.30-g04-v1",

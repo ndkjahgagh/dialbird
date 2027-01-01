@@ -84,7 +84,11 @@ class M3uChannelStorage(
     }
 
     /** Protect the stable ID and any installed ID retained across a signed URL rotation. */
-    internal fun preserveFilteredIds(channel: ChannelEntity, candidates: MutableSet<String>?) {
+    internal fun preserveFilteredIds(
+        channel: ChannelEntity,
+        candidates: MutableSet<String>?,
+        filteredInstalledIds: MutableSet<String>? = null,
+    ) {
         val (key, parsedUrl) = identityAndParsed(channel.streamRef, channel.tvgId, channel.title, channel.rawGroup)
         val stable = stableId(channel, key, parsedUrl)
         val request = digest(channel.streamRef)
@@ -96,6 +100,7 @@ class M3uChannelStorage(
         val old = installedId(channel, key, request) ?: channel.channelId.takeIf { it in unreadableIds }
             ?: uniqueMetadataId(channel) ?: return
         candidates?.remove(old)
+        filteredInstalledIds?.add(old)
         // A filtered sibling must also count when deciding whether a move is unique.
         noteMove(old, stable)
         // When a moved feed disappears behind Smart, the next refresh cannot infer

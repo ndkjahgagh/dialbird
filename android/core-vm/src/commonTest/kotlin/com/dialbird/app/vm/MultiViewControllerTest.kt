@@ -602,6 +602,59 @@ class MultiViewControllerTest {
     }
 
     @Test
+    fun failedPinnedStandbysAdvanceThroughOriginalChainThenOneAutomaticPeer() = runTest(dispatcher) {
+        val e = recoveryEnv()
+        e.host.playable += setOf("d", "auto")
+        val third = channel("d", "fourth").copy(canonicalKey = "lin:news", secondaryNetworkKey = "news", visibility = "standby")
+        val automatic = channel("auto", "last").copy(canonicalKey = "lin:news", secondaryNetworkKey = "news", visibility = "standby")
+        e.ui.update { state ->
+            val sources = state.sources + source("fourth") + source("last")
+            state.copy(
+                sources = sources,
+                multiViewBudget = state.multiViewBudget.copy(accountBySource = sources.associate { it.id to it.id }),
+                channelPrefs = mapOf(
+                    "a" to ChannelPrefEntity("a").withBackupChain(listOf("b", "c", "d")),
+                    "b" to ChannelPrefEntity("b", backupChannelId = "a"),
+                ),
+                allEnabledChannels = state.allEnabledChannels.map {
+                    if (it.channelId == "c") it.copy(canonicalKey = "lin:news") else it
+                } + automatic + third,
+            )
+        }
+        for (expected in listOf("b", "c", "d", "auto")) {
+            e.failSecondTile()
+            assertEquals(expected, e.ui.value.multiView.tileChannels[1].channelId)
+            assertEquals(0, e.ui.value.multiView.audioPlayingTileIndex)
+        }
+        e.failSecondTile()
+        assertEquals(listOf("b", "c", "d", "auto"), e.host.liveRequests)
+        assertEquals("offline", e.ui.value.multiView.tileErrors[1])
+        assertEquals(1L, e.tiles.slots.getValue(0).prepGen)
+    }
+
+    @Test
+    fun standbyUsesFirstEligibleSavedChoiceBeforeSourcePriority() = runTest(dispatcher) {
+        for (hiddenFirst in listOf(false, true)) {
+            val e = recoveryEnv()
+            e.ui.update { state -> state.copy(
+                channelPrefs = mapOf(
+                    "a" to ChannelPrefEntity("a").withBackupChain(listOf("missing", "c", "b")),
+                    "c" to ChannelPrefEntity("c", hidden = hiddenFirst),
+                ),
+                sources = state.sources.map { if (it.id == "third") it.copy(priority = 99) else it },
+                allEnabledChannels = state.allEnabledChannels.map {
+                    if (it.channelId == "c") it.copy(canonicalKey = "lin:news") else it
+                },
+            ) }
+            e.failSecondTile()
+            val expected = if (hiddenFirst) "b" else "c"
+            assertEquals(listOf(expected), e.host.liveRequests)
+            assertEquals(expected, e.ui.value.multiView.tileChannels[1].channelId)
+            e.c.onCleared()
+        }
+    }
+
+    @Test
     fun recoveryHonorsPinnedBackupAndRejectsConflictingGuideCountries() = runTest(dispatcher) {
         val pinnedElsewhere = recoveryEnv()
         pinnedElsewhere.ui.update { it.copy(channelPrefs = mapOf("a" to ChannelPrefEntity("a", backupChannelId = "c"))) }

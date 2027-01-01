@@ -83,6 +83,19 @@ internal fun NetworkDiagnosticsSettingsCard(
     ) {
         ProviderDiagnosticsPanel(state, viewModel)
         SettingToggleRow(
+            title = stringResource(Res.string.perf_title),
+            subtitle = stringResource(Res.string.perf_explanation),
+            checked = com.dialbird.app.ui.PerformanceDisplay.enabled,
+            onCheckedChange = { com.dialbird.app.ui.PerformanceDisplay.enabled = it },
+        )
+        if (com.dialbird.app.ui.PerformanceDisplay.enabled) {
+            com.dialbird.app.ui.SessionPerformanceOverlay(state.allEnabledChannels.size, Modifier.fillMaxWidth())
+            DialbirdActionPill(
+                label = stringResource(Res.string.common_clear),
+                onClick = { com.dialbird.app.player.SessionPerformance.local.clear() },
+            )
+        }
+        SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.DnsOverHttps],
             modifier = Modifier.settingTargetAnchor(SettingTarget.DnsOverHttps),
             title = stringResource(Res.string.settings_doh_title),

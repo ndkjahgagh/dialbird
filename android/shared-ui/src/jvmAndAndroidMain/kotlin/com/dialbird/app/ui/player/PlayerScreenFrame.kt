@@ -145,11 +145,15 @@ internal fun PlayerProgressPollerLeaf(
                 progressState.positionMs = safePos
                 progressState.durationMs = viewModel.playerTitleDuration(slotHandle.durationMs()?.takeIf { it > 0L } ?: 0L)
                 val seekableRange = if (sp.isLiveStream) {
-                    slotHandle.seekableRangeMs()?.takeIf { it.startMs >= 0L && it.endMs >= it.startMs }
+                    slotHandle.seekableRangeMs()?.takeIf { it.isValid }
                 } else {
                     null
                 }
-                val confirmedPos = slotHandle.confirmedPositionMs()?.takeIf { it >= 0L }
+                val confirmedPos = if (sp.isLiveStream) {
+                    slotHandle.confirmedPositionMs()?.takeIf { it >= 0L }
+                } else {
+                    null
+                }
                 progressState.liveSeekableRangeMs = seekableRange
                 progressState.confirmedPositionMs = confirmedPos
                 val rawBehindMs = if (sp.isLiveStream && (liveTimeshiftSec > 0 || sp.isPaused)) {
@@ -175,6 +179,27 @@ internal fun PlayerProgressPollerLeaf(
                     if (skippedSeg != null) {
                         onAutoSkipSegment(skippedSeg.type)
                     }
+                }
+            } else if (slotHandle != null && sp.isLiveStream) {
+                // T04: Keep live seekable range and confirmed clock fresh even when currentPositionMs() is null.
+                val seekableRange = slotHandle.seekableRangeMs()?.takeIf { it.isValid }
+                val confirmedPos = slotHandle.confirmedPositionMs()?.takeIf { it >= 0L }
+                progressState.liveSeekableRangeMs = seekableRange
+                progressState.confirmedPositionMs = confirmedPos
+                val rawBehindMs = if (liveTimeshiftSec > 0 || sp.isPaused) {
+                    viewModel.playback.getLiveBehindOffsetMs()
+                } else {
+                    0L
+                }
+                progressState.liveBehindMs = if (liveTimeshiftSec > 0) {
+                    resolveLiveTimelineWindowMs(
+                        liveTimeshiftSec = liveTimeshiftSec,
+                        liveSeekableRangeMs = seekableRange,
+                        confirmedPositionMs = confirmedPos,
+                        fallbackLiveBehindMs = rawBehindMs,
+                    ).behindLiveMs
+                } else {
+                    rawBehindMs
                 }
             }
             delay(500L)

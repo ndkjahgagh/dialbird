@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -88,17 +89,25 @@ def offer(archive, version):
             if source.read(script) != (ANDROID / script).read_bytes():
                 raise ValueError(f"Build script differs: {script}")
         for name, pin in COMPONENTS.items():
-            with ZipFile(io.BytesIO(source.read(f"sources/{name}.zip"))) as tree:
-                revision = pin["revision"]
-                if tree.comment.decode("ascii") != revision:
-                    raise ValueError(f"Wrong revision for {name}")
-                for path in pin.get("submodules", {}):
-                    if not any(f.filename.startswith(path + "/") and f.file_size > 0 for f in tree.infolist()):
-                        raise ValueError(f"Missing submodule {path} for {name}")
-                if not any(file.endswith((".c", ".cpp", ".sh", ".py", ".kt")) for file in tree.namelist()):
-                    raise ValueError(f"No source files for {name}")
+            with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as spool:
+                with source.open(f"sources/{name}.zip") as member:
+                    shutil.copyfileobj(member, spool, length=1024 * 1024)
+                spool.seek(0)
+                with ZipFile(spool) as tree:
+                    revision = pin["revision"]
+                    if tree.comment.decode("ascii") != revision:
+                        raise ValueError(f"Wrong revision for {name}")
+                    for path in pin.get("submodules", {}):
+                        if not any(f.filename.startswith(path + "/") and f.file_size > 0 for f in tree.infolist()):
+                            raise ValueError(f"Missing submodule {path} for {name}")
+                    if not any(file.endswith((".c", ".cpp", ".sh", ".py", ".kt")) for file in tree.namelist()):
+                        raise ValueError(f"No source files for {name}")
     url = f"{INVENTORY['release_channel_url']}/download/v{version}/{filename}"
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    checksum = hashlib.sha256()
+    with archive.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(block)
+    digest = checksum.hexdigest()
     return ((LICENSES / OFFER).read_text(encoding="utf-8").rstrip()
             + f"\n\nCorresponding source for this build\n{url}\nSHA-256 {digest}\n").encode("utf-8")
 

@@ -42,6 +42,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.ViewCompat
 import androidx.core.view.doOnPreDraw
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -156,12 +157,23 @@ actual fun PlatformDialogWindowEffect(
         val bars = WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars()
         if (windowFocused) {
             DisposableEffect(window, controller) {
-                // The first focused layout can restore visible bars without changing
-                // ownership. Reassert after that draw, once per focus transfer. Do
-                // not respond to subsequent visibility or keyboard changes.
                 val decor = window.decorView
-                val confirm = Runnable {
-                    if (decor.isAttachedToWindow && decor.hasWindowFocus()) controller.hide(bars)
+                // A previous dialog's show animation can finish after a hidden frame.
+                // For the first 1.8 s, retry only a full bar restore. A status-only reveal
+                // and later playback updates must leave the user's controls alone.
+                val confirm = object : Runnable {
+                    private var delayMs = 120L
+                    override fun run() {
+                        if (!decor.isAttachedToWindow) return
+                        if (decor.hasWindowFocus()) {
+                            val insets = ViewCompat.getRootWindowInsets(decor)
+                            if (delayMs == 120L || insets?.isVisible(bars) == true) controller.hide(bars)
+                        }
+                        if (delayMs <= 960L) {
+                            decor.postDelayed(this, delayMs)
+                            delayMs *= 2
+                        }
+                    }
                 }
                 val firstDraw = decor.doOnPreDraw { it.postOnAnimation(confirm) }
                 decor.postInvalidateOnAnimation()

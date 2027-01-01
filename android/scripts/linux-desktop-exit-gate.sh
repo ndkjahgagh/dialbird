@@ -24,7 +24,13 @@ public class NativeExitGate {
         core.addListener(new RunListener() {
             @Override public void testAssumptionFailure(Failure failure) {
                 System.out.println("Skipped " + failure.getTestHeader() + ": " + failure.getMessage());
-                if (failure.getDescription().getClassName().endsWith("." + NATIVE_SUITE)) nativeSkips[0]++;
+                recordSkip(failure.getDescription());
+            }
+            @Override public void testIgnored(Description test) {
+                recordSkip(test);
+            }
+            private void recordSkip(Description test) {
+                if (test.getClassName() != null && test.getClassName().endsWith("." + NATIVE_SUITE)) nativeSkips[0]++;
             }
         });
         Result result = core.run(tests);

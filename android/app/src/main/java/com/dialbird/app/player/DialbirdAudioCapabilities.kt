@@ -79,7 +79,16 @@ object DialbirdAudioCapabilities {
         val verifyAudioTrackProbe: Boolean,
     )
 
-    private val directAudioProbeCache = ConcurrentHashMap<DirectAudioProbeKey, DirectAudioProbeResult>()
+    // A route change replaces the whole cache. Delayed reads can only populate their original route.
+    private class RouteProbes {
+        val results = ConcurrentHashMap<DirectAudioProbeKey, DirectAudioProbeResult>()
+        val pending = ConcurrentHashMap.newKeySet<DirectAudioProbeKey>()
+    }
+
+    @Volatile private var directAudioProbeCache = RouteProbes()
+
+    private fun AudioAttributes.probeKey(verify: Boolean) =
+        DirectAudioProbeKey(usage, contentType, flags, verify)
 
     internal val mediaMovieAudioAttributes: AudioAttributes = AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)
@@ -96,21 +105,26 @@ object DialbirdAudioCapabilities {
     }
 
     fun invalidateDirectAudioProbeCache() {
-        directAudioProbeCache.clear()
+        directAudioProbeCache = RouteProbes()
     }
 
     fun prewarmDirectAudioCapabilitiesAsync(
         context: Context,
         audioAttributes: AudioAttributes = mediaMovieAudioAttributes,
     ) {
+        val route = directAudioProbeCache
+        val key = audioAttributes.probeKey(true)
+        if (route.results.containsKey(key) || !route.pending.add(key)) return
         val appCtx = context.applicationContext
         prewarmScope.launch {
-            runCatching {
-                probeDirectAudioCapabilities(
-                    context = appCtx,
-                    audioAttributes = audioAttributes,
-                    verifyAudioTrackProbe = true,
-                )
+            try {
+                if (route === directAudioProbeCache) {
+                    probeDirectAudioCapabilities(appCtx, audioAttributes)
+                }
+            } catch (_: RuntimeException) {
+                // A disappearing route can interrupt a probe. Leave it uncached for the next request.
+            } finally {
+                route.pending.remove(key)
             }
         }
     }
@@ -238,6 +252,7 @@ object DialbirdAudioCapabilities {
         bluetoothAudioActiveOverride: Boolean? = null,
     ): DirectAudioProbeResult {
         val appCtx = context.applicationContext
+        val route = directAudioProbeCache
         val btActive = bluetoothAudioActiveOverride ?: isBluetoothAudioOutputActive(appCtx, audioAttributes)
         // Pie has no direct-playback query. Media3 can still report HDMI encodings separately.
         if (Build.VERSION.SDK_INT < 29 || btActive) {
@@ -247,22 +262,25 @@ object DialbirdAudioCapabilities {
                 bluetoothAudioActive = btActive,
             )
         }
-        val cacheKey = DirectAudioProbeKey(
-            usage = audioAttributes.usage,
-            contentType = audioAttributes.contentType,
-            flags = audioAttributes.flags,
-            verifyAudioTrackProbe = verifyAudioTrackProbe,
-        )
-        directAudioProbeCache[cacheKey]?.let { return it }
-        // M207: Never run synchronous AudioTrack create/release verification probes on the Main thread.
-        // Return the fast non-blocking profile query immediately and warm the verified cache off-Main.
-        val deferAudioTrackVerify = verifyAudioTrackProbe && isMainThreadChecker()
-        if (deferAudioTrackVerify) {
-            prewarmDirectAudioCapabilitiesAsync(appCtx, audioAttributes)
-            val fastKey = cacheKey.copy(verifyAudioTrackProbe = false)
-            directAudioProbeCache[fastKey]?.let { return it }
+        val key = audioAttributes.probeKey(verifyAudioTrackProbe)
+        route.results[key]?.let { return it }
+        // A verified probe creates AudioTracks. Main never enters this lock or waits for verification.
+        if (verifyAudioTrackProbe && !isMainThreadChecker()) {
+            return synchronized(route) {
+                route.results[key] ?: queryDirectAudio(appCtx, audioAttributes, true).also { route.results[key] = it }
+            }
         }
-        val effectiveVerify = verifyAudioTrackProbe && !deferAudioTrackVerify
+        if (verifyAudioTrackProbe) prewarmDirectAudioCapabilitiesAsync(appCtx, audioAttributes)
+        val fastKey = audioAttributes.probeKey(false)
+        return route.results.getOrPut(fastKey) { queryDirectAudio(appCtx, audioAttributes, false) }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun queryDirectAudio(
+        appCtx: Context,
+        audioAttributes: AudioAttributes,
+        effectiveVerify: Boolean,
+    ): DirectAudioProbeResult {
         val androidAttrs = audioAttributes.audioAttributesV21.audioAttributes
         val encodings = LinkedHashSet<Int>()
         var maxChannels = 2
@@ -311,8 +329,6 @@ object DialbirdAudioCapabilities {
             maxChannelCount = maxChannels.coerceAtLeast(2),
             bluetoothAudioActive = false,
         )
-        val storeKey = if (deferAudioTrackVerify) cacheKey.copy(verifyAudioTrackProbe = false) else cacheKey
-        directAudioProbeCache[storeKey] = result
         return result
     }
 

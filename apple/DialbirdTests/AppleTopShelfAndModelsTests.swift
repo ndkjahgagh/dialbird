@@ -49,6 +49,11 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
         }
         XCTAssertEqual(TopShelfSportsStore.load(from: defaults, now: 2_000)?.liveGames, [game])
         XCTAssertEqual(TopShelfSportsStore.load(from: defaults, now: 2_500)?.liveGames, [])
+        // A policy or screen refresh with a stale game must keep its original successful poll timestamp.
+        TopShelfSportsStore.sync(sportsEnabled: true, parentalRestricted: false, games: [game], suiteName: suite, now: 1_600)
+        XCTAssertEqual(TopShelfSportsStore.load(from: defaults, now: 2_600)?.liveGames, [])
+        TopShelfSportsStore.sync(sportsEnabled: true, parentalRestricted: false, games: [game], suiteName: suite, now: 2_600)
+        XCTAssertEqual(TopShelfSportsStore.load(from: defaults, now: 2_601)?.liveGames, [game])
     }
 
     func testFailedOrEmptyGroupDiscoveryRequiresExplicitImportAllForASavedFilter() {

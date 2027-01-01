@@ -1708,12 +1708,18 @@ class AppleVodDownloadPlatformHost(
  * [AppleLocalMediaDelegateAdapter] dispatches every call on [Dispatchers.IO] and streams
  * directory entries in bounded chunks with cooperative coroutine cancellation.
  */
+interface AppleLocalMediaDirectoryCursor {
+    /** null means incomplete traversal. Only an empty batch signals a successful end. */
+    fun readBatch(limit: Int): List<LocalMediaFsEntry>?
+    fun close()
+}
+
 interface AppleLocalMediaDelegate {
     val deviceId: String
     val supportsFolderPicker: Boolean
     val supportsSingleFilePicker: Boolean
     fun probeRoot(platformAccessRef: String, scope: LocalRootScope): LocalRootProbeResult
-    fun enumerateDirectoryEntries(platformAccessRef: String): List<LocalMediaFsEntry>
+    fun openDirectory(platformAccessRef: String): AppleLocalMediaDirectoryCursor?
     fun inspectSingleFile(platformAccessRef: String): LocalMediaFsEntry?
     fun computeLightweightFingerprint(
         platformAccessRef: String,
@@ -1724,7 +1730,7 @@ interface AppleLocalMediaDelegate {
     fun resolvePlayableUri(rootAccessRef: String, asset: LocalMediaAssetEntity): String?
 }
 
-private class AppleLocalMediaDelegateAdapter(
+internal class AppleLocalMediaDelegateAdapter(
     private val delegate: AppleLocalMediaDelegate,
 ) : LocalMediaPlatform {
     override val supportsFolderPicker: Boolean get() = delegate.supportsFolderPicker
@@ -1745,13 +1751,22 @@ private class AppleLocalMediaDelegateAdapter(
             batchSize: Int,
             onBatch: suspend (List<LocalMediaFsEntry>) -> Unit,
         ) {
-            val entries = withContext(Dispatchers.IO) {
-                delegate.enumerateDirectoryEntries(platformAccessRef)
-            }
-            val safeBatchSize = batchSize.coerceAtLeast(1)
-            for (chunk in entries.chunked(safeBatchSize)) {
-                currentCoroutineContext().ensureActive()
-                onBatch(chunk)
+            withContext(Dispatchers.IO) {
+                val cursor = delegate.openDirectory(platformAccessRef)
+                    ?: error("Local media directory is unavailable")
+                try {
+                    val limit = batchSize.coerceIn(1, 1024)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val batch = cursor.readBatch(limit)
+                            ?: error("Local media directory traversal was interrupted")
+                        currentCoroutineContext().ensureActive()
+                        if (batch.isEmpty()) break
+                        onBatch(batch)
+                    }
+                } finally {
+                    cursor.close()
+                }
             }
         }
 
@@ -1972,6 +1987,11 @@ class DialbirdAppleContainer(
     val uiState: StateFlow<MainUiState> get() = store.uiState
     fun homeChannels(state: MainUiState, recentLimit: Int): AppleHomeChannels =
         AppleModelBuilders.homeChannels(state, recentLimit, store.visiblePositions(state.visibleChannels))
+
+    fun sideGuideChannels(state: MainUiState, activeChannelId: String, limit: Int): List<ChannelEntity> {
+        val index = if (activeChannelId.isBlank()) -1 else store.visiblePositions(state.visibleChannels)[activeChannelId] ?: -1
+        return AppleModelBuilders.sideGuideWindow(state, index, limit)
+    }
 
     fun shelfChannels(state: MainUiState, limit: Int): AppleTopShelfChannels =
         AppleModelBuilders.shelfChannels(state, limit, store.visiblePositions(state.visibleChannels))
@@ -2290,6 +2310,11 @@ class DialbirdAppleContainer(
         localMediaPlatformHolder.setDelegate(platform)
     }
 
+    @Throws(Exception::class)
+    suspend fun localMediaAccessRefs(): List<String> = withContext(Dispatchers.IO) {
+        db.localMediaDao().getAllRoots().map { it.platformAccessRef }
+    }
+
     fun setLocalMediaDelegate(delegate: AppleLocalMediaDelegate) {
         localMediaPlatformHolder.setDelegate(AppleLocalMediaDelegateAdapter(delegate))
     }
@@ -2367,6 +2392,18 @@ class DialbirdAppleContainer(
         watchlist = watchlist,
         followed = followed,
         keepRecoverableBase = keepRecoverableBase,
+    )
+
+    fun repairPersonalizationPerStore(
+        repairWatchlist: Boolean,
+        keepWatchlistBase: Boolean,
+        repairFollowed: Boolean,
+        keepFollowedBase: Boolean,
+    ): PersonalizationHealthState = store.repairPersonalizationPerStore(
+        repairWatchlist = repairWatchlist,
+        keepWatchlistBase = keepWatchlistBase,
+        repairFollowed = repairFollowed,
+        keepFollowedBase = keepFollowedBase,
     )
 
     @Throws(Exception::class)

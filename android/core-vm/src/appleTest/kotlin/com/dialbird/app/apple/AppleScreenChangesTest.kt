@@ -8,6 +8,23 @@ import kotlin.test.assertTrue
 
 class AppleScreenChangesTest {
     @Test
+    fun playbackClockDoesNotBuildHiddenProjections() {
+        val state = MainUiState()
+        repeat(500) { tick ->
+            val next = state.copy(singlePlayer = state.singlePlayer.copy(confirmedPositionMs = tick.toLong()))
+            val diff = AppleScreenChanges(state, next)
+            assertFalse(diff.catalogProjection || diff.syncProjection || diff.settingsProjection)
+            assertFalse(diff.plexProjection || diff.jellyfinProjection || diff.localMediaProjection)
+        }
+        assertTrue(AppleScreenChanges(state, state.copy(catalogRevision = 1L)).catalogProjection)
+        assertTrue(AppleScreenChanges(state, state.copy(simpleTvMode = !state.simpleTvMode)).settingsProjection)
+        assertTrue(AppleScreenChanges(state, state.copy(lastScoresRefreshEpochSec = 20.0)).shelfSports)
+        assertFalse(AppleScreenChanges(state, state.copy(selectedLeague = "new")).shelfSports)
+        assertFalse(AppleScreenChanges(state, state.copy(epgRevision = 1)).sideGuide)
+        assertTrue(AppleScreenChanges(state, state.copy(unhealthyChannelIds = setOf("A"))).sideGuide)
+    }
+
+    @Test
     fun transportOffersTheEpisodePickerOnlyForQueuesWithAlternatives() {
         val state = MainUiState()
         fun hasChoices(vararg episodes: ActiveSeriesEpisodeOption) = AppleModelBuilders.hasEpisodeChoices(

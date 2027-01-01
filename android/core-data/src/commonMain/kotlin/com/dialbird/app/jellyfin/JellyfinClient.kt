@@ -245,7 +245,7 @@ class JellyfinClient(
                                 permits.withPermit {
                                     executeJsonAsync(
                                         "GET",
-                                        "$base/Shows/NextUp?UserId=$queryUid&ParentId=$encParent&Limit=20&Fields=Overview,Genres,ChildCount,ProviderIds&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                        "$base/Shows/NextUp?UserId=$queryUid&ParentId=$encParent&Limit=20&Fields=Overview,Genres,DateCreated,ChildCount,ProviderIds&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                                         base,
                                         config.accessToken,
                                         config.deviceId,
@@ -320,7 +320,7 @@ class JellyfinClient(
                         permits.withPermit {
                             executeJsonAsync(
                                 "GET",
-                                "$base/Shows/NextUp?UserId=$queryUid&Limit=20&Fields=Overview,Genres,ChildCount,ProviderIds&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                "$base/Shows/NextUp?UserId=$queryUid&Limit=20&Fields=Overview,Genres,DateCreated,ChildCount,ProviderIds&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                                 base,
                                 config.accessToken,
                                 config.deviceId,
@@ -796,10 +796,13 @@ class JellyfinClient(
     suspend fun fetchLiveChannelsAsync(
         config: JellyfinConfig,
         deviceName: String = "Dialbird",
+        replacingLineup: Boolean = false,
     ): List<MappedChannelCandidate> {
         val base = normalizeServerUrl(config.serverUrl)
         val uid = urlEncodeFormUtf8(config.userId)
         val out = ArrayList<MappedChannelCandidate>()
+        val seen = HashSet<String>()
+        var expectedTotal: Int? = null
         var startIndex = 0
         var pages = 0
         do {
@@ -808,12 +811,24 @@ class JellyfinClient(
                 "$base/LiveTv/Channels?userId=$uid&startIndex=$startIndex&limit=$LIVE_CHANNEL_PAGE&addCurrentProgram=false",
                 base, config.accessToken, config.deviceId, deviceName,
             )
-            val (rows, total) = parseLiveTvRows(raw)
-            for ((index, row) in rows.withIndex()) {
-                if (out.size >= MAX_LIVE_CHANNELS) break
+            val root = json.parseToJsonElement(raw) as? JsonObject
+            val rows = root?.get("Items") as? JsonArray ?: throw IOException("Unexpected Jellyfin channel reply")
+            val total = root.intOrNull("TotalRecordCount") ?: throw IOException("Missing Jellyfin channel count")
+            if (total !in 0..MAX_LIVE_CHANNELS || (expectedTotal != null && expectedTotal != total) ||
+                rows.size > total - startIndex || (rows.isEmpty() && startIndex < total)
+            ) throw IOException("Incomplete Jellyfin channel lineup")
+            expectedTotal = total
+            for ((index, value) in rows.withIndex()) {
+                val row = value as? JsonObject ?: throw IOException("Invalid Jellyfin live channel")
                 val id = row.str("Id")
                 val name = row.str("Name")
-                if (id.isEmpty() || name.isEmpty()) continue
+                // Discovery and first import can use valid channels alongside an unnamed
+                // row. Count every raw row for pagination, even those we cannot display.
+                if (id.isBlank() || name.isBlank()) {
+                    if (replacingLineup) throw IOException("Incomplete Jellyfin channel metadata")
+                    continue
+                }
+                if (!seen.add(id)) throw IOException("Repeated Jellyfin live channel")
                 val logoTag = (row["ImageTags"] as? JsonObject)?.str("Primary").orEmpty()
                 out.add(
                     MappedChannelCandidate(
@@ -831,7 +846,8 @@ class JellyfinClient(
             }
             startIndex += rows.size
             pages++
-        } while (rows.isNotEmpty() && startIndex < total && pages < MAX_LIVE_CHANNEL_PAGES && out.size < MAX_LIVE_CHANNELS)
+        } while (startIndex < total && pages < MAX_LIVE_CHANNEL_PAGES)
+        if (startIndex != expectedTotal) throw IOException("Jellyfin channel page limit exceeded")
         return out
     }
 
@@ -858,7 +874,7 @@ class JellyfinClient(
                 put("EnableTotalRecordCount", false)
             }.toString()
             val raw = executeJsonAsync("POST", "$base/LiveTv/Programs", base, config.accessToken, config.deviceId, deviceName, body)
-            val programs = parseLiveTvRows(raw).first.mapNotNull { parseLiveProgram(it, sourceId) }
+            val programs = parseLiveProgramRows(raw).mapNotNull { parseLiveProgram(it, sourceId) }
             programs.chunked(500).forEach { onBatch(it) }
             count += programs.size
         }
@@ -967,6 +983,9 @@ class JellyfinClient(
         }
         throw lastError ?: IOException("Jellyfin request failed")
     }
+
+    /** Thrown when Jellyfin returns an inner playback URL contradicting the selected MediaSourceId (P02). */
+    class ConflictingMediaSourceIdException(message: String) : IOException(message)
 
     companion object {
         const val CLIENT_VERSION = DialbirdBuildConstants.VERSION_NAME
@@ -1710,19 +1729,21 @@ class JellyfinClient(
             }
             val wantedSourceId = preferredMediaSourceId?.trim()?.takeIf { it.isNotEmpty() }
             val source = if (wantedSourceId != null) {
-                // P02: Pin strictly to the requested media source ID and fail closed if the server no longer offers it.
-                sources.firstOrNull { it.str("Id") == wantedSourceId }
+                // P02: Pin strictly to the requested media source ID (UUID-normalized) and fail closed if absent.
+                sources.firstOrNull { isSameMediaSourceId(it.str("Id"), wantedSourceId) }
                     ?: throw IOException("Requested media source '$wantedSourceId' is no longer offered by server")
             } else {
                 // Respect the server order, but do not reject the entire title when
                 // only its first version is incompatible with this device or cap.
                 sources.firstOrNull { candidate ->
+                    val candidateId = candidate.str("Id").ifBlank { itemId }
                     val withinCap = maxBitrateBps <= 0 || candidate.int("Bitrate") in 1..maxBitrateBps
                     val directStream = candidate.str("DirectStreamUrl")
+                    val directStreamSafe = directStream.isBlank() ||
+                        (resolveSafeSameOriginPath(cleanBase, directStream) != null &&
+                            !hasConflictingMediaSourceId(directStream, candidateId))
                     val direct = candidate.bool("SupportsDirectPlay") != false ||
-                        (candidate.bool("SupportsDirectStream") == true && (directStream.isBlank() ||
-                            resolveSafeSameOriginPath(cleanBase, directStream) != null))
-                    val candidateId = candidate.str("Id").ifBlank { itemId }
+                        (candidate.bool("SupportsDirectStream") == true && directStreamSafe)
                     val usableTranscode = safeTranscodeUrlFor(candidate)?.takeUnless {
                         hasConflictingMediaSourceId(it, candidateId) ||
                             (requireVideoTranscode && isVideoStreamCopyTranscodeUrl(it))
@@ -1735,7 +1756,8 @@ class JellyfinClient(
             val container = source.str("Container")
             val bitrate = source.int("Bitrate")
             val playableVideo = decodable(source)
-            val supportsDirectPlayFlag = playableVideo && source.bool("SupportsDirectPlay") != false
+            val explicitDirectPlay = source.bool("SupportsDirectPlay")
+            val supportsDirectPlayFlag = playableVideo && explicitDirectPlay != false
             val supportsDirectStreamFlag = playableVideo && source.bool("SupportsDirectStream") == true
             val bitrateCapActive = maxBitrateBps > 0
             val withinBitrateCap = !bitrateCapActive || (bitrate in 1..maxBitrateBps)
@@ -1771,7 +1793,7 @@ class JellyfinClient(
             }
             val playMethod = when {
                 forceTranscode || requireVideoTranscode || bitrateCapExceeded || !playableVideo -> when {
-                    transcodeConflictsSource -> throw IllegalStateException(
+                    transcodeConflictsSource -> throw ConflictingMediaSourceIdException(
                         "Jellyfin TranscodingUrl MediaSourceId contradicts selected media source '$mediaSourceId'",
                     )
                     safeTranscodeUrl != null -> JellyfinPlayMethod.TRANSCODE
@@ -1787,12 +1809,12 @@ class JellyfinClient(
                     )
                 }
                 supportsDirect -> JellyfinPlayMethod.DIRECT_PLAY
-                supportsDirectStreamFlag && safeDirectStreamUrl != null -> JellyfinPlayMethod.DIRECT_STREAM
-                transcodeConflictsSource -> throw IllegalStateException(
-                    "Jellyfin TranscodingUrl MediaSourceId contradicts selected media source '$mediaSourceId'",
-                )
-                directStreamConflictsSource && safeTranscodeUrl == null -> throw IllegalStateException(
+                supportsDirectStreamFlag && directStreamConflictsSource -> throw ConflictingMediaSourceIdException(
                     "Jellyfin DirectStreamUrl MediaSourceId contradicts selected media source '$mediaSourceId'",
+                )
+                supportsDirectStreamFlag && safeDirectStreamUrl != null -> JellyfinPlayMethod.DIRECT_STREAM
+                transcodeConflictsSource -> throw ConflictingMediaSourceIdException(
+                    "Jellyfin TranscodingUrl MediaSourceId contradicts selected media source '$mediaSourceId'",
                 )
                 safeTranscodeUrl != null -> JellyfinPlayMethod.TRANSCODE
                 else -> throw IOException(
@@ -1800,7 +1822,11 @@ class JellyfinClient(
                 )
             }
             val conversionEvidence = when (playMethod) {
-                JellyfinPlayMethod.DIRECT_PLAY -> ConversionEvidence.SERVER_DECLARED_COPY
+                JellyfinPlayMethod.DIRECT_PLAY -> if (explicitDirectPlay == true) {
+                    ConversionEvidence.SERVER_DECLARED_COPY
+                } else {
+                    ConversionEvidence.UNKNOWN
+                }
                 JellyfinPlayMethod.DIRECT_STREAM -> ConversionEvidence.SERVER_DECLARED_COPY
                 JellyfinPlayMethod.TRANSCODE -> safeTranscodeUrl?.let(::classifyTranscodeUrlVideoConversion)
                     ?: ConversionEvidence.UNKNOWN
@@ -1841,22 +1867,39 @@ class JellyfinClient(
                     "srt", "subrip" -> "application/x-subrip"
                     "ass", "ssa" -> "text/x-ssa"
                     "ttml" -> "application/ttml+xml"
-                    else -> continue
+                    else -> ""
                 }
                 val rawDelivery = st.str("DeliveryUrl")
                 val safeDelivery: String
                 val availableForDownload: Boolean
                 val unavailableReason: String
-                if (rawDelivery.isBlank()) {
-                    // P04: Preserve external subtitle descriptors lacking a DeliveryUrl so offline readiness
-                    // can report unavailable forced/selected subtitles rather than silently dropping them.
-                    safeDelivery = ""
-                    availableForDownload = false
-                    unavailableReason = "missing_delivery_url"
-                } else {
-                    safeDelivery = resolveSafeSameOriginPath(cleanBase, rawDelivery, stripApiKey = true) ?: continue
-                    availableForDownload = true
-                    unavailableReason = ""
+                when {
+                    mimeType.isEmpty() -> {
+                        // P04: Retain unsupported external subtitle codecs (e.g. sup/sub/idx) so mandatory warnings fire.
+                        safeDelivery = ""
+                        availableForDownload = false
+                        unavailableReason = "unsupported_subtitle_codec"
+                    }
+                    rawDelivery.isBlank() -> {
+                        // P04: Preserve external subtitle descriptors lacking a DeliveryUrl so offline readiness
+                        // can report unavailable forced/selected subtitles rather than silently dropping them.
+                        safeDelivery = ""
+                        availableForDownload = false
+                        unavailableReason = "missing_delivery_url"
+                    }
+                    else -> {
+                        val resolved = resolveSafeSameOriginPath(cleanBase, rawDelivery, stripApiKey = true)
+                        if (resolved == null) {
+                            // P04: Preserve cross-origin/unsafe subtitle descriptors as unavailable instead of dropping them.
+                            safeDelivery = ""
+                            availableForDownload = false
+                            unavailableReason = "unsafe_or_cross_origin_delivery_url"
+                        } else {
+                            safeDelivery = resolved
+                            availableForDownload = true
+                            unavailableReason = ""
+                        }
+                    }
                 }
                 externalSubs.add(
                     JellyfinExternalSubtitle(
@@ -1956,11 +1999,10 @@ class JellyfinClient(
             )
         }
 
-        /** The rows of a live TV reply and the server's total. An unexpected reply fails, so it cannot empty the line-up. */
-        private fun parseLiveTvRows(rawJson: String): Pair<List<JsonObject>, Int> {
+        private fun parseLiveProgramRows(rawJson: String): List<JsonObject> {
             val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
             val rows = root?.get("Items") as? JsonArray ?: throw IOException("Unexpected Jellyfin live TV reply")
-            return rows.filterIsInstance<JsonObject>() to root.int("TotalRecordCount")
+            return rows.filterIsInstance<JsonObject>()
         }
 
         private fun parseLiveProgram(row: JsonObject, sourceId: String): EpgProgramEntity? {
@@ -2203,8 +2245,10 @@ class JellyfinClient(
                 ?: obj.entries.firstOrNull { it.key.equals("ProviderIds", ignoreCase = true) }?.value as? JsonObject
             val providerIds = buildMap {
                 rawProviderIds?.forEach { (rawKey, rawVal) ->
+                    val prim = rawVal as? JsonPrimitive ?: return@forEach
+                    if (!prim.isString) return@forEach
                     val key = rawKey.trim().lowercase()
-                    val value = (rawVal as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                    val value = prim.content.trim()
                     if (key.isNotEmpty() && value.isNotEmpty()) put(key, value)
                 }
             }

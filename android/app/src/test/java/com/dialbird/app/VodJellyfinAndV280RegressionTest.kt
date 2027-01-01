@@ -224,8 +224,15 @@ class VodJellyfinAndV280RegressionTest {
         assertTrue(plan.supportsDirectPlay)
         assertEquals("https://jf.example.com/Videos/item1/stream?static=true&mediaSourceId=ms-1", plan.directPlayUrl)
         assertEquals("https://jf.example.com/videos/item1/master.m3u8?PlaySessionId=sess-42", plan.transcodeHlsUrl)
-        assertEquals(1, plan.externalSubtitles.size)
-        assertEquals("https://jf.example.com/Videos/item1/ms-1/Subtitles/2/Stream.vtt", plan.externalSubtitles[0].deliveryUrl)
+        assertEquals(2, plan.externalSubtitles.size)
+        val safeSub = plan.externalSubtitles.single { it.index == 2 }
+        assertEquals("https://jf.example.com/Videos/item1/ms-1/Subtitles/2/Stream.vtt", safeSub.deliveryUrl)
+        assertTrue(safeSub.isAvailableForDownload)
+        assertEquals("", safeSub.unavailableReason)
+        val blockedSub = plan.externalSubtitles.single { it.index == 3 }
+        assertEquals("", blockedSub.deliveryUrl)
+        assertFalse(blockedSub.isAvailableForDownload)
+        assertEquals("unsafe_or_cross_origin_delivery_url", blockedSub.unavailableReason)
     }
 
     @Test

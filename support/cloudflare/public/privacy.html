@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#080f17">
+  <title>Dialbird privacy policy</title>
+  <meta name="description" content="How Dialbird handles your data, how to remove it and how to contact Dialbird with a privacy inquiry.">
+  <link rel="icon" href="/bird.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/site.css">
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="wrap">
+    <a class="brand" href="/"><img src="/bird.svg" width="38" height="38" alt="">Dialbird</a>
+    <nav aria-label="Main">
+      <a href="/">Home</a>
+      <a href="#contact">Contact</a>
+    </nav>
+  </header>
+  <main class="policy wrap" id="content">
+    <h1>Dialbird privacy policy</h1>
+    <p>Updated December 26, 2026</p>
+    <p><a href="#contact">Ask a privacy question or request deletion</a></p>
+    <section>
+      <h2>Family library on Android</h2>
+      <p>In the Google Play build of Dialbird 3.9.1 starting with version code 392, you can open the Family library, try the sample or read this policy without giving an age or signing in. A child or anyone who skips the age check can use the offline library. Provider sign-in, network playback, Cast, voice search and support forms are outside that library.</p>
+      <p>Family library plays the included demo and private copies of videos an adult selects on this device. These copies stay offline. Remove them in Manage family library. The originals stay in place. Dialbird checks the birth year or family PIN on the device. It stores only a protected PIN verifier and retry limits. It never saves or sends the year.</p>
+      <p>Adults choose suitable videos and keep the family PIN private. The PIN protects access to the standard player and library management once configured. The library makes no requests to our support service. An adult’s previously scheduled recordings, downloads or connected services may continue independently. Older installations may have different controls.</p>
+      <p>Parents and guardians can use the form below to ask about a child’s data or request its deletion. Do not include a child’s name, date of birth, or credentials.</p>
+    </section>
+    <section>
+      <h2>Data stored on your device</h2>
+      <p>Dialbird stores the sources you add, channel and guide information, favorite teams and channels, reminders, recent channels, and playback preferences on your device. Recordings use the storage or DVR server you choose. Dialbird also stores schedules, parental rules and a salted PIN verifier locally. Delete individual recordings from Recordings. Provider credentials and private stream details are used to connect to your chosen services. The app does not require a Dialbird account.</p>
+    </section>
+    <section>
+      <h2>Connections to providers and ESPN</h2>
+      <p>Your device requests playlists, guide data, channel artwork, live streams and replays directly from the providers and media hosts you configure (including Jellyfin, Plex Media Server, and optional plex.tv sign-in). Those services receive your IP address, the requested resources, and authentication where needed. Stalker portals also receive the provider-assigned device MAC you enter. The sports hub requests league scores and selected team schedules from ESPN. Optional features you enable connect directly to api.themoviedb.org (TMDB metadata when you supply your own token), api.introdb.app (optional intro skip markers), your configured DNS-over-HTTPS provider, or your own SMB NAS / WebDAV server for encrypted sync. On mobile phones and tablets with Google Play Services, optional Chromecast support initializes the Google Cast SDK only when you tap Cast (never on startup and never on Android TV), after which the SDK sends encrypted Cast discovery, session, and diagnostic telemetry to Google. Dialbird does not operate a central viewing-history service.</p>
+    </section>
+    <section>
+      <h2>Pairing, exports and other players</h2>
+      <p>Starting phone setup or TV quick clone opens a temporary encrypted HTTPS service on your local network. Verify the displayed certificate fingerprint before entering provider details. Closing setup stops the service. A credentialed backup is encrypted with your passphrase; the sanitized option omits source credentials. When you cast directly to a Chromecast, choose an external player, or share a backup, your selected device or recipient receives the data needed for that action.</p>
+    </section>
+    <section>
+      <h2>Retention and deletion</h2>
+      <p>Remove a source in Settings to remove its source information. On Android, clear Dialbird storage in Settings to erase local records. On desktop, close Dialbird and remove its local data folder. Copies you saved or shared must be removed separately. Providers and ESPN control the records they receive under their respective policies.</p>
+      <p>Feedback you submit is stored in a private support inbox. Optional diagnostics include the app version, Android API level or desktop Java version, and recent timestamped event codes that may include a failure reason. Keep the case reference for a deletion request.</p>
+    </section>
+    <section id="contact">
+      <h2>Privacy inquiries</h2>
+      <p>Dialbird is the publisher for this policy. Use the online privacy form to contact the publisher or request deletion of a prior inquiry. The form stores your reply email, message, submission time and a reference in a private support database hosted by the form provider. They are used to respond to your inquiry. Keep the reference from the confirmation page. Please leave provider passwords, playlist links and account tokens out of your message.</p>
+      <p>Cloudflare hosts this site and processes submissions. We use Cloudflare D1 to store inquiries and feedback privately. To limit spam, we use a temporary identifier derived from your IP address that changes each hour. We do not save your IP address in the support database.</p>
+      <p>FormSubmit sends the publisher an email alert with the type of request and a random case reference. The alert excludes your message, reply address and diagnostics.</p>
+      <h3>Request deletion</h3>
+      <p>An adult can enter a reply address below, choose a message such as “Please delete my case” and include the case reference. We use these details to locate and verify the request. Support cases stay in the private inbox until removed. Deleting a case removes its message, any attached diagnostics and any reply address from that inbox. Copies on your device and records held separately by your own providers must be removed separately.</p>
+      <form action="/privacy" method="post">
+        <div hidden><label>Company <input name="company" autocomplete="off" tabindex="-1"></label></div>
+        <label for="email">Reply email</label>
+        <input name="email" id="email" type="email" maxlength="254" autocomplete="email" required>
+        <label for="message">Question or deletion request</label>
+        <p class="hint" id="guidance">Include your case reference if you have one. Maximum 2,000 characters.</p>
+        <textarea id="message" name="message" rows="6" maxlength="2000" aria-describedby="guidance" required></textarea>
+        <button class="button" type="submit">Send inquiry</button>
+      </form>
+    </section>
+  </main>
+  <footer class="wrap">
+    <span>Dialbird</span>
+    <nav aria-label="Footer"><a href="/">Home</a><a href="#content">Back to top ↑</a></nav>
+  </footer>
+</body>
+</html>

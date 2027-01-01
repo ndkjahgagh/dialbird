@@ -1,6 +1,6 @@
-# Dialbird Build, Verification & Release Deployment (`v3.9.1`)
+# Dialbird Build, Verification & Release Deployment (`v3.11.0`)
 
-The **Dialbird 3.9.1** source defaults to Android build `394` (`com.dialbird.app`), Apple build `394`, Windows MSIX `3.9.1.0` and Room schema `22`. The Android verification build uses provisional code `395`. Check all Google Play tracks and drafts before assigning the next release code. Keep `android/gradle.properties` and `apple/project.yml` in sync when changing the build number.
+The **Dialbird 3.11.0** source defaults to Android build `396` (`com.dialbird.app`), Apple build `396`, Windows MSIX `3.11.0.0` and Room schema `24`. Check all Google Play tracks and drafts before assigning the next release code. Keep `android/gradle.properties` and `apple/project.yml` in sync when changing the build number.
 
 GitHub Actions runs the platform checks. Published packages are listed on [GitHub Releases](https://github.com/ndkjahgagh/dialbird/releases). Local Windows builds produce signed Google Play and Windows Desktop packages.
 

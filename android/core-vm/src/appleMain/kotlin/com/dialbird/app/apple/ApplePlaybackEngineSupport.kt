@@ -101,6 +101,7 @@ object AppleStringsBridgeFactory {
         SyncStringKey.ERR_PLAYLIST_CATALOG_LIMIT -> "err_sync_playlist_catalog_limit"
         SyncStringKey.ERR_PLAYLIST_PARTIAL -> "err_sync_playlist_partial"
         SyncStringKey.ERR_PLAYLIST_SHRANK -> "err_sync_playlist_shrank"
+        SyncStringKey.ERR_LINEUP_IMPACT -> "err_sync_lineup_impact"
         SyncStringKey.ERR_SELECT_DOC_AGAIN -> "err_sync_select_doc_again"
         SyncStringKey.ERR_NO_LIVE_CHANNELS -> "err_sync_no_live_channels"
         SyncStringKey.ERR_EMPTY_XMLTV_RESPONSE -> "err_sync_empty_xmltv_response"
@@ -150,8 +151,11 @@ object AppleStringsBridgeFactory {
 class AppleViewerCapacityLeases(
     private val capacity: StreamCapacity = StreamCapacity.device,
 ) {
-    private class ViewerLease(val slotId: Int) {
-        override fun toString(): String = "AppleViewerLease(slot=$slotId)"
+    private class ViewerLease(
+        val slotId: Int,
+        val generation: Long,
+    ) {
+        override fun toString(): String = "AppleViewerLease(slot=$slotId,gen=$generation)"
     }
 
     enum class AcquireResult {
@@ -161,19 +165,30 @@ class AppleViewerCapacityLeases(
     }
 
     private val lock = SynchronizedObject()
-    private val tokens = HashMap<Int, ViewerLease>()
+    private val tokensByKey = HashMap<Pair<Int, Long>, ViewerLease>()
+    private val activeTokens = HashMap<Int, ViewerLease>()
     private val leaseRequired = HashSet<Int>()
     private val held = HashSet<Int>()
     private val generationCounter = VmAtomicLong(0L)
     private val slotGenerations = HashMap<Int, Long>()
 
+    private fun currentGenerationLocked(slotId: Int): Long =
+        slotGenerations.getOrPut(slotId) { generationCounter.incrementAndGet() }
+
+    private fun tokenForLocked(slotId: Int, generation: Long): ViewerLease =
+        tokensByKey.getOrPut(slotId to generation) { ViewerLease(slotId, generation) }.also {
+            activeTokens[slotId] = it
+        }
+
     fun capacityOwner(slotId: Int): Any = synchronized(lock) {
-        tokens.getOrPut(slotId) { ViewerLease(slotId) }
+        val gen = currentGenerationLocked(slotId)
+        tokenForLocked(slotId, gen)
     }
 
     fun beginOpen(slotId: Int): Long = synchronized(lock) {
         val next = generationCounter.incrementAndGet()
         slotGenerations[slotId] = next
+        activeTokens[slotId] = ViewerLease(slotId, next).also { tokensByKey[slotId to next] = it }
         next
     }
 
@@ -184,11 +199,10 @@ class AppleViewerCapacityLeases(
         isAudible: () -> Boolean,
         onPreempted: () -> Unit,
     ): AcquireResult {
-        var newlyRequired = false
         val token: ViewerLease = synchronized(lock) {
             if (slotGenerations[slotId] != generation) return AcquireResult.SUPERSEDED
-            val leaseToken = tokens.getOrPut(slotId) { ViewerLease(slotId) }
-            newlyRequired = leaseRequired.add(slotId)
+            val leaseToken = tokenForLocked(slotId, generation)
+            leaseRequired.add(slotId)
             held.add(slotId)
             leaseToken
         }
@@ -198,57 +212,91 @@ class AppleViewerCapacityLeases(
             consumerKind = StreamConsumerKind.LIVE_VIEWER,
             isAudible = isAudible,
         ) {
-            val shouldNotify = synchronized(lock) { held.remove(slotId) }
+            val shouldNotify = synchronized(lock) {
+                if (slotGenerations[slotId] != generation) return@synchronized false
+                held.remove(slotId)
+            }
             if (shouldNotify) onPreempted()
         }
-        if (!acquired) {
-            synchronized(lock) { held.remove(slotId) }
-            capacity.release(token)
-        }
-        val stillCurrent = synchronized(lock) { slotGenerations[slotId] == generation }
-        if (!stillCurrent) {
-            synchronized(lock) {
-                if (acquired) held.remove(slotId)
-                if (newlyRequired) leaseRequired.remove(slotId)
+        val stillCurrent = synchronized(lock) {
+            val current = slotGenerations[slotId] == generation
+            if (!acquired || !current) {
+                tokensByKey.remove(slotId to generation)
+                if (current) {
+                    held.remove(slotId)
+                }
             }
-            if (acquired) capacity.release(token)
+            current
+        }
+        if (!acquired) {
+            capacity.release(token)
+            return if (!stillCurrent) AcquireResult.SUPERSEDED else AcquireResult.LIMIT_REACHED
+        }
+        if (!stillCurrent) {
+            capacity.release(token)
             return AcquireResult.SUPERSEDED
         }
-        return if (acquired) AcquireResult.ACQUIRED else AcquireResult.LIMIT_REACHED
+        return AcquireResult.ACQUIRED
     }
 
     fun releaseIfCurrent(slotId: Int, generation: Long) {
         val tokenToRelease: ViewerLease? = synchronized(lock) {
             if (slotGenerations[slotId] != generation) return
             slotGenerations[slotId] = generationCounter.incrementAndGet()
-            if (held.remove(slotId)) tokens[slotId] else null
+            val tok = tokensByKey.remove(slotId to generation)
+            if (activeTokens[slotId] === tok) activeTokens.remove(slotId)
+            if (held.remove(slotId)) tok else null
         }
         if (tokenToRelease != null) capacity.release(tokenToRelease)
     }
 
     fun forget(slotId: Int) {
-        val tokenToRelease: ViewerLease? = synchronized(lock) {
+        val tokensToRelease: List<ViewerLease> = synchronized(lock) {
             slotGenerations[slotId] = generationCounter.incrementAndGet()
             leaseRequired.remove(slotId)
             held.remove(slotId)
-            tokens[slotId]
+            val removed = ArrayList<ViewerLease>()
+            val it = tokensByKey.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                if (entry.key.first == slotId) {
+                    removed.add(entry.value)
+                    it.remove()
+                }
+            }
+            activeTokens.remove(slotId)?.let { active ->
+                if (removed.none { it === active }) removed.add(active)
+            }
+            removed
         }
-        if (tokenToRelease != null) capacity.release(tokenToRelease)
+        for (tok in tokensToRelease) capacity.release(tok)
     }
 
     fun release(slotId: Int) {
-        val tokenToRelease: ViewerLease? = synchronized(lock) {
+        val tokensToRelease: List<ViewerLease> = synchronized(lock) {
             slotGenerations[slotId] = generationCounter.incrementAndGet()
             held.remove(slotId)
-            tokens[slotId]
+            val removed = ArrayList<ViewerLease>()
+            val it = tokensByKey.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                if (entry.key.first == slotId) {
+                    removed.add(entry.value)
+                    it.remove()
+                }
+            }
+            activeTokens.remove(slotId)?.let { active ->
+                if (removed.none { it === active }) removed.add(active)
+            }
+            removed
         }
-        if (tokenToRelease != null) capacity.release(tokenToRelease)
+        for (tok in tokensToRelease) capacity.release(tok)
     }
 
     fun ownsLease(slotId: Int): Boolean {
         val token = synchronized(lock) {
             if (slotId !in held) return false
-            tokens[slotId]
+            activeTokens[slotId]
         } ?: return false
         return capacity.owns(token)
     }
@@ -256,7 +304,7 @@ class AppleViewerCapacityLeases(
     fun leaseState(slotId: Int): SlotLeaseState {
         val (required, token) = synchronized(lock) {
             val req = slotId in leaseRequired
-            val tok = if (slotId in held) tokens[slotId] else null
+            val tok = if (slotId in held) activeTokens[slotId] else null
             req to tok
         }
         if (!required) return SlotLeaseState.UNMETERED
@@ -265,12 +313,20 @@ class AppleViewerCapacityLeases(
 
     fun releaseAll() {
         val allTokens = synchronized(lock) {
-            for (slotId in tokens.keys) {
+            val slots = HashSet<Int>(slotGenerations.keys.size + activeTokens.keys.size)
+            slots.addAll(slotGenerations.keys)
+            slots.addAll(activeTokens.keys)
+            for (slotId in slots) {
                 slotGenerations[slotId] = generationCounter.incrementAndGet()
             }
             leaseRequired.clear()
             held.clear()
-            tokens.values.toList()
+            val out = LinkedHashSet<ViewerLease>(tokensByKey.size + activeTokens.size)
+            out.addAll(tokensByKey.values)
+            out.addAll(activeTokens.values)
+            tokensByKey.clear()
+            activeTokens.clear()
+            out.toList()
         }
         for (token in allTokens) {
             capacity.release(token)
@@ -388,17 +444,6 @@ object AppleSlotOpener {
     @Throws(Exception::class)
     suspend fun openSlot(handle: PlayerSlotHandle, request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
         handle.open(request, config)
-    }
-}
-
-/**
- * Triggers Kotlin/Native's tracing GC from Apple tests verifying weak-reference deallocation
- * of Swift subclasses inheriting from [KotlinBase] (`ApplePlaybackEngine`, `ApplePlayerSlotHandle`).
- */
-object AppleRuntimeGcHelper {
-    @OptIn(kotlin.native.runtime.NativeRuntimeApi::class)
-    fun collect() {
-        kotlin.native.runtime.GC.collect()
     }
 }
 
@@ -1297,25 +1342,33 @@ object AppleModelBuilders {
         query: String = "",
         limit: Int = 250,
     ): List<ChannelEntity> {
-        val visible = if (state.showUnhealthyFeeds || state.unhealthyChannelIds.isEmpty()) state.visibleChannels
-            else state.visibleChannels.filter { state.listed(it.channelId) }
-        val cap = limit.coerceAtLeast(1)
-        val q = query.trim()
-        if (q.isNotEmpty()) {
-            return searchVisibleChannels(state, q, cap)
+        if (query.isNotBlank()) return searchVisibleChannels(state, query.trim(), limit.coerceAtLeast(1))
+        val index = if (activeChannelId.isBlank()) -1 else state.visibleChannels.indexOfFirst {
+            it.channelId == activeChannelId
         }
-        if (visible.size <= cap) return visible
-        val activeIdx = if (activeChannelId.isNotBlank()) {
-            visible.indexOfFirst { it.channelId == activeChannelId }
-        } else {
-            -1
+        return sideGuideWindow(state, index, limit)
+    }
+
+    internal fun sideGuideWindow(state: MainUiState, activeIndex: Int, limit: Int): List<ChannelEntity> {
+        val visible = state.visibleChannels
+        val cap = limit.coerceAtLeast(1).coerceAtMost(visible.size)
+        val active = activeIndex.takeIf { it in visible.indices && state.listed(visible[it].channelId) } ?: 0
+        val window = ArrayDeque<ChannelEntity>(cap)
+        var left = active - 1
+        var right = active
+        fun prependTo(size: Int) {
+            while (left >= 0 && window.size < size) {
+                val channel = visible[left--]
+                if (state.listed(channel.channelId)) window.addFirst(channel)
+            }
         }
-        if (activeIdx < 0) return visible.take(cap)
-        val half = cap / 2
-        var start = (activeIdx - half).coerceAtLeast(0)
-        val end = (start + cap).coerceAtMost(visible.size)
-        start = (end - cap).coerceAtLeast(0)
-        return visible.subList(start, end)
+        prependTo(cap / 2)
+        while (right < visible.size && window.size < cap) {
+            val channel = visible[right++]
+            if (state.listed(channel.channelId)) window.addLast(channel)
+        }
+        prependTo(cap)
+        return window
     }
 
     /** U04: Provider-independent track handoff matcher shared between AVPlayer, VLCKit, and libmpv. */

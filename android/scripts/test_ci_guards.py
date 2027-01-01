@@ -5,9 +5,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+from zipfile import ZipFile, ZipInfo
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import ci_guards  # noqa: E402
+import release_media  # noqa: E402
 
 
 def _write_xml(path: pathlib.Path, body: str) -> None:
@@ -178,11 +181,75 @@ class CiGuardsTest(unittest.TestCase):
         )
         self.assertIn("mpv-feature:gpl", ci_guards.find_forbidden_markers(payload, filename="libmpv.so"))
 
+    def test_combined_native_and_resource_guard_reads_each_library_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            jni = root / "android/app/src/main/jniLibs"
+            jni.mkdir(parents=True)
+            (jni / "libextra.so").write_bytes(b"fixture")
+            aar = root / "fixture.aar"
+            apk = root / "app.apk"
+            with ZipFile(aar, "w") as z:
+                z.writestr("jni/arm64-v8a/libexample.so", b"fixture")
+            with ZipFile(apk, "w") as z:
+                z.writestr("lib/arm64-v8a/libmpv.so", b"Configuration: -Dgpl=false\n")
+                z.writestr("lib/arm64-v8a/libffmpegJNI.so", b"fixture")
+                for name in ci_guards.REQUIRED_LICENSE_FILES + ci_guards.ANDROID_EXTRA_LICENSE_FILES:
+                    z.writestr("assets/licenses/" + name, b"text")
+                for locale in release_media.RELEASE_LOCALES:
+                    z.writestr(f"com.dialbird.shared.ui.generated.resources/{locale}/strings.commonMain.cvr", b"version:0")
+                z.writestr("resources.arsc", b"resources")
+            reads = []
+            original = ZipFile.open
+
+            def counted_open(archive, name, *args, **kwargs):
+                filename = name.filename if isinstance(name, ZipInfo) else name
+                if filename.endswith(".so"):
+                    reads.append(filename)
+                return original(archive, name, *args, **kwargs)
+
+            with patch.object(ci_guards, "resolve_android_libmpv_aar", return_value=aar), \
+                    patch.object(ZipFile, "open", counted_open):
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(0, ci_guards.cmd_post_build(".", ("arm64-v8a",), False, verify_media=True, root=root))
+                    self.assertEqual(3, len(reads))
+                    self.assertEqual(1, ci_guards.cmd_post_build(".", ("unused-abi",), False, verify_media=True, root=root))
+                with ZipFile(aar, "w") as z:
+                    z.writestr("jni/arm64-v8a/libexample.so", b"List of enabled features: gpl\n")
+                with self.assertRaisesRegex(ValueError, "mpv-feature:gpl"):
+                    ci_guards.cmd_post_build(".", ("arm64-v8a",), False, verify_media=True, root=root)
+
     def test_resolve_android_libmpv_aar_reads_inventory(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parents[2]
         aar_path = ci_guards.resolve_android_libmpv_aar(repo_root)
         self.assertEqual(aar_path.parent, repo_root / "android/app/libs")
         self.assertTrue(aar_path.name.startswith("libmpv-lgpl-") and aar_path.name.endswith(".aar"))
+
+    def test_release_verification_matrix_links_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            matrix = root / "docs" / "RELEASE_VERIFICATION_MATRIX.md"
+            target = root / "docs" / "verification" / "schema.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("{}", encoding="utf-8")
+
+            matrix.write_text("See [schema](verification/schema.json)\n", encoding="utf-8")
+            self.assertIsNone(ci_guards.check_release_verification_matrix_links(root, matrix))
+
+            matrix.write_text("See [local](file://host/share/a.json)\n", encoding="utf-8")
+            self.assertIn("file://", ci_guards.check_release_verification_matrix_links(root, matrix) or "")
+
+            matrix.write_text("See [drive](C:/secret.json)\n", encoding="utf-8")
+            self.assertIn("Windows drive-letter", ci_guards.check_release_verification_matrix_links(root, matrix) or "")
+
+            matrix.write_text("See [escape](../../outside.json)\n", encoding="utf-8")
+            self.assertIn("escapes repository root", ci_guards.check_release_verification_matrix_links(root, matrix) or "")
+
+            matrix.write_text("See [missing](verification/nope.json)\n", encoding="utf-8")
+            self.assertIn("broken relative link", ci_guards.check_release_verification_matrix_links(root, matrix) or "")
+
+            matrix.unlink()
+            self.assertIn("Missing required G04", ci_guards.check_release_verification_matrix_links(root, matrix) or "")
 
 
 if __name__ == "__main__":

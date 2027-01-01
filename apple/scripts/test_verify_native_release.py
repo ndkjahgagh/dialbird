@@ -14,6 +14,7 @@ from verify_native_release import (
     REQUIRED_APPLE_LICENSES,
     macho_identity,
     run_apple_tool,
+    verify_core_framework,
     verify_ipa,
     verify_link_map,
     verify_materials,
@@ -150,6 +151,60 @@ class AppleNativeReleaseTest(unittest.TestCase):
         for version in inventory["packages"].values():
             self.assertIn(f'exactVersion: "{version}"', project)
 
+    def core_framework(self, debug):
+        path = self.root / ("debug" if debug else "release") / "DialbirdCore.xcframework"
+        libraries = []
+        for platform in ("ios", "tvos"):
+            identifier = f"{platform}-arm64" + ("-simulator" if debug else "")
+            lib = {"LibraryIdentifier": identifier, "LibraryPath": "DialbirdCore.framework",
+                   "SupportedArchitectures": ["arm64"], "SupportedPlatform": platform}
+            if debug:
+                lib["SupportedPlatformVariant"] = "simulator"
+            libraries.append(lib)
+            fw = path / identifier / "DialbirdCore.framework"
+            (fw / "Headers").mkdir(parents=True, exist_ok=True)
+            classes = "DialbirdAppleContainer" + (" AppleRuntimeGcHelper" if debug else "")
+            (fw / "Headers/DialbirdCore.h").write_text(classes, encoding="utf-8")
+            (fw / "DialbirdCore").write_bytes(classes.encode())
+        (path / "Info.plist").write_bytes(plistlib.dumps({"AvailableLibraries": libraries}))
+        return path
+
+    def test_core_framework_requires_helper_only_in_debug_for_both_platforms(self):
+        def symbols(tool, flags, binary):
+            self.assertEqual((tool, flags), ("nm", "-gU"))
+            return binary.read_text(encoding="utf-8")
+
+        for debug in (True, False):
+            configuration = "debug" if debug else "release"
+            path = self.core_framework(debug)
+            verify_core_framework(path, configuration, symbols)
+            for platform in ("ios", "tvos"):
+                identifier = f"{platform}-arm64" + ("-simulator" if debug else "")
+                wrong = "DialbirdAppleContainer" + ("" if debug else " AppleRuntimeGcHelper")
+                for filename in ("Headers/DialbirdCore.h", "DialbirdCore"):
+                    with self.subTest(configuration=configuration, platform=platform, filename=filename):
+                        file = path / identifier / "DialbirdCore.framework" / filename
+                        original = file.read_bytes()
+                        file.write_bytes(wrong.encode())
+                        with self.assertRaisesRegex(ValueError, "AppleRuntimeGcHelper"):
+                            verify_core_framework(path, configuration, symbols)
+                        file.write_bytes(original)
+                with self.assertRaisesRegex(ValueError, "AppleRuntimeGcHelper.*exports"):
+                    verify_core_framework(path, configuration, lambda *args: wrong)
+
+    def test_core_framework_rejects_missing_slice_wrong_variant_or_empty_exports(self):
+        path = self.core_framework(False)
+        with self.assertRaisesRegex(ValueError, "Missing DialbirdAppleContainer.*exports"):
+            verify_core_framework(path, "release", lambda *args: "")
+        with self.assertRaisesRegex(ValueError, "Unexpected release slice"):
+            verify_core_framework(self.core_framework(True), "release", lambda *args: "")
+        plist = path / "Info.plist"
+        info = plistlib.loads(plist.read_bytes())
+        info["AvailableLibraries"].pop()
+        plist.write_bytes(plistlib.dumps(info))
+        with self.assertRaisesRegex(ValueError, "one iOS and one tvOS"):
+            verify_core_framework(path, "release", lambda *args: "")
+
     def test_ipa_checks_notice_and_binary_from_the_verified_archive(self):
         resources = self.root / "licenses"
         resources.mkdir()
@@ -160,8 +215,8 @@ class AppleNativeReleaseTest(unittest.TestCase):
         for relative in ["Dialbird", "Frameworks/DialbirdCore.framework/DialbirdCore", "Frameworks/AMSMB2.framework/AMSMB2"]:
             binary = app / relative
             binary.parent.mkdir(parents=True, exist_ok=True)
-            binary.write_bytes(relative.encode())
-            members[relative] = relative.encode()
+            members[relative] = b"DialbirdAppleContainer" if relative.endswith("/DialbirdCore") else relative.encode()
+            binary.write_bytes(members[relative])
         members["Info.plist"] = plistlib.dumps({"DTPlatformName": "iphoneos", "CFBundleExecutable": "Dialbird"})
         ipa = self.root / "Dialbird.ipa"
 
@@ -172,6 +227,11 @@ class AppleNativeReleaseTest(unittest.TestCase):
             verify_ipa(ipa, "ios", app, resources, INVENTORY, identity=lambda path, *_: path.read_bytes())
 
         verify()
+        core = "Frameworks/DialbirdCore.framework/DialbirdCore"
+        members[core] += b" AppleRuntimeGcHelper"
+        with self.assertRaisesRegex(ValueError, "AppleRuntimeGcHelper"):
+            verify()
+        members[core] = (app / core).read_bytes()
         members["Frameworks/Unknown.framework/Unknown"] = b"unexpected library"
         with self.assertRaisesRegex(ValueError, "embedded frameworks differ"):
             verify()

@@ -1,5 +1,6 @@
 package com.dialbird.app.data.ingest
 
+import androidx.room.useReaderConnection
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -17,7 +18,12 @@ import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.withContext
+import kotlin.concurrent.Volatile
 import kotlin.math.abs
 import kotlin.math.roundToLong
 import kotlin.time.Clock
@@ -55,6 +61,7 @@ internal data class FeedCoverageMetrics(
     val bodyDigest: String,
     val stationDigest: String = "",
     val stationIds: List<String> = emptyList(),
+    val stationSketch: String = "",
 )
 
 /**
@@ -99,6 +106,7 @@ internal class IncomingCoverageAccumulator(
         val digest = "${xorHash.toULong().toString(16)}:${sumHash.toULong().toString(16)}:$totalProgramCount"
         val sortedStations = perStationClampedSec.keys.sorted()
         val stationDigest = GuideCoverageGuard.computeStationDigest(sortedStations)
+        val stationSketch = StationOverlapSketch.encode(sortedStations)
         return FeedCoverageMetrics(
             distinctStations = stations,
             stationHours = hours,
@@ -106,7 +114,12 @@ internal class IncomingCoverageAccumulator(
             fingerprint = fp,
             bodyDigest = digest,
             stationDigest = stationDigest,
-            stationIds = sortedStations.take(GuideCoverageGuard.MAX_TRACKED_STATION_IDS),
+            stationIds = if (stations <= StationOverlapSketch.EXACT_HASH_MAX_STATIONS) {
+                sortedStations
+            } else {
+                emptyList()
+            },
+            stationSketch = stationSketch,
         )
     }
 
@@ -124,6 +137,172 @@ internal class IncomingCoverageAccumulator(
             }
             return h
         }
+    }
+}
+
+/**
+ * Compact, fixed-size deterministic station-set overlap sketch (`T01`, B-H6):
+ * - For `<= 64` distinct stations: stores `"e1:"` + Base64 of sorted distinct 64-bit hashes (<= 687 chars, 100% exact).
+ * - For `> 64` distinct stations: stores `"m1:"` + Base64 of a 128-lane 32-bit MinHash over the **full**
+ *   station universe (fixed 687 chars regardless of whether there are 100 or 100,000 stations).
+ *
+ * Eliminates both the alphabetical `.take(256)` prefix bias (false confirm & false hold) and the
+ * `guide_health_v1.json` 256 KiB disk cliff.
+ */
+@OptIn(ExperimentalEncodingApi::class)
+internal object StationOverlapSketch {
+    const val EXACT_HASH_MAX_STATIONS: Int = 64
+    const val MINHASH_LANES: Int = 128
+    private const val EXACT_PREFIX = "e1:"
+    private const val MINHASH_PREFIX = "m1:"
+
+    private val LANE_SEEDS: LongArray = LongArray(MINHASH_LANES) { idx ->
+        splitMix64((idx.toLong() + 1L) * -7046029254386353131L)
+    }
+
+    private fun splitMix64(x: Long): Long {
+        var z = x + -7046029254386353131L
+        z = (z xor (z ushr 30)) * -4658895280553007687L
+        z = (z xor (z ushr 27)) * -7723592293110705685L
+        return z xor (z ushr 31)
+    }
+
+    private fun stationHash64(stationId: String): Long {
+        var h = -3750763034362895579L
+        for (ch in stationId) {
+            h = (h xor ch.code.toLong()) * 1099511628211L
+        }
+        return splitMix64(h)
+    }
+
+    private fun laneHash32(baseHash: Long, laneSeed: Long): Int {
+        val mixed = splitMix64(baseHash xor laneSeed)
+        return (mixed xor (mixed ushr 32)).toInt()
+    }
+
+    fun encode(distinctStations: Collection<String>): String {
+        if (distinctStations.isEmpty()) return ""
+        val hashes = HashSet<Long>(distinctStations.size.coerceAtLeast(1))
+        for (id in distinctStations) {
+            val clean = id.trim()
+            if (clean.isNotEmpty()) hashes.add(stationHash64(clean))
+        }
+        if (hashes.isEmpty()) return ""
+        return if (hashes.size <= EXACT_HASH_MAX_STATIONS) {
+            val sorted = hashes.toLongArray().also { it.sort() }
+            val bytes = ByteArray(sorted.size * 8)
+            var off = 0
+            for (v in sorted) {
+                for (shift in 56 downTo 0 step 8) {
+                    bytes[off++] = ((v ushr shift) and 0xFFL).toByte()
+                }
+            }
+            EXACT_PREFIX + Base64.encode(bytes)
+        } else {
+            val lanes = computeMinHashFromBaseHashes(hashes)
+            encodeMinHash(lanes)
+        }
+    }
+
+    private fun computeMinHashFromBaseHashes(baseHashes: Iterable<Long>): IntArray {
+        val mins = IntArray(MINHASH_LANES) { -1 } // 0xFFFFFFFF unsigned max
+        for (h in baseHashes) {
+            for (lane in 0 until MINHASH_LANES) {
+                val v = laneHash32(h, LANE_SEEDS[lane])
+                if (v.toUInt() < mins[lane].toUInt()) {
+                    mins[lane] = v
+                }
+            }
+        }
+        return mins
+    }
+
+    private fun encodeMinHash(lanes: IntArray): String {
+        val bytes = ByteArray(MINHASH_LANES * 4)
+        var off = 0
+        for (v in lanes) {
+            bytes[off++] = ((v ushr 24) and 0xFF).toByte()
+            bytes[off++] = ((v ushr 16) and 0xFF).toByte()
+            bytes[off++] = ((v ushr 8) and 0xFF).toByte()
+            bytes[off++] = (v and 0xFF).toByte()
+        }
+        return MINHASH_PREFIX + Base64.encode(bytes)
+    }
+
+    private fun decodeExact(sketch: String): LongArray? {
+        if (!sketch.startsWith(EXACT_PREFIX)) return null
+        val bytes = runCatching { Base64.decode(sketch.removePrefix(EXACT_PREFIX)) }.getOrNull() ?: return null
+        if (bytes.isEmpty() || bytes.size % 8 != 0) return null
+        val out = LongArray(bytes.size / 8)
+        var off = 0
+        for (i in out.indices) {
+            var v = 0L
+            for (shift in 56 downTo 0 step 8) {
+                v = v or ((bytes[off++].toLong() and 0xFFL) shl shift)
+            }
+            out[i] = v
+        }
+        return out
+    }
+
+    private fun decodeMinHash(sketch: String): IntArray? {
+        if (!sketch.startsWith(MINHASH_PREFIX)) return null
+        val bytes = runCatching { Base64.decode(sketch.removePrefix(MINHASH_PREFIX)) }.getOrNull() ?: return null
+        if (bytes.size != MINHASH_LANES * 4) return null
+        val out = IntArray(MINHASH_LANES)
+        var off = 0
+        for (i in out.indices) {
+            out[i] = ((bytes[off].toInt() and 0xFF) shl 24) or
+                ((bytes[off + 1].toInt() and 0xFF) shl 16) or
+                ((bytes[off + 2].toInt() and 0xFF) shl 8) or
+                (bytes[off + 3].toInt() and 0xFF)
+            off += 4
+        }
+        return out
+    }
+
+    /**
+     * Returns `true` when estimated or exact overlap satisfies `|A ∩ B| >= 0.5 * max(|A|, |B|)`.
+     * Uses exact sorted hash intersection for `e1:` vs `e1:`, and full-universe 128-lane MinHash
+     * Jaccard conversion `|A ∩ B| = J * (|A| + |B|) / (1 + J)` for `m1:` comparisons.
+     */
+    fun hasMaterialOverlap(
+        sketchA: String,
+        countA: Int,
+        sketchB: String,
+        countB: Int,
+    ): Boolean {
+        if (countA <= 0 || countB <= 0 || sketchA.isBlank() || sketchB.isBlank()) return false
+        val exactA = decodeExact(sketchA)
+        val exactB = decodeExact(sketchB)
+        if (exactA != null && exactB != null) {
+            var i = 0
+            var j = 0
+            var overlap = 0
+            while (i < exactA.size && j < exactB.size) {
+                when {
+                    exactA[i] == exactB[j] -> {
+                        overlap++
+                        i++
+                        j++
+                    }
+                    exactA[i] < exactB[j] -> i++
+                    else -> j++
+                }
+            }
+            val denom = maxOf(exactA.size, exactB.size)
+            return denom > 0 && overlap * 2 >= denom
+        }
+        val minA = decodeMinHash(sketchA) ?: exactA?.let { computeMinHashFromBaseHashes(it.asIterable()) } ?: return false
+        val minB = decodeMinHash(sketchB) ?: exactB?.let { computeMinHashFromBaseHashes(it.asIterable()) } ?: return false
+        var matches = 0
+        for (lane in 0 until MINHASH_LANES) {
+            if (minA[lane] == minB[lane]) matches++
+        }
+        if (matches <= 0) return false
+        val jHat = matches.toDouble() / MINHASH_LANES.toDouble()
+        val estOverlap = (jHat * (countA.toDouble() + countB.toDouble())) / (1.0 + jHat)
+        return estOverlap * 2.0 >= maxOf(countA, countB).toDouble()
     }
 }
 
@@ -182,7 +361,8 @@ internal object GuideCoverageGuard {
             fingerprint = "$stations:$countInWindow:$tenths",
             bodyDigest = "",
             stationDigest = computeStationDigest(sortedStations),
-            stationIds = sortedStations.take(MAX_TRACKED_STATION_IDS),
+            stationIds = if (stations <= StationOverlapSketch.EXACT_HASH_MAX_STATIONS) sortedStations else emptyList(),
+            stationSketch = StationOverlapSketch.encode(sortedStations),
         )
     }
 
@@ -243,22 +423,34 @@ internal object GuideCoverageGuard {
         incoming: FeedCoverageMetrics,
     ): Boolean {
         if (held.heldCandidateStations <= 0 || incoming.distinctStations <= 0) return false
-        val prevIds = held.heldCandidateStationIds
-        val currIds = incoming.stationIds
-        if (prevIds.isEmpty() || currIds.isEmpty()) return false
+        val hasHeldIdentity = held.heldCandidateStationSketch.isNotBlank() || held.heldCandidateStationIds.isNotEmpty()
+        val hasIncomingIdentity = incoming.stationSketch.isNotBlank() || incoming.stationIds.isNotEmpty()
+        if (!hasHeldIdentity || !hasIncomingIdentity) return false
         if (held.heldCandidateStationDigest.isNotBlank() &&
             incoming.stationDigest.isNotBlank() &&
             held.heldCandidateStationDigest == incoming.stationDigest
         ) {
             return true
         }
+        if (held.heldCandidateStationSketch.isNotBlank() && incoming.stationSketch.isNotBlank()) {
+            return StationOverlapSketch.hasMaterialOverlap(
+                sketchA = held.heldCandidateStationSketch,
+                countA = held.heldCandidateStations,
+                sketchB = incoming.stationSketch,
+                countB = incoming.distinctStations,
+            )
+        }
+        val prevIds = held.heldCandidateStationIds
+        val currIds = incoming.stationIds
+        if (prevIds.isEmpty() || currIds.isEmpty()) return false
+        // Legacy stationIds fallback only when untruncated; fail closed above MAX_TRACKED_STATION_IDS.
+        if (maxOf(held.heldCandidateStations, incoming.distinctStations) > MAX_TRACKED_STATION_IDS) return false
         val prevSet = prevIds.toHashSet()
-        val currBounded = if (currIds.size > MAX_TRACKED_STATION_IDS) currIds.take(MAX_TRACKED_STATION_IDS) else currIds
         var overlapCount = 0
-        for (id in currBounded) {
+        for (id in currIds) {
             if (id in prevSet) overlapCount++
         }
-        val denom = maxOf(prevIds.size, currBounded.size)
+        val denom = maxOf(prevIds.size, currIds.size)
         return denom > 0 && overlapCount * 2 >= denom
     }
 
@@ -269,7 +461,12 @@ internal object GuideCoverageGuard {
         nowMs: Long,
     ): Boolean {
         if (!held.isHeld || held.heldCandidateFingerprint.isBlank()) return false
-        if (held.heldCandidateStations > 0 && held.heldCandidateStationIds.isEmpty()) return false
+        if (held.heldCandidateStations > 0 &&
+            held.heldCandidateStationSketch.isBlank() &&
+            held.heldCandidateStationIds.isEmpty()
+        ) {
+            return false
+        }
         if (!hasMaterialStationOverlap(held, incoming)) return false
         val ageElapsed = nowMs >= held.heldAtEpochMs && (nowMs - held.heldAtEpochMs) >= HELD_CONFIRMATION_MIN_AGE_MS
         val stationTol = maxOf(1, (held.heldCandidateStations * 0.10).toInt())
@@ -368,6 +565,62 @@ internal object EpgSyncCoordinator {
     private const val GUIDE_24H_HORIZON_SEC: Long = 86_400L
     private const val GUIDE_7D_HORIZON_SEC: Long = 7L * 86_400L
     private const val SINGLE_BLOCK_MIN_DURATION_SEC: Long = 12L * 3_600L
+    internal const val MAX_NARROW_INVALIDATION_IDS: Int = 512
+
+    @Volatile
+    private var guideTvgIdsChangedListener: ((Set<String>) -> Unit)? = null
+
+    private val _guideTvgIdsInvalidations = MutableSharedFlow<Set<String>>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
+    /** Hot stream emitting changed `tvgIdLower` sets after guide commits (empty set = full refresh, Sec 8). */
+    val guideTvgIdsInvalidations: SharedFlow<Set<String>> = _guideTvgIdsInvalidations.asSharedFlow()
+
+    /** Registers a callback invoked with changed `tvgIdLower` sets after guide commits (empty set = full refresh). */
+    fun setGuideTvgIdsChangedListener(listener: ((Set<String>) -> Unit)?) {
+        guideTvgIdsChangedListener = listener
+    }
+
+    internal fun emitGuideTvgIdsChanged(changedTvgIds: Set<String>) {
+        val normalized = if (changedTvgIds.isEmpty() || changedTvgIds.size > MAX_NARROW_INVALIDATION_IDS) {
+            emptySet()
+        } else {
+            changedTvgIds
+        }
+        _guideTvgIdsInvalidations.tryEmit(normalized)
+        guideTvgIdsChangedListener?.invoke(normalized)
+    }
+
+    /**
+     * Collects distinct staged `tvgIdLower` values before commit when no rows were deleted/dropped
+     * and the change set fits within [MAX_NARROW_INVALIDATION_IDS]; returns `emptySet()` to force a
+     * full guide refresh whenever deletions or wide replacements occurred (Sec 8).
+     */
+    internal suspend fun collectNarrowChangedTvgIds(
+        db: DialbirdDatabase,
+        stagingSourceId: String,
+        existingCount: Int,
+        unchangedCount: Int,
+    ): Set<String> {
+        if (existingCount <= 0 || unchangedCount < existingCount) return emptySet()
+        val out = LinkedHashSet<String>()
+        db.useReaderConnection { conn ->
+            conn.usePrepared(
+                "SELECT DISTINCT tvgIdLower FROM epg_programs_staging WHERE sourceId = ? LIMIT ?",
+            ) { stmt ->
+                stmt.bindText(1, stagingSourceId)
+                stmt.bindLong(2, (MAX_NARROW_INVALIDATION_IDS + 1).toLong())
+                while (stmt.step()) {
+                    val id = stmt.getText(0).trim().lowercase()
+                    if (id.isNotEmpty()) out.add(id)
+                    if (out.size > MAX_NARROW_INVALIDATION_IDS) return@usePrepared
+                }
+            }
+        }
+        return if (out.isEmpty() || out.size > MAX_NARROW_INVALIDATION_IDS) emptySet() else out
+    }
 
     /**
      * Pure schedule-depth, single-block, and inferred-end classifier for Live Dispatcharr diagnostics.
@@ -432,9 +685,8 @@ internal object EpgSyncCoordinator {
             }
             if (coveredUntil >= horizon24hSec) continuous24hCount++
 
-            val isSingleBlock = sorted.size == 1 ||
-                sorted.all { (it.endEpochSec - it.startEpochSec) >= SINGLE_BLOCK_MIN_DURATION_SEC } ||
-                onNowRows.any { (it.endEpochSec - it.startEpochSec) >= SINGLE_BLOCK_MIN_DURATION_SEC }
+            val isSingleBlock = sorted.size == 1 &&
+                (sorted[0].endEpochSec - sorted[0].startEpochSec) >= SINGLE_BLOCK_MIN_DURATION_SEC
             if (isSingleBlock) singleBlockStationCount++
         }
         return GuideDepthMetrics(
@@ -711,6 +963,7 @@ internal object EpgSyncCoordinator {
                         reason = decision.reason,
                         candidateStationDigest = incomingMetrics.stationDigest,
                         candidateStationIds = incomingMetrics.stationIds,
+                        candidateStationSketch = incomingMetrics.stationSketch,
                         nowMs = nowEpochMs,
                     )
                     return EpgSyncOutcome(
@@ -724,9 +977,16 @@ internal object EpgSyncCoordinator {
                         heldContraction = true,
                     )
                 }
-                db.commitStagedGuide(stagingId, source.id, mapOf(0L to unchanged)) {
+                val narrowChangedIds = collectNarrowChangedTvgIds(
+                    db = db,
+                    stagingSourceId = stagingId,
+                    existingCount = existingCount,
+                    unchangedCount = unchanged.count,
+                )
+                val committedChanged = db.commitStagedGuide(stagingId, source.id, mapOf(0L to unchanged)) {
                     db.epgProgramDao().commitStagingPrograms(stagingId, source.id, mapOf(0L to unchanged))
                 }
+                if (committedChanged) emitGuideTvgIdsChanged(narrowChangedIds)
                 guideHealthStore?.recordFeedBaselineAccepted(
                     sourceId = source.id,
                     sourceName = source.name,
@@ -737,7 +997,6 @@ internal object EpgSyncCoordinator {
                     fingerprint = incomingMetrics.fingerprint,
                     mappingSignature = mappingSignature,
                     windowHours = futureHours,
-                    stationDigest = incomingMetrics.stationDigest,
                     nowMs = nowEpochMs,
                 )
                 EpgSyncOutcome(
@@ -963,7 +1222,17 @@ internal object EpgSyncCoordinator {
                     db.epgProgramDao().deleteStagingBySource(feedStagingId)
                     return 0
                 }
-                db.commitStagedGuide(stagingId, source.id, unchanged, winStart, keys.values - refreshedBodyKeys) {
+                val narrowChangedIds = if (succeededFeedKeys.size == keys.size && !anyFeedHeld) {
+                    collectNarrowChangedTvgIds(
+                        db = db,
+                        stagingSourceId = stagingId,
+                        existingCount = existingCount,
+                        unchangedCount = unchanged.values.sumOf { it.count },
+                    )
+                } else {
+                    emptySet()
+                }
+                val committedChanged = db.commitStagedGuide(stagingId, source.id, unchanged, winStart, keys.values - refreshedBodyKeys) {
                     if (existingCount > 0) {
                         db.epgProgramDao().commitStagingProgramsPreservingUnrefreshed(
                             stagingSourceId = stagingId,
@@ -979,6 +1248,7 @@ internal object EpgSyncCoordinator {
                         db.epgProgramDao().commitStagingPrograms(stagingId, source.id)
                     }
                 }
+                if (committedChanged) emitGuideTvgIdsChanged(narrowChangedIds)
                 return db.epgProgramDao().countForSource(source.id)
             }
 
@@ -1124,6 +1394,7 @@ internal object EpgSyncCoordinator {
                         reason = heldCandidate.decision.reason,
                         candidateStationDigest = heldCandidate.metrics.stationDigest,
                         candidateStationIds = heldCandidate.metrics.stationIds,
+                        candidateStationSketch = heldCandidate.metrics.stationSketch,
                         nowMs = nowEpochMs,
                     )
                     throw GuideFeedHeldErrorException(guideShrankMessage())
@@ -1189,7 +1460,6 @@ internal object EpgSyncCoordinator {
                         fingerprint = metrics.fingerprint,
                         mappingSignature = mappingSignature,
                         windowHours = futureHours,
-                        stationDigest = metrics.stationDigest,
                         nowMs = nowEpochMs,
                     )
                 }

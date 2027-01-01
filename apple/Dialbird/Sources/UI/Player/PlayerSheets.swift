@@ -567,7 +567,7 @@ extension PlayerOverlayView {
         let route = diag.routeSummary
         let effectiveTiming: TuneTimingBreakdown? = route?.tuneTiming
             ?? model.playerSlice.tuneTiming
-            ?? (model.playbackEngine.hasSlot(slotId: 0) ? model.playbackEngine.acquireSlot(slotId: 0).tuneTimingBreakdown() : nil)
+            ?? model.playbackEngine.tuneTimingBreakdown(slotId: 0)
         let timingSummary = ApplePlaybackDiagnosticsFormatter.tuneTimingSummary(effectiveTiming)
         let hasDetails = !diag.viewerExplanation.isEmpty
             || route != nil

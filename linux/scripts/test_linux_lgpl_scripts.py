@@ -243,6 +243,10 @@ class LinuxLgplScriptsTest(unittest.TestCase):
             self.assertIn("Dialbird Desktop 3.9.0", instructions)
             self.assertEqual(manifest["instructions"]["sha256"], _sha256(instructions.encode("utf-8")))
 
+        restamper.restamp_linux_sources(dst_zip, dst_zip, "3.9.1", pin_path=self.pin_path)
+        with zipfile.ZipFile(dst_zip) as archive:
+            self.assertEqual("3.9.1", json.loads(archive.read("MANIFEST.json"))["app_version"])
+
         with self.assertRaisesRegex(ValueError, "Expected semantic version"):
             restamper.restamp_linux_sources(self.sources_zip, dst_zip, "v3.9.0", pin_path=self.pin_path)
 

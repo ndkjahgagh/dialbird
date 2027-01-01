@@ -2,11 +2,11 @@ package com.dialbird.app.windows.agent
 
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.ModuleGatingPolicy
-import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.RecordingChannelRow
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.desktop.DesktopCredentialStore
@@ -161,17 +161,22 @@ internal class CompanionScheduleHandler(
         } else {
             WindowsRecordingStorage.localMediaBytes(rec, paths, prefs)
         }
-        val ready = localBytes >= Recording.MIN_VALID_TS_BYTES || !rec.smbRelativePath.isNullOrBlank()
+        val ready: Boolean
         val segments: List<CompanionSegmentDto>
         val resolvedPartCount: Int
         val manifestRevision: String
         if (rec.status == Recording.SCHEDULED) {
+            ready = false
             segments = emptyList()
             resolvedPartCount = 1
             manifestRevision = ""
         } else {
             val effectiveRoots = precomputedRoots ?: WindowsRecordingStorage.computeStorageRootPaths(paths, prefs)
-            val localFiles = WindowsRecordingStorage.resolveLocalPlayableFiles(rec, paths, effectiveRoots)
+            val localFiles = if (rec.status == Recording.ACTIVE) {
+                WindowsRecordingStorage.resolveLocalPlayableFiles(rec, paths, effectiveRoots)
+            } else {
+                WindowsRecordingStorage.streamPartsForRequest(rec, paths, effectiveRoots)
+            }
             val rawSmbRel = rec.smbRelativePath?.takeIf { it.isNotBlank() }
             val nasProbe = if (rawSmbRel != null) {
                 val smbConfig = precomputedSmbConfig ?: creds.getSmbDvrConfig()
@@ -194,7 +199,11 @@ internal class CompanionScheduleHandler(
             }
             segments = builtSegments
             resolvedPartCount = builtSegments.size.coerceAtLeast(1)
-            manifestRevision = computeManifestRevision(rec, builtSegments)
+            manifestRevision = WindowsRecordingStorage.computeSegmentManifestRevision(rec, stableSlots)
+            ready = localBytes >= Recording.MIN_VALID_TS_BYTES ||
+                stableSlots.any {
+                    it.storage == "nas" && it.status == WindowsRecordingStorage.RecordingSegmentStatus.PRESENT
+                }
         }
         return CompanionRecordingDto(
             id = rec.id,
@@ -222,27 +231,6 @@ internal class CompanionScheduleHandler(
             segments = segments,
             manifestRevision = manifestRevision,
         )
-    }
-
-    private fun computeManifestRevision(rec: Recording, segments: List<CompanionSegmentDto>): String {
-        val canonical = buildString {
-            append(rec.id).append('|').append(rec.status).append('|')
-            for (seg in segments) {
-                append(seg.segmentId).append(':')
-                    .append(seg.partIndex).append(':')
-                    .append(seg.storage).append(':')
-                    .append(seg.availability).append(';')
-            }
-        }
-        val digest = PlatformCrypto.sha256(canonical.encodeToByteArray())
-        val hex = "0123456789abcdef"
-        return buildString(16) {
-            for (i in 0 until 8) {
-                val b = digest[i].toInt() and 0xFF
-                append(hex[b ushr 4])
-                append(hex[b and 0x0F])
-            }
-        }
     }
 
     fun handleSchedule(req: CompanionHttpRequest, output: OutputStream) {
@@ -1222,48 +1210,57 @@ internal class CompanionScheduleHandler(
         body: CompanionScheduleRequest,
         direct: ChannelEntity?,
     ): ChannelEntity? {
-        val channelDao = db.channelDao()
+        val dao = db.channelDao()
         val feed = body.feedKey.trim()
-        if (feed.isNotEmpty()) {
-            if (direct != null && ChannelFeedKeys.isBookedChannel(direct, body.channelId, body.sourceId, feed)) return direct
-            // A recycled id must never outrank the stable feed, even with a supplied fallback URL.
-            val matches = channelDao.getAllEnabledChannels().filter {
-                it.canonicalKey == feed || ChannelFeedKeys.previousCanonicalKey(it) == feed
-            }
-            val preferred = matches.filter { it.sourceId == body.sourceId }.ifEmpty { matches }
-            return preferred.firstOrNull()?.takeIf {
-                preferred.distinctBy { row -> row.canonicalKey.ifBlank { row.channelId } }.size == 1
-            }
-        }
-        if (direct != null && direct.sourceId == body.sourceId &&
-            (body.tvgId.isBlank() || direct.tvgId.equals(body.tvgId.trim(), ignoreCase = true)) &&
-            (body.channelTitle.isBlank() || companionTitlesMatch(direct.title, body.channelTitle))
-        ) return direct
-        val tvg = body.tvgId.trim().lowercase(Locale.ROOT)
-        if (tvg.isNotEmpty()) {
-            channelDao.getFirstEnabledByTvgIdLower(tvg)?.let { return it }
-        }
         val title = body.channelTitle.trim()
-        if (title.isEmpty()) return null
-        val enabled = channelDao.getAllEnabledChannels()
-        if (enabled.isEmpty()) return null
-        val exact = enabled.filter { it.title.trim().equals(title, ignoreCase = true) }
-        if (exact.isNotEmpty()) {
-            val preferred = exact.filter { it.sourceId == body.sourceId }.ifEmpty { exact }
-            // Source priority breaks ties only among copies of the same feed.
-            return preferred.first().takeIf {
-                preferred.distinctBy { row -> row.canonicalKey.ifBlank { row.channelId } }.size == 1
-            }
+        if (direct != null && direct.sourceId == body.sourceId) {
+            if (feed.isNotEmpty()) {
+                if (ChannelFeedKeys.isBookedChannel(direct, body.channelId, body.sourceId, feed)) return direct
+            } else if ((body.tvgId.isBlank() || direct.tvgId.equals(body.tvgId.trim(), ignoreCase = true)) &&
+                (title.isEmpty() || companionTitlesMatch(direct.title, title))
+            ) return direct
         }
-        val norm = normalizeTitle(title)
-        if (norm.isNotEmpty()) {
-            val fuzzy = enabled.filter { normalizeTitle(it.title) == norm }
-            // M99: Reject ambiguous fuzzy matches so a schedule never silently binds to the wrong channel.
-            if (fuzzy.isNotEmpty() && fuzzy.distinctBy { it.canonicalKey.ifBlank { it.channelId } }.size == 1) {
-                return fuzzy.first()
+
+        // Only keep the best row and ambiguity flag across page boundaries.
+        val tvg = body.tvgId.trim().lowercase(Locale.ROOT)
+        if (feed.isEmpty() && tvg.isNotEmpty()) {
+            val match = RecordingMatch(body.sourceId)
+            var after = Long.MIN_VALUE
+            while (true) {
+                val rows = dao.recordingTvgPage(tvg, after)
+                if (rows.isEmpty()) break
+                rows.forEach(match::offer)
+                after = rows.last().pageKey
             }
+            if (match.found) return match.id?.let { dao.getById(it) }
         }
-        return null
+        if (feed.isEmpty() && title.isEmpty()) return null
+        val normalized = normalizeTitle(title)
+        val exact = RecordingMatch(body.sourceId)
+        val fuzzy = RecordingMatch(null)
+        var after = Long.MIN_VALUE
+        while (true) {
+            val rows = dao.recordingChannelPage(after)
+            if (rows.isEmpty()) break
+            for (row in rows) {
+                if (feed.isNotEmpty()) {
+                    if (row.canonicalKey == feed || ChannelFeedKeys.previousCanonicalKey(
+                            ChannelEntity(
+                                row.channelId, row.sourceId, "", title = row.title, tvgName = row.tvgName,
+                                bucket = row.bucket, rawGroup = row.rawGroup, callSign = row.callSign,
+                                canonicalKey = row.canonicalKey,
+                            ),
+                        ) == feed
+                    ) exact.offer(row)
+                } else if (row.title.trim().equals(title, ignoreCase = true)) {
+                    exact.offer(row)
+                } else if (!exact.found && normalized.isNotEmpty() && normalizeTitle(row.title) == normalized) {
+                    fuzzy.offer(row)
+                }
+            }
+            after = rows.last().pageKey
+        }
+        return (if (exact.found) exact else fuzzy).id?.let { dao.getById(it) }
     }
 
     private fun companionTitlesMatch(existingTitle: String, incomingTitle: String): Boolean {
@@ -1646,5 +1643,30 @@ internal class CompanionScheduleHandler(
         private val NON_REPLACEABLE_STATUSES = ACTIVE_OR_PENDING_STATUSES + PROTECTED_SAVED_STATUSES
         private fun normalizeTitle(raw: String): String =
             DvrStreamRequestResolver.normalizeChannelTitle(raw)
+    }
+}
+
+/** Prefer the booked provider, then accept only a single distinct feed. */
+internal class RecordingMatch(private val preferredSource: String?) {
+    private var best: RecordingChannelRow? = null
+    private var ambiguous = false
+    val found: Boolean get() = best != null
+    val id: String? get() = if (ambiguous) null else best?.channelId
+
+    fun offer(row: RecordingChannelRow) {
+        val previous = best
+        val preferred = row.sourceId == preferredSource
+        if (previous == null || preferred && previous.sourceId != preferredSource) {
+            best = row
+            ambiguous = false
+            return
+        }
+        if (previous.sourceId == preferredSource && !preferred) return
+        if (previous.canonicalKey.ifBlank { previous.channelId } != row.canonicalKey.ifBlank { row.channelId }) {
+            ambiguous = true
+        }
+        if (row.sourcePriority < previous.sourcePriority ||
+            row.sourcePriority == previous.sourcePriority && row.sortOrder < previous.sortOrder
+        ) best = row
     }
 }

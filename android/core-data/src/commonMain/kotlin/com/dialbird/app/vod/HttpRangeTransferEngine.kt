@@ -1012,8 +1012,8 @@ internal class HttpRangeTransferEngine(
                 val fresh = dao.getById(cleanId) ?: entry
                 val updatedMarkersJson = if (supportsSidecars) {
                     val decodedSidecars = OfflineSidecarCodec.decode(updatedSidecarsJson)
-                    val failedCount = decodedSidecars.count { it.isFailed }
-                    val hasFailedMandatory = decodedSidecars.any { it.isMandatory && it.isFailed }
+                    val failedCount = decodedSidecars.count { it.isFailed || it.isUnavailableForDownload }
+                    val hasFailedMandatory = OfflineSidecarCodec.missingMandatorySubtitles(decodedSidecars).isNotEmpty()
                     if (failedCount > 0 || hasFailedMandatory) {
                         OfflineDownloadMetadataCodec.withSidecarStatus(
                             rawJson = fresh.markersJson,

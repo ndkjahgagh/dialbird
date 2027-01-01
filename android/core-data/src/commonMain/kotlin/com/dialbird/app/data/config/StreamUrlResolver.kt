@@ -833,7 +833,6 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         val current = activeSecrets.value
         return if (current.values === values) current.compiled else UrlSecurityPolicy.compileSecrets(values)
     }
-    internal fun activeCompiledSecrets(): List<UrlSecurityPolicy.CompiledSecretMatcher> = activeSecrets.value.compiled
     fun httpsOnlyConfiguredSecrets(): Set<String> = httpsOnlyConfiguredSecretsRef.value
 
     fun containsCredentialPlaceholder(raw: String): Boolean = hasUnexpandedCredentialPlaceholder(raw)

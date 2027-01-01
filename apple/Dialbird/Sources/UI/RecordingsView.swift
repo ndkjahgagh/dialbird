@@ -484,38 +484,7 @@ struct RecordingsView: View {
                         Spacer()
                         if item.streamReady {
                             Button(model.loc("common_play")) {
-                                // Re-check at tap time and resolve all parts lazily (H14).
-                                let currentState = model.recordingsState
-                                guard currentState.enabledModules.effectiveDvr,
-                                      model.canAccessCompanionRecording(item) else { return }
-                                // D04: Address every Companion segment by immutable segmentId + manifestRevision
-                                // while preserving availability metadata and slot indices (never shifting part 1 into part 0).
-                                let resolvedParts = LanDvrCompanionClient.buildPlaybackParts(for: item) { partIdx, segId, rev in
-                                    model.companionClient.playbackLoopbackUrl(
-                                        recordingId: item.id,
-                                        partIndex: partIdx,
-                                        segmentId: segId,
-                                        manifestRevision: rev,
-                                        expectedServer: server
-                                    )
-                                }
-                                let partUrls = resolvedParts.map { $0.streamUrl ?? "" }
-                                guard resolvedParts.contains(where: { !($0.streamUrl ?? "").isEmpty }) else {
-                                    model.store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
-                                    return
-                                }
-                                activeSavedPlayback = SavedRecordingTarget(
-                                    id: item.id,
-                                    title: item.title,
-                                    urls: partUrls,
-                                    ownerProfileId: currentState.activeProfile.id,
-                                    recording: nil,
-                                    companionItem: item,
-                                    dispatcharrRecording: nil,
-                                    dispatcharrSession: nil,
-                                    headers: [:],
-                                    companionParts: resolvedParts
-                                )
+                                openCompanionRecording(item, server: server)
                             }
                             .buttonStyle(.dialbirdPrimary)
                             .tint(theme.accent)
@@ -792,6 +761,43 @@ struct RecordingsView: View {
         }
     }
 
+    private func openCompanionRecording(_ item: CompanionRecordingItem, server: CompanionServerRecord) {
+        let profile = model.recordingsState.activeProfile.id
+        let client = model.companionClient
+        let pairing = model.companionPairingRevision
+        guard model.recordingsState.enabledModules.effectiveDvr,
+              client.currentServer == server,
+              model.canAccessCompanionRecording(item) else { return }
+        openRecordingTask?.cancel()
+        openRecordingTask = Task { @MainActor in
+            guard !Task.isCancelled else { return }
+            let resolver = Task.detached(priority: .userInitiated) {
+                client.playbackManifest(recordingId: item.id, item: item, count: 0, expectedServer: server)
+            }
+            let resolved = await withTaskCancellationHandler {
+                await resolver.value
+            } onCancel: {
+                resolver.cancel()
+            }
+            let current = model.recordingsState
+            guard !Task.isCancelled, current.activeProfile.id == profile,
+                  current.enabledModules.effectiveDvr, !current.isProfileSelectionRequired,
+                  pairing == model.companionPairingRevision, client.currentServer == server,
+                  let latest = model.companionRecordings.first(where: { $0.id == item.id }),
+                  latest.streamReady, latest.manifestRevision == item.manifestRevision,
+                  model.canAccessCompanionRecording(latest) else { return }
+            guard let parts = resolved, parts.contains(where: { $0.availability != .absent }) else {
+                model.store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
+                return
+            }
+            activeSavedPlayback = SavedRecordingTarget(
+                id: item.id, title: latest.title, urls: parts.map { $0.streamUrl ?? "" },
+                ownerProfileId: profile, recording: nil, companionItem: latest,
+                dispatcharrRecording: nil, dispatcharrSession: nil, headers: [:], companionParts: parts
+            )
+        }
+    }
+
     private func openSavedRecordingAsync(_ rec: Recording, requireChasePlayReady: Bool) {
         let store = model.store
         let storeBox = UncheckedSendable(value: store)
@@ -800,23 +806,27 @@ struct RecordingsView: View {
         let bridge = model.dvrBridge
         let matchingCompanion = model.companionRecordings.first { $0.id == rec.id && $0.streamReady }
         let partCount = matchingCompanion?.partCount
-        let companionServer = model.companionClient.currentServer
+        let pairing = model.companionPairingRevision
+        let expectedServer = model.companionClient.currentServer
         openRecordingTask?.cancel()
         openRecordingTask = Task { @MainActor in
-            let (ready, uris) = await Task.detached(priority: .userInitiated) {
-                guard storeBox.value.canAccessRecording(item: recBox.value) else { return (false, [String]()) }
+            let (ready, uris, resolvedPartsRaw) = await Task.detached(priority: .userInitiated) {
+                guard storeBox.value.canAccessRecording(item: recBox.value) else {
+                    return (false, [String](), [ResolvedCompanionPlaybackPart]())
+                }
                 let isReady = !requireChasePlayReady || storeBox.value.canChasePlayRecording(item: recBox.value)
-                guard isReady else { return (false, [String]()) }
-                let resolved = if let bridge, matchingCompanion != nil || partCount != nil {
-                    bridge.resolvePlaybackUris(
+                guard isReady else {
+                    return (false, [String](), [ResolvedCompanionPlaybackPart]())
+                }
+                if let bridge, matchingCompanion != nil || partCount != nil {
+                    let resolved = bridge.resolvePlaybackParts(
                         item: recBox.value,
                         knownPartCount: partCount,
                         companionItem: matchingCompanion
                     )
-                } else {
-                    storeBox.value.resolveRecordingPlaybackUriStrings(item: recBox.value)
+                    return (isReady, resolved.urls, resolved.companionParts)
                 }
-                return (isReady, resolved)
+                return (isReady, storeBox.value.resolveRecordingPlaybackUriStrings(item: recBox.value), [])
             }.value
             guard !Task.isCancelled else { return }
             let currentState = model.recordingsState
@@ -825,34 +835,23 @@ struct RecordingsView: View {
                   store.canAccessRecording(item: rec) else {
                 return
             }
-            let companionBlocked = model.isCompanionReplayLocked || !model.isCompanionPaired
+            let companionBlocked = model.isCompanionReplayLocked || !model.isCompanionPaired ||
+                pairing != model.companionPairingRevision || expectedServer != model.companionClient.currentServer
             let usableUris = companionBlocked ? uris.filter { !Self.isCompanionLoopbackUrl($0) } : uris
             let hasDirectStorage = !(rec.smbRelativePath ?? "").isEmpty || !(rec.safDocumentUri ?? "").isEmpty
             if (!hasDirectStorage && companionBlocked) || (!uris.isEmpty && usableUris.isEmpty) {
                 store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
                 return
             }
-            guard ready, !usableUris.isEmpty else {
+            guard ready, usableUris.contains(where: { !$0.isEmpty }) else {
                 store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
                 return
             }
-            let resolvedParts: [ResolvedCompanionPlaybackPart] = {
-                guard !companionBlocked,
-                      let comp = matchingCompanion,
-                      let srv = companionServer,
-                      usableUris.contains(where: { Self.isCompanionLoopbackUrl($0) }) else {
-                    return []
-                }
-                return LanDvrCompanionClient.buildPlaybackParts(for: comp) { partIdx, segId, rev in
-                    model.companionClient.playbackLoopbackUrl(
-                        recordingId: comp.id,
-                        partIndex: partIdx,
-                        segmentId: segId,
-                        manifestRevision: rev,
-                        expectedServer: srv
-                    )
-                }
-            }()
+            // C-H11: Reuse the exact aligned companionParts produced alongside `uris` in one pass.
+            let resolvedParts: [ResolvedCompanionPlaybackPart] =
+                (!companionBlocked && usableUris.contains(where: { Self.isCompanionLoopbackUrl($0) }))
+                ? resolvedPartsRaw
+                : []
             activeSavedPlayback = SavedRecordingTarget(
                 id: rec.id,
                 title: rec.title,

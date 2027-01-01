@@ -1354,6 +1354,11 @@ class PlayerScreenRemediationTest {
         assertEquals(listOf("ch-1", "ch-3"), base.allChannels.map { it.channelId })
         assertEquals(listOf("ch-3"), base.favorites.map { it.channelId })
         assertEquals("News", base.activeBucket)
+        val activeLast = computeMiniGuideBaseChannels(
+            listOf(ch1, ch2, ch3), setOf("ch-2"), false, setOf("ch-1", "ch-3"), "ch-3",
+        )
+        assertEquals(1, activeLast.activeIndex)
+        assertEquals(1, activeLast.favoriteIndex)
 
         val favsOnly = computeMiniGuideGroupChannels(base, favoritesOnly = true, selectedGroup = null, activeChannelId = "ch-1")
         assertEquals(listOf("ch-3"), favsOnly.groupChannels.map { it.channelId })
@@ -2135,13 +2140,13 @@ class PlayerScreenRemediationTest {
         val chapters = List(64) { JellyfinChapterInfo(it, "Scene $it", it * 1_000L) }
         var showChapters by mutableStateOf(false)
         var selected: String? = null
-        var position by mutableStateOf(51_500L)
+        val progress = PlayerProgressState().apply { positionMs = 51_500L }
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides true) {
                 DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     if (showChapters) {
-                        JellyfinChaptersDialog(
-                            chapters = chapters, currentPosMs = position, isRtl = false,
+                        PlayerChaptersModal(
+                            chapters = chapters, progressState = progress, isRtl = false,
                             onSelectChapter = { selected = it.name }, onDismiss = {},
                         )
                     } else {
@@ -2160,7 +2165,7 @@ class PlayerScreenRemediationTest {
         runOnIdle { showChapters = true }
         settlePlayer()
         onNodeWithText("Scene 51").assertIsDisplayed().assertIsFocused()
-        runOnIdle { position = 52_000L }
+        runOnIdle { progress.positionMs = 52_000L }
         settlePlayer()
         // The live highlight may move without taking focus from the viewer.
         onNodeWithText("Scene 51").assertIsFocused().performKeyInput { pressKey(Key.Enter) }

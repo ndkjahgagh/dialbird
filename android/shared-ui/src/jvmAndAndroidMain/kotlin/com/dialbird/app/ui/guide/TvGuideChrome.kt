@@ -784,7 +784,10 @@ internal fun GuideDepthAndLogoDiagnosticsLines(
     logoDiagnostics: LogoDiagnosticsSummary,
     includeZeroLogoDiagnostics: Boolean = false,
     fontSizeSp: Int = 11,
+    textColor: Color = DialbirdTextSubtle,
+    lineHeightSp: Int? = null,
 ) {
+    val lineHeight = lineHeightSp?.sp ?: androidx.compose.ui.unit.TextUnit.Unspecified
     val depth = resolveGuideDepthDisplay(depthMetrics)
     if (depth != null) {
         Text(
@@ -794,9 +797,10 @@ internal fun GuideDepthAndLogoDiagnosticsLines(
                 depth.hasImmediateNextCount,
                 depth.continuous24hCount,
             ),
-            color = DialbirdTextSubtle,
+            color = textColor,
             style = TabularTextStyle,
             fontSize = fontSizeSp.sp,
+            lineHeight = lineHeight,
         )
         if (depth.hasCaveats) {
             Text(
@@ -808,6 +812,7 @@ internal fun GuideDepthAndLogoDiagnosticsLines(
                 color = DialbirdGold,
                 style = TabularTextStyle,
                 fontSize = fontSizeSp.sp,
+                lineHeight = lineHeight,
             )
         }
     }
@@ -819,9 +824,10 @@ internal fun GuideDepthAndLogoDiagnosticsLines(
                 logos.missingLogoUrlCount,
                 logos.logoLoadFailureCount,
             ),
-            color = if (logos.logoLoadFailureCount > 0) DialbirdRose else DialbirdTextSubtle,
+            color = if (logos.logoLoadFailureCount > 0) DialbirdRose else textColor,
             style = TabularTextStyle,
             fontSize = fontSizeSp.sp,
+            lineHeight = lineHeight,
         )
     }
 }

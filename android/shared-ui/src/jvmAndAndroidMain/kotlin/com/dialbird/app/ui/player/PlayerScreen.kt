@@ -383,7 +383,7 @@ fun PlayerScreen(
                         handle.durationMs()?.takeIf { it > 0L } ?: progressState.durationMs,
                     )
                 } else if (isLiveTimeshift) {
-                    val seekableRange = handle.seekableRangeMs()?.takeIf { it.startMs >= 0L && it.endMs >= it.startMs }
+                    val seekableRange = handle.seekableRangeMs()?.takeIf { it.isValid }
                     val confirmedPos = handle.confirmedPositionMs()?.takeIf { it >= 0L }
                     progressState.liveSeekableRangeMs = seekableRange
                     progressState.confirmedPositionMs = confirmedPos

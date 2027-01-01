@@ -714,12 +714,14 @@ class LocalMediaController(
         super.onCleared()
     }
 
-    private suspend fun refreshIfProfileMatches(profileId: String) {
+    /** Reloads roots, indexed editions, and progress strictly when [profileId] is still active (C-H2). */
+    suspend fun refreshIfProfileMatches(profileId: String): LocalMediaUiState {
+        val targetProfile = normalizeProfileId(profileId)
         val ticket = synchronized(profileLock) {
-            if (activeProfileIdRef.get() != profileId) return
+            if (activeProfileIdRef.get() != targetProfile) return _state.value
             profileEpoch to refreshGen.incrementAndGet()
         }
-        refreshForProfileIfCurrent(profileId, ticket.first, ticket.second)
+        return refreshForProfileIfCurrent(targetProfile, ticket.first, ticket.second)
     }
 
     private suspend fun refreshForCurrentProfile(fallbackProfileId: String) {

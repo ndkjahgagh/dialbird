@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -50,6 +52,7 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.LiveHandoffBookmark
 import com.dialbird.app.data.config.ParentalGate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.dialbird.app.data.db.ChannelEntity
@@ -57,6 +60,7 @@ import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.config.VodWatchlistItem
 import com.dialbird.app.i18n.DialbirdStringMappers
+import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.DialbirdAccentText
@@ -498,20 +502,77 @@ fun WatchNowHomeScreen(
     } else null
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val homeScope = rememberCoroutineScope()
-    // G02: Keep unified Work Copy Chooser groups fresh automatically on Home, including signed-out local editions.
+    // Invalidate cards immediately on an account, source or policy change. Snapshot reads
+    // run off the UI thread and never start a network request or create an IPTV repository.
+    val episodeOwner = episodeScope(state)
+    var newEpisodes by remember(viewModel, episodeOwner) { mutableStateOf(emptyList<HomeEpisode>()) }
+    LaunchedEffect(viewModel, episodeOwner) {
+        if (!canShowVod || state.isProfileSelectionRequired || state.singlePlayer.isSinglePlayerOpen) return@LaunchedEffect
+        val cards = withContext(Dispatchers.IO) {
+            val cached = if (mods.iptvVod && state.iptvVodEnabled) viewModel.vod.repo?.cachedSeriesForHome() else null
+            NewEpisodeDiscovery.scan(state, viewModel.prefs, cached.orEmpty()) {
+                episodeScope(viewModel.uiState.value) == episodeOwner
+            }
+        }
+        if (episodeScope(viewModel.uiState.value) == episodeOwner) newEpisodes = cards
+    }
+    fun LazyListScope.newEpisodeShelf() {
+        if (newEpisodes.isEmpty()) return
+        item(key = "new_since_watched", contentType = "home_poster_shelf") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    stringResource(Res.string.home_new_since_watched),
+                    Modifier.padding(horizontal = 4.dp).semantics { heading() },
+                    style = MaterialTheme.typography.titleLarge,
+                    color = palette.textPrimary,
+                )
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    items(newEpisodes, key = { it.key }) { episode ->
+                        SimpleTvHomeCard(
+                            title = episode.title,
+                            subtitle = LocaleFormatters.isolateLtr("S${episode.season}E${episode.number}", isRtl),
+                            badge = episode.source,
+                            badgeColor = DialbirdGold,
+                            modifier = Modifier.width(236.dp).homeFocus("new_episode:${episode.key}"),
+                            onClick = {
+                                if (episodeScope(viewModel.uiState.value) == episodeOwner) episode.play(viewModel)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+    // G02: Keep unified Work Copy Chooser groups fresh automatically on Home, including owner and content changes.
     LaunchedEffect(
         state.activeProfile.id,
         state.isProfileSelectionRequired,
-        state.localMedia.editions.size,
-        state.plex.hubs.size,
+        state.effectiveParentRules,
+        state.enabledModules,
+        state.localMedia.editions,
+        state.plex.hubs,
         state.plex.sessionRevision,
-        state.jellyfin.resumeItems.size,
+        state.plex.accountScope,
+        state.plex.activeHomeUserUuid,
+        state.plex.homeSessionLocked,
+        state.jellyfin.resumeItems,
         state.jellyfin.sessionRevision,
-        state.vodDownloads.size,
+        state.jellyfin.serverId,
+        state.jellyfin.serverUrl,
+        state.jellyfin.userId,
+        state.vodDownloads,
     ) {
         viewModel.refreshUnifiedWorkCopyGroups()
     }
     var activeCopyChooserGroupKey by remember(owner) { mutableStateOf<String?>(null) }
+    var isCopyChooserBusy by remember(owner) { mutableStateOf(false) }
+    val copyChooserActionError = stringResource(
+        Res.string.common_error_prefix,
+        stringResource(Res.string.work_copies_choose_btn),
+    )
     val activeCopyChooserGroup = remember(activeCopyChooserGroupKey, state.unifiedWorkCopyGroups) {
         activeCopyChooserGroupKey?.let { key ->
             state.unifiedWorkCopyGroups.firstOrNull { it.workGroupKey == key }
@@ -750,7 +811,6 @@ fun WatchNowHomeScreen(
                                     )
                                 }
                                 val multiCopyGroup = copyGroup?.takeIf { it.hasMultipleCopies }
-                                val canLinkAnotherCopy = copyGroup != null && !copyGroup.hasMultipleCopies && state.unifiedWorkCopyGroups.size > 1
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     VodPosterCardBase(
                                         title = episode?.title ?: item.title,
@@ -769,27 +829,18 @@ fun WatchNowHomeScreen(
                                             .assignEntryFocusIfFirst("simple_ucw:${item.source}:${item.key}"),
                                         onClick = { viewModel.openUnifiedContinueWatchingItem(item) },
                                     )
-                                    if (multiCopyGroup != null) {
-                                        DialbirdActionPill(
-                                            label = stringResource(Res.string.work_copies_choose_btn),
-                                            accentTint = DialbirdGold,
-                                            maxLines = 1,
-                                            onClick = { activeCopyChooserGroupKey = multiCopyGroup.workGroupKey },
-                                        )
-                                    } else if (canLinkAnotherCopy) {
-                                        DialbirdActionPill(
-                                            label = stringResource(Res.string.work_copies_link_another_btn),
-                                            accentTint = DialbirdAccentText,
-                                            maxLines = 1,
-                                            onClick = { activeCopyChooserGroupKey = copyGroup!!.workGroupKey },
-                                        )
-                                    }
+                                    HomeWorkCopyAction(
+                                        group = copyGroup,
+                                        allGroups = state.unifiedWorkCopyGroups,
+                                        modifier = Modifier.widthIn(max = if (wide) 224.dp else 148.dp),
+                                    ) { activeCopyChooserGroupKey = it.workGroupKey }
                                 }
                             }
                         }
                     }
                 }
             }
+            newEpisodeShelf()
             if (activeWatchlist.isNotEmpty()) {
                 item(key = "simple_watchlist_shelf", contentType = "home_poster_shelf") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -898,6 +949,7 @@ fun WatchNowHomeScreen(
             }
         }
 
+        newEpisodeShelf()
         // Plex Shelves (when Plex module enabled)
         if (showPlex) {
             if (!state.plex.isConfigured) {
@@ -1207,19 +1259,77 @@ fun WatchNowHomeScreen(
         WorkCopyChooserDialog(
             group = group,
             allWorkCopyGroups = state.unifiedWorkCopyGroups,
+            isBusy = isCopyChooserBusy,
             onPlayCopy = { copy, startOver ->
                 activeCopyChooserGroupKey = null
                 viewModel.openUnifiedContinueWatchingCopy(copy, startOver)
             },
             onLinkCopies = { copyKeys, targetGroupId ->
-                activeCopyChooserGroupKey = targetGroupId
-                homeScope.launch { viewModel.groupWorkCopies(copyKeys, targetGroupId) }
+                if (isCopyChooserBusy) return@WorkCopyChooserDialog
+                val originKey = group.workGroupKey
+                isCopyChooserBusy = true
+                homeScope.launch {
+                    try {
+                        viewModel.groupWorkCopies(copyKeys, targetGroupId)
+                        if (activeCopyChooserGroupKey == originKey) {
+                            val updatedGroups = viewModel.uiState.value.unifiedWorkCopyGroups
+                            activeCopyChooserGroupKey = updatedGroups.firstOrNull { it.workGroupKey == targetGroupId }?.workGroupKey
+                                ?: updatedGroups.firstOrNull { g -> g.copies.any { it.copyKey in copyKeys } }?.workGroupKey
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        viewModel.showToast(copyChooserActionError)
+                    } finally {
+                        isCopyChooserBusy = false
+                    }
+                }
             },
             onUngroupCopy = { copyKey ->
-                homeScope.launch { viewModel.ungroupWorkCopy(copyKey) }
+                if (isCopyChooserBusy) return@WorkCopyChooserDialog
+                val originKey = group.workGroupKey
+                val remainingKeys = group.copies.map { it.copyKey }.filter { it != copyKey }.toSet()
+                isCopyChooserBusy = true
+                homeScope.launch {
+                    try {
+                        viewModel.ungroupWorkCopy(copyKey)
+                        if (activeCopyChooserGroupKey == originKey) {
+                            val updatedGroups = viewModel.uiState.value.unifiedWorkCopyGroups
+                            activeCopyChooserGroupKey = updatedGroups.firstOrNull { it.workGroupKey == originKey }?.workGroupKey
+                                ?: updatedGroups.firstOrNull { g -> g.copies.any { it.copyKey in remainingKeys } }?.workGroupKey
+                                ?: updatedGroups.firstOrNull { g -> g.copies.any { it.copyKey == copyKey } }?.workGroupKey
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        viewModel.showToast(copyChooserActionError)
+                    } finally {
+                        isCopyChooserBusy = false
+                    }
+                }
             },
             onResetGrouping = { copyKey ->
-                homeScope.launch { viewModel.resetWorkCopyGroupingOverride(copyKey) }
+                if (isCopyChooserBusy) return@WorkCopyChooserDialog
+                val originKey = group.workGroupKey
+                val memberKeys = group.copies.map { it.copyKey }.toSet()
+                isCopyChooserBusy = true
+                homeScope.launch {
+                    try {
+                        viewModel.resetWorkCopyGroupingOverride(copyKey)
+                        if (activeCopyChooserGroupKey == originKey) {
+                            val updatedGroups = viewModel.uiState.value.unifiedWorkCopyGroups
+                            activeCopyChooserGroupKey = updatedGroups.firstOrNull { it.workGroupKey == originKey }?.workGroupKey
+                                ?: updatedGroups.firstOrNull { g -> g.copies.any { it.copyKey == copyKey } }?.workGroupKey
+                                ?: updatedGroups.firstOrNull { g -> g.copies.any { it.copyKey in memberKeys } }?.workGroupKey
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        viewModel.showToast(copyChooserActionError)
+                    } finally {
+                        isCopyChooserBusy = false
+                    }
+                }
             },
             onDismiss = { activeCopyChooserGroupKey = null },
         )

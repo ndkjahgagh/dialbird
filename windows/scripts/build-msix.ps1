@@ -800,6 +800,9 @@ try {
             "--dll", $libmpvDll,
             "--msix", $ArchivePath
         )
+        if ([IO.Path]::GetExtension($ArchivePath) -eq ".zip") {
+            $lgplArchiveArgs += "--verify-portable-media"
+        }
         if ($hasAllReleaseSourceParams) {
             $lgplArchiveArgs += @(
                 "--verify-materials", $materialsFullPath,
@@ -858,15 +861,6 @@ try {
         }
         Write-Host "Running pre-promotion media/license verification on staged Portable ZIP..."
         Test-ReleaseArchiveMedia -Packages @($stagedPortablePath)
-        $verifyPy = Join-Path $androidDir "scripts\verify-release-media.py"
-        $portableVerifyResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList @("-B", $verifyPy, $stagedPortablePath)
-        if ($portableVerifyResult.ExitCode -ne 0) {
-            $detail = if ($portableVerifyResult.Output) { ": $($portableVerifyResult.Output)" } else { "" }
-            throw "verify-release-media.py failed on staged Portable ZIP (exit $($portableVerifyResult.ExitCode))$detail"
-        }
-        if ($portableVerifyResult.Output) {
-            Write-Host $portableVerifyResult.Output
-        }
         Invoke-WindowsLgplArchiveVerify -ArchivePath $stagedPortablePath -ArchiveLabel "staged Portable ZIP"
         $pendingOutputs += [pscustomobject]@{
             Source = $stagedPortablePath

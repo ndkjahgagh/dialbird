@@ -172,6 +172,23 @@ class ProfileSyncApprovalTest {
     }
 
     @Test
+    fun revocationAfterCheckpointWriteRollsBackProfileAndCheckpoint() = fixture {
+        seed()
+        val repo = UserSyncRepository(db, prefs, secrets)
+        val snapshot = repo.exportLocalPayload("fixture", System.currentTimeMillis())
+        val change = snapshot.copy(profiles = listOf(clearAdultPin.copy(deleted = true)))
+        var checks = 0
+        assertFailsWith<IllegalStateException> {
+            repo.applyMergedPayload(change, preSyncLocal = snapshot, allowParentalRelaxations = true,
+                approvalStillValid = { ++checks < 3 })
+        }
+        assertEquals(3, checks)
+        assertEquals(null, db.syncApplyCheckpointDao().getById("user_sync_apply"))
+        assertEquals(null, db.syncApplyCheckpointDao().getById("user_sync_apply:0"))
+        assertEquals(adult, db.userProfileDao().getById(adult.id))
+    }
+
+    @Test
     fun fiveAdminFailuresLockOutEvenTheCorrectPin() = fixture {
         seed(adminPin = true)
         pause(turnOffKids)

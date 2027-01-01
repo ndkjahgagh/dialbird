@@ -102,8 +102,12 @@ enum PlexBadgeHelper {
             }
             return (id: partId, details: tags.joined(separator: " · "))
         }
+        var counts: [String: Int] = [:]
+        for entry in described where !entry.details.isEmpty {
+            counts[entry.details, default: 0] += 1
+        }
         return described.enumerated().map { index, entry in
-            let isUnique = described.filter { $0.details == entry.details }.count == 1
+            let isUnique = counts[entry.details] == 1
             if entry.details.isEmpty {
                 return PlexVersionOption(id: entry.id, label: numbered(index + 1))
             }

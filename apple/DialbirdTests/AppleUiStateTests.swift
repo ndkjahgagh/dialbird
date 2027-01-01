@@ -367,6 +367,9 @@ final class AppleUiStateTests: XCTestCase {
         ])
         XCTAssertEqual(movie.withSelectedVersion(partId: 20).primaryPart?.id, 20)
 
+        let untagged = #"{"id":5,"Part":[{"id":50,"key":"/library/parts/50/a.mp4"}]}"#
+        let unknown = try title(fullHd + "," + untagged)
+        XCTAssertEqual(options(unknown).last?.label, "Version 2")
         let twins = try title(fullHd + "," + sameFormat)
         XCTAssertEqual(options(twins).map(\.label), [
             "1080p · AAC · 10 Mbps · Version 1",

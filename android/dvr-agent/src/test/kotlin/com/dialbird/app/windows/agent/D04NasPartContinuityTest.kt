@@ -631,11 +631,20 @@ class D04NasPartContinuityTest {
             val (codeStaleRev, _, _) = getStream(mapOf("part" to "1", "rev" to dtoOnline.manifestRevision))
             assertEquals(409, codeStaleRev)
 
-            // Phase 3: Swapped SMB share with same relative filename fails explicitly (409) without shifting local slots.
+            // Phase 3: Swapped SMB share with same relative filename reports "unavailable" in manifest (NOT "absent")
+            // and fails explicitly (409) without shifting local slots.
             nasPresent.set(true)
             val differentShare = smbConfig.copy(host = "192.168.0.50", share = "other_dvr")
             creds.setSmbDvrConfig(differentShare)
             clockMs.addAndGet(3_600_000L)
+
+            val dtoSwapped = scheduleHandler.toCompanionDto(rec, precomputedSmbConfig = differentShare)
+            assertEquals("unavailable", dtoSwapped.segments.first().availability)
+            assertEquals("seg_nas_0", dtoSwapped.segments.first().segmentId)
+
+            val unconfiguredSmb = smbConfig.copy(enabled = false)
+            val dtoUnconfigured = scheduleHandler.toCompanionDto(rec, precomputedSmbConfig = unconfiguredSmb)
+            assertEquals("unavailable", dtoUnconfigured.segments.first().availability)
 
             val (codeSwapped0, _, _) = getStream(mapOf("part" to "0"))
             assertEquals(409, codeSwapped0)
@@ -793,6 +802,54 @@ class D04NasPartContinuityTest {
             )
             val (part0Code, _, _) = parseHttpResponse(part0Out.toByteArray())
             assertEquals(404, part0Code)
+
+            // HEAD request for segment 0 returns 404 with empty body; HEAD for local segment returns 200 with empty body.
+            val headAbsentOut = ByteArrayOutputStream()
+            streamHandler.routeStreamRequest(
+                method = "HEAD",
+                path = "/api/dvr/recordings/$recId/stream",
+                query = mapOf("segment" to "seg_nas_0", "rev" to rev),
+                headers = emptyMap(),
+                output = headAbsentOut,
+            )
+            val (headAbsentCode, _, headAbsentBody) = parseHttpResponse(headAbsentOut.toByteArray())
+            assertEquals(404, headAbsentCode)
+            assertTrue(headAbsentBody.isEmpty() || headAbsentBody.decodeToString().contains("error"))
+
+            val headLocalOut = ByteArrayOutputStream()
+            streamHandler.routeStreamRequest(
+                method = "HEAD",
+                path = "/api/dvr/recordings/$recId/stream",
+                query = mapOf("segment" to "seg_local_index.m3u8", "rev" to rev),
+                headers = emptyMap(),
+                output = headLocalOut,
+            )
+            val (headLocalCode, _, headLocalBody) = parseHttpResponse(headLocalOut.toByteArray())
+            assertEquals(200, headLocalCode)
+            assertEquals(0, headLocalBody.size)
+
+            // Stale manifestRevision MUST return 409 Conflict even when ?segment= is specified (B-M19).
+            val staleSegOut = ByteArrayOutputStream()
+            streamHandler.routeStreamRequest(
+                method = "GET",
+                path = "/api/dvr/recordings/$recId/stream",
+                query = mapOf("segment" to "seg_local_index.m3u8", "rev" to "0000000000000000"),
+                headers = emptyMap(),
+                output = staleSegOut,
+            )
+            val (staleSegCode, _, _) = parseHttpResponse(staleSegOut.toByteArray())
+            assertEquals(409, staleSegCode)
+
+            val staleChildOut = ByteArrayOutputStream()
+            streamHandler.routeStreamRequest(
+                method = "GET",
+                path = "/api/dvr/recordings/$recId/stream/variants/720p.m3u8",
+                query = mapOf("segment" to "seg_local_index.m3u8", "rev" to "0000000000000000"),
+                headers = emptyMap(),
+                output = staleChildOut,
+            )
+            val (staleChildCode, _, _) = parseHttpResponse(staleChildOut.toByteArray())
+            assertEquals(409, staleChildCode)
         } finally {
             db.close()
             tempDir.deleteRecursively()

@@ -27,7 +27,7 @@ import com.dialbird.app.i18n.DesktopAppLocale
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
-import com.dialbird.app.recording.forSource
+import com.dialbird.app.data.db.deviceConnectionBudget
 import com.dialbird.app.ui.JvmPlatformArtworkHost
 import com.dialbird.app.ui.SavedRecordingPlayerFactory
 import com.dialbird.app.ui.settings.FeedbackEvents
@@ -419,21 +419,30 @@ internal class DesktopAppServices(
          * Resolves the local provider quota for a recording mirrored into [StreamCapacity.device],
          * returning null for Dispatcharr server-managed captures so they never consume a local slot (VP1-DSK-07).
          */
-        internal fun resolveMirroredRecordingQuota(
-            rec: Recording,
+        private fun mirroredRecordingQuotas(
             sources: List<PlaylistSourceEntity>,
             accountBySource: Map<String, String>,
-        ): ProviderQuota? {
-            if (rec.sourceId == Recording.NAS_SHARED_SOURCE_ID) return null
-            if (rec.originDevice?.contains("dispatcharr", ignoreCase = true) == true) return null
-            val source = sources.firstOrNull { it.id == rec.sourceId }
-            if (source != null && SourceType.fromString(source.sourceType) == SourceType.DISPATCHARR &&
-                rec.smbRelativePath.isNullOrBlank() && rec.safDocumentUri.isNullOrBlank() &&
-                !rec.originDevice.isNullOrBlank()
-            ) {
-                return null
+        ): (Recording) -> ProviderQuota? {
+            val bySource = sources.associateBy { it.id }
+            val limits = HashMap<String, Int>()
+            for (source in sources) {
+                if (!source.enabled) continue
+                val account = accountBySource[source.id] ?: source.id
+                limits[account] = minOf(limits[account] ?: Int.MAX_VALUE, source.deviceConnectionBudget)
             }
-            return ProviderQuota.forSource(rec.sourceId, sources, accountBySource)
+            return fun(rec: Recording): ProviderQuota? {
+                if (rec.sourceId == Recording.NAS_SHARED_SOURCE_ID) return null
+                if (rec.originDevice?.contains("dispatcharr", ignoreCase = true) == true) return null
+                val source = bySource[rec.sourceId]
+                if (source != null && SourceType.fromString(source.sourceType) == SourceType.DISPATCHARR &&
+                    rec.smbRelativePath.isNullOrBlank() && rec.safDocumentUri.isNullOrBlank() &&
+                    !rec.originDevice.isNullOrBlank()
+                ) {
+                    return null
+                }
+                val account = accountBySource[rec.sourceId] ?: rec.sourceId
+                return ProviderQuota(account, limits[account] ?: 1)
+            }
         }
 
         /** G01: Constructs the production Desktop read-only Local Media platform adapter (never NoOp). */
@@ -819,12 +828,14 @@ internal class DesktopAppServices(
                 ) { recordings, quotaInputs -> recordings to quotaInputs }
                     .collectLatest { (recordings, quotaInputs) ->
                         val (sources, accountBySource, dvrEnabled) = quotaInputs
+                        val quotaForRecording = mirroredRecordingQuotas(sources, accountBySource)
                         while (true) {
                             val now = System.currentTimeMillis()
                             val nextBoundary = recordingCapacityMirror.syncRecordings(
                                 recordings = if (dvrEnabled) recordings else emptyList(),
                                 nowMs = now,
-                            ) { rec -> resolveMirroredRecordingQuota(rec, sources, accountBySource) } ?: break
+                                quotaForRecording = quotaForRecording,
+                            ) ?: break
                             delay((nextBoundary - now).coerceIn(250L, 60_000L))
                         }
                     }

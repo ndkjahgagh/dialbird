@@ -6,6 +6,7 @@ import com.dialbird.app.cast.CastConnectionState
 import com.dialbird.app.cast.CastSessionUiState
 import com.dialbird.app.data.config.CommercialSkipMode
 import com.dialbird.app.data.config.EnabledAppModules
+import com.dialbird.app.data.config.FollowedProgrammeRule
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.JellyfinConfig
@@ -95,11 +96,13 @@ import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vm.dvr.AutoDvrDelegate
 import com.dialbird.app.vm.dvr.DispatcharrDvrDelegate
 import com.dialbird.app.vm.dvr.DvrSharedContext
+import com.dialbird.app.vm.localmedia.LocalMediaController
 import com.dialbird.app.vm.plex.PlexEndpointRouter
 import com.dialbird.app.vm.plex.PlexOfflineAlternateAvailableException
 import com.dialbird.app.vm.ux.WorkCopySourceKind
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodKind
+import kotlinx.serialization.SerializationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -302,6 +305,19 @@ class Round2CoreVmRemediationTest {
                     "Must NEVER open alternate download at the unplayed original version's viewOffsetMs (900_000L)",
                 )
                 assertEquals(2L, controller.selectedPartIdFor("42"), "Explicit version pin must stay on part 2")
+
+                // C-M4: Closing single player must persist final closingPosMs to the alternate download's progress slot.
+                engine.slotPositions[0] = 456_000L
+                engine.slotConfirmedPositions[0] = 456_000L
+                store.closeSinglePlayer()
+                assertTrue(
+                    awaitCondition {
+                        db.playbackProgressDao()
+                            .getByKey(PlaybackProgressEntity.buildKey("offline_vod", "dl-part-1"), UserProfileEntity.DEFAULT_ID)
+                            ?.positionMs == 456_000L
+                    },
+                    "closeSinglePlayer must persist final closingPosMs to offline_vod:dl-part-1 before clearing activePlexOfflineDownloadId",
+                )
             }
         } finally {
             http.shutdownForTest()
@@ -632,10 +648,12 @@ class Round2CoreVmRemediationTest {
                 assertTrue(store.hostLifecycle.savedRecordingPipActive)
                 assertEquals(0, store.hostLifecycle.backgroundPipEndedRevision.value)
 
-                // Unrelated/stale native slot open counter (1L) must be ignored.
+                // Unrelated/stale native slot open counter (1L), zero, and null wildcard must be ignored (C-M19).
                 store.onPictureInPictureStoppedWhileBackgrounded(1L)
-                assertEquals(0, engine.slot0.pauses.get(), "Stale/unrelated counter 1L must be ignored")
-                assertTrue(store.hostLifecycle.savedRecordingPipActive, "PiP must remain active on mismatched token")
+                store.onPictureInPictureStoppedWhileBackgrounded(0L)
+                store.onPictureInPictureStoppedWhileBackgrounded(null)
+                assertEquals(0, engine.slot0.pauses.get(), "Stale/unrelated counter 1L, 0L, or null wildcard must be ignored")
+                assertTrue(store.hostLifecycle.savedRecordingPipActive, "PiP must remain active on mismatched/wildcard token")
                 assertEquals(0, store.hostLifecycle.backgroundPipEndedRevision.value)
 
                 // Exact opaque host token fires pause once and increments backgroundPipEndedRevision.
@@ -697,10 +715,37 @@ class Round2CoreVmRemediationTest {
                 override val supportsSingleFilePicker: Boolean = true
             }
             val engine = PipFakeSlot0Engine()
+            val secretStore = com.dialbird.app.vm.core.InMemorySecretStore().apply {
+                setPlexConfig(
+                    PlexConfig(
+                        enabled = true,
+                        accountToken = "tok-px",
+                        clientIdentifier = "cid-px",
+                        serverName = "PX",
+                        serverMachineId = "px",
+                        serverAccessToken = "srv-tok",
+                        ownerUserUuid = "u",
+                        activeHomeUserUuid = "u",
+                        verifiedSingleUnprotectedOwnerUuid = "u",
+                        lanBaseUrls = listOf("https://px.example.com"),
+                    ),
+                )
+                setJellyfinConfig(
+                    JellyfinConfig(
+                        enabled = true,
+                        serverUrl = "https://jf.example.com",
+                        serverId = "S",
+                        userId = "u",
+                        accessToken = "jf-tok",
+                        deviceId = "dev-jf",
+                    ),
+                )
+            }
             Dispatchers.setMain(mainDisp)
             val store = DialbirdStore(
                 parentScope = scope,
                 prefs = prefs,
+                secretStore = secretStore,
                 dbProvider = { db },
                 playbackEngine = engine,
                 localMediaPlatform = fakeLocalPlatform,
@@ -740,9 +785,14 @@ class Round2CoreVmRemediationTest {
                         serverMachineId = jfServerKey,
                         ratingKey = "jellyfin",
                     )
+                    val sameProfileWrongUser = ownPlex.copy(
+                        plexUserUuid = "other-user",
+                        ratingKey = "wrong-user",
+                    )
                     dao.upsert(ownPlex)
                     dao.upsert(otherProfile)
                     dao.upsert(ownJf)
+                    dao.upsert(sameProfileWrongUser)
 
                     val pxItem = PlexMediaItem(
                         ratingKey = "900",
@@ -806,6 +856,25 @@ class Round2CoreVmRemediationTest {
                     assertEquals(
                         PlexOfflineProgressOutboxEntity.SYNC_STATE_PENDING,
                         dao.getByKey(owner, "u", jfServerKey, "jellyfin")?.syncState,
+                    )
+
+                    // LOW-26: Signing out Jellyfin in secretStore must exclude Jellyfin outbox rows even if UI state is stale.
+                    secretStore.clearJellyfinConfig()
+                    val signedOutJfStatus = store.refreshOutboxSyncStatus()
+                    assertEquals(
+                        listOf("first"),
+                        signedOutJfStatus.conflicts.map { it.ratingKey },
+                        "Stale UI Jellyfin state must NOT authorize outbox rows after secretStore clears credentials",
+                    )
+                    secretStore.setJellyfinConfig(
+                        JellyfinConfig(
+                            enabled = true,
+                            serverUrl = "https://jf.example.com",
+                            serverId = "S",
+                            userId = "u",
+                            accessToken = "jf-tok",
+                            deviceId = "dev-jf",
+                        ),
                     )
 
                     // --- G02: Auto-group Plex guid + Jellyfin providerIds + Local externalIds ---
@@ -928,6 +997,37 @@ class Round2CoreVmRemediationTest {
                     assertEquals(1, signedOutGroups.size, "Signed-out local edition must project before first resume")
                     assertEquals(WorkCopySourceKind.LOCAL_FILE, signedOutGroups.single().primaryCopy.sourceKind)
                     assertEquals(0L, signedOutGroups.single().primaryCopy.resumePositionMs)
+
+                    // LOW-27: Disabling localMedia hides local editions even when non-empty editions are passed in.
+                    val fakeLocal = com.dialbird.app.localmedia.LocalMediaEditionWithDetails(
+                        root = LocalMediaRootEntity(
+                            rootId = "r-disabled",
+                            deviceId = "d1",
+                            platformAccessRef = "file:///local",
+                            displayName = "Local",
+                            scope = LocalMediaRootEntity.SCOPE_DIRECTORY,
+                            permissionStatus = LocalMediaRootEntity.STATUS_GRANTED,
+                        ),
+                        edition = LocalMediaEditionEntity(
+                            editionId = "ed-disabled",
+                            rootId = "r-disabled",
+                            title = "Hidden When Disabled",
+                            durationMs = 3_600_000L,
+                        ),
+                        parts = emptyList(),
+                        tracks = emptyList(),
+                        progress = null,
+                    )
+                    val disabledLocalState = store.uiState.value.copy(
+                        enabledModules = store.uiState.value.enabledModules.copy(localMedia = false),
+                    )
+                    assertTrue(
+                        store.uxPersonalization.computeUnifiedWorkCopyGroups(
+                            state = disabledLocalState,
+                            localEditions = listOf(fakeLocal),
+                        ).isEmpty(),
+                        "LOW-27: Local editions must not project when enabledModules.localMedia=false",
+                    )
 
                     // Owner change via uiStateAccess synchronously clears stale work copy groups.
                     store.uiStateAccess.update {
@@ -1673,8 +1773,12 @@ class Round2CoreVmRemediationTest {
                 )
                 assertTrue(awaitCondition { engine.openCalls.size == 1 })
 
-                // Before decoder evidence (and even after first frame with empty codec), route stays unconfirmed.
+                    // Before decoder evidence (and even after first frame with empty codec), route stays unconfirmed.
                 engine.emitFirstFrame()
+                assertFalse(
+                    store.uiState.value.singlePlayer.isJellyfinTranscoding,
+                    "LOW-30: Opaque UNKNOWN Jellyfin route must NOT set isJellyfinTranscoding=true before decoder confirms",
+                )
                 val initialSummary = assertNotNull(store.playbackDiagnosticsFlow.value.routeSummary)
                 assertEquals(ConversionEvidence.UNKNOWN, initialSummary.conversionEvidence)
                 assertEquals("", initialSummary.confirmedMethod)
@@ -1686,6 +1790,22 @@ class Round2CoreVmRemediationTest {
                 assertFalse(
                     "Video converted" in initialText,
                     "Opaque Jellyfin transcode route must NOT claim 'Video converted' before decoder evidence: $initialText",
+                )
+
+                // Same-codec decoder output (hevc -> hevc) must keep UNKNOWN route unconfirmed.
+                engine.slot0Diagnostics = engine.slot0Diagnostics.copy(
+                    videoMime = "video/hevc",
+                    videoCodec = "hevc",
+                    videoBitrateKbps = 6_000,
+                    audioMime = "audio/mp4a-latm",
+                    bufferedDurationMs = 5_000L,
+                )
+                engine.emitVideoFormatChanged(1920, 1080, 24, 24f, 16f / 9f, "SDR")
+                assertTrue(awaitCondition { store.uiState.value.singlePlayer.decodedWidth == 1920 })
+                assertEquals(
+                    ConversionEvidence.UNKNOWN,
+                    store.playbackDiagnosticsFlow.value.routeSummary?.conversionEvidence,
+                    "Same-codec decoder output (hevc -> hevc) must NOT escalate UNKNOWN to DECODER_OBSERVED_TRANSCODE",
                 )
 
                 // Decoder reports H.264 output for HEVC source -> upgrades to DECODER_OBSERVED_TRANSCODE.
@@ -1723,6 +1843,492 @@ class Round2CoreVmRemediationTest {
             Dispatchers.resetMain()
             mainExec.shutdownNow()
             tmpDir.deleteRecursively()
+        }
+    }
+
+    // ==================== 10. Wave 3 Targeted Regression Suite (C-H1/C-H2/C-H6/C-M2/C-M9/C-M10/S01) ====================
+
+    @Test
+    fun cH1_transientSecretStoreNullNeverQuarantinesValidPendingBooking() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder<DialbirdDatabase>()
+            .setDriver(BundledSQLiteDriver())
+            .build()
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("w3-ch1-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
+        try {
+            val nowMs = 1_796_500_000_000L
+            val binding = DispatcharrDvrClient.computeDestinationBindingKey("https://a.example.com")
+            val reqId = "db_disp-1_42_valid_1"
+            db.dispatcharrPendingBookingDao().upsert(
+                DispatcharrPendingBookingEntity(
+                    requestId = reqId,
+                    sourceId = "disp-1",
+                    channelId = 42,
+                    programTitle = "Finals",
+                    rawStartEpochSec = nowMs / 1000L + 600L,
+                    rawEndEpochSec = nowMs / 1000L + 4_200L,
+                    paddedStartEpochSec = nowMs / 1000L + 600L,
+                    paddedEndEpochSec = nowMs / 1000L + 4_200L,
+                    submittedAtEpochMs = nowMs,
+                    status = DispatcharrPendingBookingEntity.STATUS_CHECKING,
+                    destinationBindingKey = binding,
+                ),
+            )
+            val failingSecrets = object : com.dialbird.app.data.config.SourceSecretProvider {
+                override fun getSecrets(sourceId: String): SourceSecrets =
+                    throw IllegalStateException("Transient secret store unavailable")
+                override fun setSecrets(sourceId: String, secrets: SourceSecrets) = Unit
+                override fun deleteSecrets(sourceId: String) = Unit
+                override fun allSecrets(): Map<String, SourceSecrets> = emptyMap()
+            }
+            val delegate = DispatcharrDvrDelegate(
+                DvrSharedContext(
+                    scope = parent,
+                    ui = FakeUi(),
+                    host = StubDvrHost(),
+                    platform = RecordingStubDvrPlatform(),
+                    secretStore = StubSmbSecrets(),
+                    dbProvider = { db },
+                    configMutex = Mutex(),
+                    toasts = ToastController(parent, mainImmediate = mainDisp),
+                    strings = StubStrings,
+                    ioDispatcher = Dispatchers.IO,
+                    mainImmediate = mainDisp,
+                    nowMs = { nowMs },
+                    sourceSecretProvider = failingSecrets,
+                    dispatcharrDvrClient = DispatcharrDvrClient(),
+                ),
+            )
+            delegate.refreshPendingBookings()
+            assertEquals(
+                DispatcharrPendingBookingEntity.STATUS_CHECKING,
+                db.dispatcharrPendingBookingDao().getByRequestId(reqId)?.status,
+                "Transient getSecrets() failure must NEVER permanently quarantine valid pending bookings",
+            )
+        } finally {
+            closeDatabaseAfterWork(scope = parent, db = db)
+            mainDisp.close()
+            mainExec.shutdownNow()
+        }
+    }
+
+    @Test
+    fun cH6_tmdbMovieAndTvSameNumericIdNeverCollide() {
+        val plexMovie = com.dialbird.app.vm.ux.WorkCopyOption(
+            copyKey = "plex:1",
+            workGroupKey = "tmdb:movie:1396",
+            sourceKind = WorkCopySourceKind.PLEX,
+            accountScope = "plex:srv:u",
+            itemId = "1",
+            title = "Movie 1396",
+            externalIds = mapOf("tmdb" to "movie:1396"),
+            profileId = UserProfileEntity.DEFAULT_ID,
+            underlyingItem = UnifiedContinueWatchingItem(
+                key = "plex:1",
+                source = ContinueWatchingSource.PLEX,
+                title = "Movie 1396",
+                positionMs = 10_000L,
+                durationMs = 6_000_000L,
+                updatedAtEpochMs = 1_000L,
+                completionPercent = 1,
+                plexItem = PlexMediaItem(ratingKey = "1", key = "/m/1", type = "movie", title = "Movie 1396"),
+            ),
+        )
+        val localTv = com.dialbird.app.vm.ux.WorkCopyOption(
+            copyKey = "local:tv1",
+            workGroupKey = "tmdb:tv:1396",
+            sourceKind = WorkCopySourceKind.LOCAL_FILE,
+            accountScope = "local:dev:root",
+            itemId = "tv1",
+            title = "TV Series 1396",
+            externalIds = mapOf("tmdb" to "tv:1396"),
+            profileId = UserProfileEntity.DEFAULT_ID,
+        )
+        val groups = com.dialbird.app.vm.ux.WorkCopyGroupingService.projectWorkCopyGroups(
+            profileId = UserProfileEntity.DEFAULT_ID,
+            copies = listOf(plexMovie, localTv),
+        )
+        assertEquals(
+            2,
+            groups.size,
+            "TMDB movie:1396 and tv:1396 MUST stay in separate groups",
+        )
+        assertEquals(
+            "series:81189",
+            com.dialbird.app.vm.ux.WorkCopyGroupingService.extractReliableExternalIds("tvdb://series/81189")["tvdb"],
+            "TVDB GUID extractor must preserve typed prefix and numeric ID",
+        )
+        assertEquals(
+            "81189",
+            com.dialbird.app.vm.ux.WorkCopyGroupingService.extractReliableExternalIds("tvdb://81189")["tvdb"],
+            "TVDB GUID extractor must keep plain numeric ID",
+        )
+    }
+
+    @Test
+    fun cM9_tunerCapacityClassifierHandlesJsonWrappedBusyAndRejectsGenericLimits() {
+        assertTrue(JellyfinLiveTuner.isPositiveTunerCapacityError(IOException("All tuners busy (error decoding JSON body)")))
+        assertTrue(JellyfinLiveTuner.isPositiveTunerCapacityError(IOException("HTTP 503 tuner capacity exceeded")))
+        assertFalse(JellyfinLiveTuner.isPositiveTunerCapacityError(IOException("HTTP 429 rate limit reached")))
+        assertFalse(JellyfinLiveTuner.isPositiveTunerCapacityError(IOException("No available stream for channel")))
+        assertFalse(JellyfinLiveTuner.isPositiveTunerCapacityError(IOException("Tuner unavailable")))
+        assertFalse(JellyfinLiveTuner.isPositiveTunerCapacityError(IOException("HTTP 401 unauthorized")))
+        assertFalse(JellyfinLiveTuner.isPositiveTunerCapacityError(IOException("HTTP 404 not found")))
+        assertFalse(JellyfinLiveTuner.isPositiveTunerCapacityError(IOException("HTTP 500 internal server error")))
+        assertFalse(JellyfinLiveTuner.isPositiveTunerCapacityError(SerializationException("Unexpected JSON token")))
+    }
+
+    @Test
+    fun cM10_autoDvrRetimeMatchingPlatformRowSkipsFallbackAndMismatchReArms() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder<DialbirdDatabase>()
+            .setDriver(BundledSQLiteDriver())
+            .build()
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("w3-cm10-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
+        try {
+            val nowMs = 1_796_500_000_000L
+            val nowSec = nowMs / 1000L
+            val src = PlaylistSourceEntity(
+                id = "s1",
+                name = "Live",
+                sourceType = SourceType.M3U_PLAYLIST.name,
+                classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                enabled = true,
+            )
+            val ch = ChannelEntity(
+                channelId = "ch-cm10",
+                sourceId = "s1",
+                streamRef = "https://example.invalid/live/cm10.ts",
+                tvgId = "cm10",
+                tvgIdLower = "cm10",
+                title = "News",
+                bucket = "News",
+            )
+            val rule = AutoDvrRuleEntity(
+                id = "rule-cm10",
+                label = "Prime",
+                ruleType = AutoDvrRuleTypes.CHANNEL_SHOW,
+                matchQuery = "Prime",
+                channelId = "ch-cm10",
+                enabled = true,
+            )
+            val origStart = (nowSec + 3_600L) * 1000L
+            val origEnd = (nowSec + 7_200L) * 1000L
+            val shiftedStart = (nowSec + 5_400L) * 1000L
+            val shiftedEnd = (nowSec + 9_000L) * 1000L
+            db.playlistSourceDao().upsert(src)
+            db.channelDao().insertBatch(listOf(ch))
+            db.autoDvrRuleDao().upsert(rule)
+            db.epgProgramDao().insertBatch(
+                listOf(
+                    EpgProgramEntity(
+                        sourceId = "s1",
+                        tvgIdLower = "cm10",
+                        startEpochSec = shiftedStart / 1000L,
+                        endEpochSec = shiftedEnd / 1000L,
+                        title = "Prime Retimed",
+                        catchupId = "uid-cm10",
+                    ),
+                ),
+            )
+            db.recordingDao().upsert(
+                Recording(
+                    id = "rec-cm10",
+                    channelId = "ch-cm10",
+                    sourceId = "s1",
+                    channelTitle = "News",
+                    groupKey = "News",
+                    feedKey = ch.canonicalKey,
+                    title = "Prime",
+                    startMs = origStart,
+                    endMs = origEnd,
+                    status = Recording.SCHEDULED,
+                    autoRuleId = "rule-cm10",
+                    programUid = "uid-cm10",
+                    alarmRevision = 1L,
+                    appliedAlarmRevision = 1L,
+                ),
+            )
+            // Case 1: Platform updates Room atomically and marks appliedAlarmRevision -> no fallback reschedule.
+            val matchingPlatform = object : RecordingStubDvrPlatform() {
+                override suspend fun retimeAutoDvrRecording(
+                    recordingId: String,
+                    newStartMs: Long,
+                    newEndMs: Long,
+                    newTitle: String,
+                    programUid: String,
+                ): Boolean {
+                    retimedIds.add(recordingId)
+                    db.recordingDao().updateScheduledWindow(recordingId, newStartMs, newEndMs, newTitle, programUid)
+                    val cur = db.recordingDao().find(recordingId)!!
+                    db.recordingDao().markAlarmRevisionApplied(recordingId, cur.alarmRevision)
+                    return true
+                }
+            }
+            var fallbackRescheduled = 0
+            val ui = FakeUi(MainUiState(sources = listOf(src), allEnabledChannels = listOf(ch), visibleChannels = listOf(ch)))
+            val delegate = AutoDvrDelegate(
+                ctx = DvrSharedContext(
+                    scope = parent,
+                    ui = ui,
+                    host = StubDvrHost(),
+                    platform = matchingPlatform,
+                    secretStore = StubSmbSecrets(),
+                    dbProvider = { db },
+                    configMutex = Mutex(),
+                    toasts = ToastController(parent, mainImmediate = mainDisp),
+                    strings = StubStrings,
+                    ioDispatcher = Dispatchers.IO,
+                    mainImmediate = mainDisp,
+                    nowMs = { nowMs },
+                    sourceSecretProvider = null,
+                    dispatcharrDvrClient = DispatcharrDvrClient(),
+                ),
+                rescheduleRetimedRecording = { fallbackRescheduled++ },
+            )
+            delegate.evaluateAutoDvrRules()
+            withTimeout(5_000L) {
+                while (db.recordingDao().find("rec-cm10")?.startMs != shiftedStart) delay(15L)
+            }
+            val after = assertNotNull(db.recordingDao().find("rec-cm10"))
+            assertEquals(shiftedStart, after.startMs)
+            assertEquals(2L, after.alarmRevision)
+            assertEquals(2L, after.appliedAlarmRevision)
+            assertEquals(0, fallbackRescheduled, "Matching platform retime must NOT invoke fallback rescheduler")
+
+            // Case 2: Platform returns true WITHOUT updating Room -> fallback persists AND invokes rescheduler.
+            val secondShiftStart = (nowSec + 6_000L) * 1000L
+            val secondShiftEnd = (nowSec + 9_600L) * 1000L
+            val oldEpg = db.epgProgramDao().getOverlappingForChannel("s1", "cm10", shiftedStart / 1000L - 10L, shiftedEnd / 1000L + 10L)
+            db.epgProgramDao().deleteByIds(oldEpg.map { it.id })
+            db.epgProgramDao().insertBatch(
+                listOf(
+                    EpgProgramEntity(
+                        sourceId = "s1",
+                        tvgIdLower = "cm10",
+                        startEpochSec = secondShiftStart / 1000L,
+                        endEpochSec = secondShiftEnd / 1000L,
+                        title = "Prime Retimed Again",
+                        catchupId = "uid-cm10",
+                    ),
+                ),
+            )
+            val mismatchPlatform = RecordingStubDvrPlatform().apply { handleRetimeInPlatform = true }
+            val delegateMismatch = AutoDvrDelegate(
+                ctx = DvrSharedContext(
+                    scope = parent,
+                    ui = ui,
+                    host = StubDvrHost(),
+                    platform = mismatchPlatform,
+                    secretStore = StubSmbSecrets(),
+                    dbProvider = { db },
+                    configMutex = Mutex(),
+                    toasts = ToastController(parent, mainImmediate = mainDisp),
+                    strings = StubStrings,
+                    ioDispatcher = Dispatchers.IO,
+                    mainImmediate = mainDisp,
+                    nowMs = { nowMs },
+                    sourceSecretProvider = null,
+                    dispatcharrDvrClient = DispatcharrDvrClient(),
+                ),
+                rescheduleRetimedRecording = { fallbackRescheduled++ },
+            )
+            delegateMismatch.evaluateAutoDvrRules()
+            withTimeout(5_000L) {
+                while (fallbackRescheduled == 0) delay(15L)
+            }
+            assertEquals(1, fallbackRescheduled, "Mismatched handledByPlatform=true must re-arm via fallback rescheduler")
+        } finally {
+            closeDatabaseAfterWork(scope = parent, db = db)
+            mainDisp.close()
+            mainExec.shutdownNow()
+        }
+    }
+
+    @Test
+    fun s01_partialDamagePerStoreRepairNeverWipesUnreadableStore() = runBlocking {
+        val tmpDir = Files.createTempDirectory("dialbird-w3-s01-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(File(tmpDir, "test.db"))
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("w3-s01-main")
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        val prefs = InMemoryPreferencesStore()
+        Dispatchers.setMain(mainDisp)
+        val store = DialbirdStore(
+            parentScope = scope,
+            prefs = prefs,
+            dbProvider = { db },
+            playbackEngine = PipFakeSlot0Engine(),
+            autoStartStartupLoads = false,
+            mainImmediate = mainDisp,
+            ioDispatcher = Dispatchers.IO,
+            defaultDispatcher = Dispatchers.Default,
+        )
+        try {
+            withContext(mainDisp) {
+                // Watchlist: UnreadableBase; Followed: valid base + corrupt delta (RecoverableBase).
+                UxPreferencesStore.replaceFollowedProgrammesAll(
+                    prefs,
+                    listOf(
+                        FollowedProgrammeRule(
+                            id = "f1",
+                            profileId = UserProfileEntity.DEFAULT_ID,
+                            titleQuery = "Playoffs",
+                        ),
+                    ),
+                )
+                prefs.edit(commit = true) {
+                    putString(UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON, "{unreadable-watchlist")
+                    remove(UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON + "_edits")
+                    putString(UxPreferenceKeys.KEY_FOLLOWED_PROGRAMMES_JSON + "_edits", "{corrupt-follow-edits")
+                }
+                val before = store.refreshPersonalizationHealth()
+                assertTrue(before.watchlistDamaged)
+                assertFalse(before.canKeepRecoverableWatchlist)
+                assertTrue(before.followedDamaged)
+                assertTrue(before.canKeepRecoverableFollowed)
+
+                // Safe legacy wrapper with keepRecoverableBase=true repairs ONLY followed, leaving unreadable watchlist intact.
+                val after = store.repairPersonalizationStore(
+                    watchlist = true,
+                    followed = true,
+                    keepRecoverableBase = true,
+                )
+                assertTrue(after.watchlistDamaged, "Unreadable watchlist MUST remain untouched when keepRecoverableBase=true")
+                assertEquals("{unreadable-watchlist", prefs.getString(UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON, ""))
+                assertFalse(after.followedDamaged, "Recoverable followed store should be repaired cleanly")
+                assertEquals(1, UxPreferencesStore.readFollowedProgrammes(prefs).size)
+
+                // Direct per-store call asking to keep base on unreadable watchlist also refuses to wipe it.
+                val stillDamaged = store.repairPersonalizationPerStore(
+                    repairWatchlist = true,
+                    keepWatchlistBase = true,
+                    repairFollowed = false,
+                    keepFollowedBase = false,
+                )
+                assertTrue(stillDamaged.watchlistDamaged)
+                assertEquals("{unreadable-watchlist", prefs.getString(UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON, ""))
+            }
+        } finally {
+            closeDatabaseAfterWork(
+                scope = scope,
+                db = db,
+                store = store,
+                onBeforeJoin = { withContext(mainDisp) { store.onCleared() } },
+            )
+            Dispatchers.resetMain()
+            mainExec.shutdownNow()
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cH2_refreshIfProfileMatchesNeverFlipsActiveProfileAndD06RejectsDeletedAndStaleTrigger() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder<DialbirdDatabase>()
+            .setDriver(BundledSQLiteDriver())
+            .build()
+        val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("w3-ch2-d06-main")
+        val parent = CoroutineScope(SupervisorJob() + mainDisp)
+        try {
+            // C-H2: LocalMediaController switched to prof-2 must ignore refreshIfProfileMatches("default").
+            val controller = LocalMediaController(
+                parent = parent,
+                dbProvider = { db },
+                ioDispatcher = Dispatchers.IO,
+                initialProfileId = UserProfileEntity.DEFAULT_ID,
+            )
+            controller.onProfileChanged("prof-2")
+            assertEquals("prof-2", controller.activeProfileId)
+            controller.refreshIfProfileMatches(UserProfileEntity.DEFAULT_ID)
+            assertEquals(
+                "prof-2",
+                controller.activeProfileId,
+                "refreshIfProfileMatches(oldProfile) must NEVER overwrite activeProfileId",
+            )
+            controller.onCleared()
+
+            // D06 (C-M2 & LOW-25): Deleted row in store does not pop banner; stale alarm trigger rejected.
+            val t1 = 1_796_500_000L
+            val t2 = t1 + 1_800L
+            val staleRem = ReminderEntity(
+                reminderId = "rem-stale",
+                title = "Game",
+                subtitle = "Ch 1",
+                channelId = "ch-1",
+                gameId = "",
+                triggerEpochSec = t1,
+                fired = false,
+            )
+            val ui = FakeUi(
+                MainUiState(
+                    enabledModules = EnabledAppModules(iptvLive = true),
+                    reminders = listOf(staleRem.copy(triggerEpochSec = t2)),
+                    allEnabledChannels = listOf(
+                        ChannelEntity(
+                            channelId = "ch-1",
+                            sourceId = "src-1",
+                            streamRef = "https://example.invalid/1.ts",
+                            title = "Ch 1",
+                            bucket = "Sports",
+                        ),
+                    ),
+                ),
+            )
+            val deletedStore = object : ReminderStore {
+                override suspend fun pruneExpired(cutoffSec: Long) = Unit
+                override suspend fun getById(reminderId: String): ReminderEntity? = null
+                override suspend fun upsert(reminder: ReminderEntity) = Unit
+                override suspend fun markFired(reminderId: String) = Unit
+                override suspend fun deleteById(reminderId: String) = Unit
+                override suspend fun channelById(channelId: String): ChannelEntity? = null
+                override suspend fun customGroupFor(channelId: String): String? = null
+            }
+            val fakeAlarms = object : ReminderAlarms {
+                override var activeBannerReminderId: String? = null
+                override fun schedule(reminder: ReminderEntity) = true
+                override fun cancel(reminderId: String) = Unit
+                override fun postNotificationNow(reminder: ReminderEntity) = true
+                override fun parentRules() = ParentRules()
+                override fun registerForegroundEntityHandler(handler: ((ReminderEntity) -> Boolean)?) = Unit
+                override fun registerForegroundHandler(handler: ((String) -> Boolean)?) = Unit
+            }
+            val ch = ui.value.allEnabledChannels.single()
+            val remCtrl = ReminderController(
+                parent = parent,
+                ui = ui,
+                host = object : ReminderHost {
+                    override fun isHostForeground() = true
+                    override fun isSavedRecordingOpen() = false
+                    override fun enabledChannel(channelId: String) = if (channelId == "ch-1") ch else null
+                    override fun hasEnabledChannel(channelId: String) = channelId == "ch-1"
+                    override fun allowsChannelId(channelId: String) = true
+                    override fun tune(channel: ChannelEntity, gameId: String?) = Unit
+                },
+                store = deletedStore,
+                alarms = fakeAlarms,
+                toasts = ToastController(parent, mainImmediate = mainDisp),
+                strings = StubStrings,
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = mainDisp,
+                nowMs = { t1 * 1000L },
+                watcherPollIntervalMs = 50L,
+            )
+            assertFalse(
+                remCtrl.handleForegroundAlarmReminderSync(staleRem),
+                "LOW-25: Stale OS alarm with old triggerEpochSec must be rejected",
+            )
+            ui.update { it.copy(reminders = listOf(staleRem)) }
+            withContext(mainDisp) { remCtrl.startReminderWatcher() }
+            delay(150L)
+            assertNull(
+                ui.value.activeReminderBanner,
+                "C-M2: Watcher must NOT pop banner when store.getById returns null (deleted reminder)",
+            )
+            remCtrl.stopWatcher()
+            remCtrl.onCleared()
+        } finally {
+            closeDatabaseAfterWork(scope = parent, db = db)
+            mainDisp.close()
+            mainExec.shutdownNow()
         }
     }
 }

@@ -54,7 +54,7 @@ fun BroadcastPickerDialog(
     unhealthyIds: Set<String> = emptySet(),
     onSelectFeed: (Int) -> Unit,
     onOfflineSelected: () -> Unit = {},
-    onAddToMultiView: (() -> Unit)? = null,
+    onAddToMultiView: ((Int) -> Unit)? = null,
     onOpenBoxScore: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
@@ -63,7 +63,7 @@ fun BroadcastPickerDialog(
     val listState = rememberLazyListState()
     val safeActive = activeIndex.coerceIn(0, (feeds.size - 1).coerceAtLeast(0))
     val targetIdx = if (isInPlayer) safeActive else recommendedIndex.coerceIn(0, (feeds.size - 1).coerceAtLeast(0))
-    val hasFooterActions = onAddToMultiView != null || onOpenBoxScore != null
+    val hasFooterActions = onOpenBoxScore != null
     val stableFeedKeys = remember(feeds) {
         val seen = HashMap<String, Int>(feeds.size)
         feeds.map { feed ->
@@ -93,9 +93,6 @@ fun BroadcastPickerDialog(
                         accentTint = DialbirdAccentText,
                         onClick = onOpenBoxScore,
                     )
-                }
-                if (onAddToMultiView != null) {
-                    DialbirdActionPill(stringResource(Res.string.sports_add_multiview), onClick = onAddToMultiView)
                 }
             }
         }) else null,
@@ -161,7 +158,19 @@ fun BroadcastPickerDialog(
                                 if (hint.isNotEmpty()) DialbirdMetadataTag(hint, DialbirdTextMuted)
                             }
                         }
-                        if (!isCurrent && !isOffline) {
+                        if (!isOffline && onAddToMultiView != null) {
+                            val add = stringResource(Res.string.nav_multi_view)
+                            val description = stringResource(
+                                if (isRec) Res.string.sports_add_multiview else Res.string.multiview_add_feed,
+                            )
+                            DialbirdActionPill(
+                                label = add,
+                                contentDescription = "$description, ${feed.title}",
+                                accentTint = DialbirdLiveGreen,
+                                modifier = Modifier.weight(0.8f, fill = false),
+                                onClick = { onAddToMultiView(idx) },
+                            )
+                        } else if (!isCurrent && !isOffline) {
                             Text(
                                 text = stringResource(Res.string.common_watch),
                                 color = if (isRec) DialbirdAccentText else DialbirdTextMuted,

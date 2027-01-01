@@ -353,8 +353,14 @@ fun RecordDialog(
     )
     var minutes by remember { mutableStateOf("60") }
     var prePaddingMin by remember { mutableIntStateOf(uiState.dvrPrePaddingMin) }
-    var postPaddingMin by remember(channel.channelId, startSec, endSec, isEndTimeInferred) {
+    var postPaddingMin by remember(channel.channelId, startSec, endSec) {
         mutableIntStateOf(suggestedPostPaddingMin)
+    }
+    var userEditedPostPadding by remember(channel.channelId, startSec, endSec) { mutableStateOf(false) }
+    LaunchedEffect(fromGuide, isEndTimeInferred, suggestedPostPaddingMin) {
+        if (!userEditedPostPadding && fromGuide && isEndTimeInferred) {
+            postPaddingMin = maxOf(postPaddingMin, suggestedPostPaddingMin)
+        }
     }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -690,15 +696,18 @@ fun RecordDialog(
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         )
+                        val paddingMeetsSuggestion = postPaddingMin >= INFERRED_END_SUGGESTED_POST_PADDING_MIN
                         DialbirdActionPill(
                             label = stringResource(
                                 Res.string.recordings_inferred_end_apply_padding_btn,
                                 INFERRED_END_SUGGESTED_POST_PADDING_MIN,
                             ),
-                            selected = postPaddingMin >= INFERRED_END_SUGGESTED_POST_PADDING_MIN,
+                            selected = false,
+                            enabled = !paddingMeetsSuggestion,
                             accentTint = DialbirdGold,
                             onClick = {
-                                postPaddingMin = INFERRED_END_SUGGESTED_POST_PADDING_MIN
+                                userEditedPostPadding = true
+                                postPaddingMin = maxOf(postPaddingMin, INFERRED_END_SUGGESTED_POST_PADDING_MIN)
                                 userChoseTargetLocation = true
                             },
                         )
@@ -785,7 +794,7 @@ fun RecordDialog(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(prePaddingLabel, color = DialbirdTextMuted, fontSize = 12.sp)
                     FlowRow(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        DvrPaddingPolicy.PRE_OPTIONS_MIN.forEach { mins ->
+                        DvrPaddingPolicy.preChoices(uiState.dvrPrePaddingMin).forEach { mins ->
                             val lbl = stringResource(Res.string.common_minutes_label, mins)
                             DialbirdActionPill(
                                 lbl,
@@ -805,7 +814,7 @@ fun RecordDialog(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(postPaddingLabel, color = DialbirdTextMuted, fontSize = 12.sp)
                 FlowRow(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    DvrPaddingPolicy.POST_OPTIONS_MIN.forEach { mins ->
+                    DvrPaddingPolicy.postChoices(uiState.dvrPostPaddingMin).forEach { mins ->
                         val lbl = stringResource(Res.string.common_minutes_plus_label, mins)
                         DialbirdActionPill(
                             lbl,
@@ -814,6 +823,7 @@ fun RecordDialog(
                             accentTint = DialbirdGold,
                             contentDescription = "$postPaddingLabel: $lbl",
                         ) {
+                            userEditedPostPadding = true
                             postPaddingMin = mins
                             userChoseTargetLocation = true
                         }

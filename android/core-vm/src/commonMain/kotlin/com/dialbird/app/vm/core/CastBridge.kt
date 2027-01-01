@@ -204,10 +204,8 @@ interface CastBridge {
         plexStopped: Boolean = false,
         plexPaused: Boolean = false,
     )
-    fun clearActiveCastState()
     fun castAccountForTarget(target: ActivePlaybackTarget?): String?
     fun onParentalRulesChanged(rules: ParentRules)
-    fun onCastChannelClick(rawChannel: ChannelEntity, allowed: Boolean)
     fun requestCastForTarget(target: ActivePlaybackTarget, startPositionMs: Long = 0L)
     fun executeCastTarget(target: ActivePlaybackTarget, startPositionMs: Long = 0L)
     fun commitCastSinglePlayerState(target: ActivePlaybackTarget, recordRecents: Boolean = true)
@@ -254,10 +252,8 @@ private object NoOpCastBridge : CastBridge {
         plexStopped: Boolean,
         plexPaused: Boolean,
     ) = Unit
-    override fun clearActiveCastState() = Unit
     override fun castAccountForTarget(target: ActivePlaybackTarget?): String? = null
     override fun onParentalRulesChanged(rules: ParentRules) = Unit
-    override fun onCastChannelClick(rawChannel: ChannelEntity, allowed: Boolean) = Unit
     override fun requestCastForTarget(target: ActivePlaybackTarget, startPositionMs: Long) = Unit
     override fun executeCastTarget(target: ActivePlaybackTarget, startPositionMs: Long) = Unit
     override fun commitCastSinglePlayerState(target: ActivePlaybackTarget, recordRecents: Boolean) = Unit

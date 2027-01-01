@@ -24,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -57,6 +58,7 @@ import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdChevronGlyph
 import com.dialbird.shared.ui.generated.resources.*
+import com.dialbird.app.ui.guide.SnapshotKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -88,9 +90,12 @@ fun ChannelContextMenuDialog(
     onSuggestEpgChannel: (suspend () -> String?)? = null,
     backupCandidates: List<ChannelEntity> = emptyList(),
     backupSources: List<PlaylistSourceEntity> = emptyList(),
+    backupPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
+    lookupBackup: ((String) -> ChannelEntity?)? = null,
     grouping: ChannelGrouping = ChannelGrouping.EMPTY,
     onEditGrouping: ((ChannelGrouping.Edit) -> Unit)? = null,
     onSetBackupChannelId: ((String?) -> Unit)? = null,
+    onSetBackupSlot: ((Int, String?) -> Unit)? = null,
     onCastChannel: (() -> Unit)? = null,
     onOpenExternal: (() -> Unit)?,
     onDismiss: () -> Unit,
@@ -110,9 +115,11 @@ fun ChannelContextMenuDialog(
     var showManualTvgInput by rememberSaveable(channel.channelId) { mutableStateOf(false) }
     var backupSearchQuery by rememberSaveable(channel.channelId) { mutableStateOf("") }
     var showBackupPicker by rememberSaveable(channel.channelId) { mutableStateOf(false) }
+    var editingBackup by rememberSaveable(channel.channelId) { mutableIntStateOf(0) }
+    val orderedBackups = remember(pref) { pref?.effectiveBackupChannelIds().orEmpty() }
     val hasActiveOverride = decMode != null || audioMode != null || curAudioOffset != 0 || curOffset != 0 ||
         (onEditGrouping != null && grouping.isManaged(channel.channelId)) ||
-        !pref?.customEpgTvgId.isNullOrBlank() || !pref?.backupChannelId.isNullOrBlank()
+        !pref?.customEpgTvgId.isNullOrBlank() || orderedBackups.isNotEmpty()
     var showAdvancedOverrides by rememberSaveable(channel.channelId) { mutableStateOf(hasActiveOverride) }
     val firstFocus = remember { FocusRequester() }
     var showExternalWarning by remember(channel.channelId) { mutableStateOf(false) }
@@ -384,17 +391,28 @@ fun ChannelContextMenuDialog(
                             channel, grouping, backupCandidates, backupSources, providers, isRtl, onEditGrouping,
                         )
                     }
-                    val activeBackupId = pref?.backupChannelId?.trim().orEmpty()
-                    val activeBackupCh = remember(activeBackupId, backupCandidates) {
-                        if (activeBackupId.isBlank()) null else backupCandidates.firstOrNull { it.channelId == activeBackupId }
+                    val activeBackupId = orderedBackups.firstOrNull().orEmpty()
+                    val backupRows by produceState(
+                        initialValue = emptyMap<String, ChannelEntity>(),
+                        orderedBackups, SnapshotKey(backupCandidates), SnapshotKey(backupPrefs), lookupBackup,
+                    ) {
+                        value = withContext(Dispatchers.Default) {
+                            resolveBackupRows(orderedBackups, backupPrefs) { id ->
+                                if (lookupBackup != null) lookupBackup(id)
+                                else backupCandidates.firstOrNull { it.channelId == id }
+                            }
+                        }
                     }
+                    val activeBackupCh = backupRows[activeBackupId]
                     val rankedBackups by produceState(
                         initialValue = emptyList<ChannelEntity>(),
                         showBackupPicker,
                         channel.channelId,
                         channel.canonicalKey,
                         channel.sourceId,
-                        backupCandidates,
+                        SnapshotKey(backupCandidates),
+                        SnapshotKey(backupPrefs),
+                        SnapshotKey(backupSources),
                         providers,
                         backupSearchQuery,
                     ) {
@@ -411,12 +429,14 @@ fun ChannelContextMenuDialog(
                                 providers = providers,
                                 query = q,
                                 sourceTypeById = backupSources.associate { it.id to it.sourceType },
+                                include = { backupPrefs[it.channelId]?.hidden != true },
                             )
                         }
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             text = when {
+                                onSetBackupSlot != null -> stringResource(Res.string.guide_ctx_backup_order)
                                 activeBackupCh != null -> stringResource(
                                     Res.string.guide_ctx_backup_active,
                                     backupChannelLabel(activeBackupCh, providers, isRtl),
@@ -436,7 +456,44 @@ fun ChannelContextMenuDialog(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            DialbirdActionPill(
+                            if (onSetBackupSlot != null) {
+                                repeat(ChannelPrefEntity.MAX_BACKUP_SLOTS) { slot ->
+                                    val id = orderedBackups.getOrNull(slot)
+                                    val slotLabel = stringResource(Res.string.guide_ctx_backup_slot, slot + 1)
+                                    val title = when {
+                                        id == null -> stringResource(Res.string.common_add)
+                                        else -> backupRows[id]?.let { backupChannelLabel(it, providers, isRtl) }
+                                            ?: stringResource(Res.string.err_channel_unavailable)
+                                    }
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        DialbirdActionPill(
+                                            label = "$slotLabel · $title",
+                                            selected = showBackupPicker && editingBackup == slot,
+                                            enabled = slot <= orderedBackups.size && backupCandidates.size > 1,
+                                        ) {
+                                            showBackupPicker = editingBackup != slot || !showBackupPicker
+                                            editingBackup = slot
+                                            backupSearchQuery = ""
+                                        }
+                                        if (id != null) {
+                                            if (slot > 0) {
+                                                DialbirdActionPill(label = stringResource(Res.string.a11y_move_up, slotLabel)) {
+                                                    showBackupPicker = false
+                                                    onSetBackupSlot(slot - 1, id)
+                                                }
+                                            }
+                                            val clear = stringResource(Res.string.common_clear)
+                                            DialbirdActionPill(label = clear, contentDescription = "$clear, $slotLabel") {
+                                                showBackupPicker = false
+                                                onSetBackupSlot(slot, null)
+                                            }
+                                        }
+                                    }
+                                }
+                            } else DialbirdActionPill(
                                 label = stringResource(if (showBackupPicker) Res.string.common_hide else Res.string.guide_ctx_backup_choose),
                                 selected = showBackupPicker,
                                 accentTint = DialbirdGold,
@@ -444,6 +501,7 @@ fun ChannelContextMenuDialog(
                             ) { showBackupPicker = !showBackupPicker }
                             if (activeBackupId.isNotEmpty()) {
                                 DialbirdActionPill(stringResource(Res.string.common_reset_default)) {
+                                    showBackupPicker = false
                                     onSetBackupChannelId(null)
                                 }
                             }
@@ -462,13 +520,16 @@ fun ChannelContextMenuDialog(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 rankedBackups.forEach { cand ->
+                                    if (backupPrefs[cand.channelId]?.hidden == true) return@forEach
                                     DialbirdActionPill(
                                         label = backupChannelLabel(cand, providers, isRtl),
-                                        selected = cand.channelId == activeBackupId,
+                                        selected = cand.channelId == orderedBackups.getOrNull(editingBackup),
+                                        enabled = editingBackup < orderedBackups.size || cand.channelId !in orderedBackups,
                                         accentTint = DialbirdGold,
                                         selectable = true,
                                     ) {
-                                        onSetBackupChannelId(cand.channelId)
+                                        if (onSetBackupSlot != null) onSetBackupSlot(editingBackup, cand.channelId)
+                                        else onSetBackupChannelId(cand.channelId)
                                         showBackupPicker = false
                                     }
                                 }

@@ -502,7 +502,7 @@ class SourceSyncController(
 
     internal fun syncSources(ids: Set<String>) {
         when {
-            ids.size == 1 -> syncSingleSource(ids.first())
+            ids.size == 1 -> requestSingleSource(ids.first(), displayedHold = null)
             ids.size > 1 -> syncDueSources(
                 LaunchSyncPlan(
                     action = LaunchSyncAction.FULL_SYNC,
@@ -1755,6 +1755,13 @@ class SourceSyncController(
     }
 
     fun syncSingleSource(sourceId: String) {
+        // Only a deliberate retry of a displayed hold can approve the same candidate.
+        // A queued run must not inherit approval or accept a different lineup.
+        val displayed = ui.value.sources.firstOrNull { it.id == sourceId }?.lastSyncError
+        requestSingleSource(sourceId, displayed?.takeIf { it.isNotBlank() && !ui.value.isMutationRestricted })
+    }
+
+    private fun requestSingleSource(sourceId: String, displayedHold: String?) {
         cancelPendingLaunchSync()
         // A5: Queue new or single-source requests while another refresh runs instead of silently dropping them.
         if (syncJob?.isActive == true) {
@@ -1764,6 +1771,7 @@ class SourceSyncController(
         val scopeTag = ActiveSyncScope.Sources(setOf(sourceId))
         resetActiveRunTracking()
         recordSourceProgress(sourceId, "playlist")
+        val retryProfile = ui.value.activeProfile.id
         launchManagedSync(
             scopeTag = scopeTag,
             initialStatus = str(VmStringKey.ERR_SYNCING_SOURCE),
@@ -1771,16 +1779,20 @@ class SourceSyncController(
             refreshSportsOnSuccess = true,
             forceSportsOnSuccess = false,
         ) { _, finishSync ->
+            val reviewedLineup = displayedHold?.let { error ->
+                withContext(ioDispatcher) { syncRepository.pendingLineupReview(sourceId, error) }
+            }?.takeIf { ui.value.activeProfile.id == retryProfile && !ui.value.isMutationRestricted }
             val summary = syncRepository.syncAllEnabledSources(
                 globalDefaultUserAgent = ui.value.defaultUserAgent,
                 marketPrefs = host.buildUserMarketPrefs(),
                 onlySourceIds = setOf(sourceId),
+                reviewedLineup = reviewedLineup,
                 onPlaylistFinished = ::markPlaylistDone,
                 onGuideFinished = ::markGuideDone,
                 onSourceProgress = ::recordSourceProgress,
             )
             val err = if (summary.syncedSources == 0 && summary.failedSources == 0 && summary.errorMessages.isEmpty()) {
-                syncRepository.syncSingleSource(sourceId, ui.value.defaultUserAgent, host.buildUserMarketPrefs()).also { singleErr ->
+                syncRepository.syncSingleSource(sourceId, ui.value.defaultUserAgent, host.buildUserMarketPrefs(), reviewedLineup).also { singleErr ->
                     if (singleErr == null) {
                         markPlaylistDone(sourceId)
                         markGuideDone(sourceId)
@@ -2354,7 +2366,7 @@ class SourceSyncController(
                     }
                 } else if (!outcome.existingSource) {
                     onSaved(true)
-                    if (source.enabled) syncSingleSource(source.id)
+                    if (source.enabled) requestSingleSource(source.id, displayedHold = null)
                 } else {
                     onSaved(true)
                     resumeInterruptedSyncScope(
@@ -2549,7 +2561,7 @@ class SourceSyncController(
     }
 
     fun refreshJellyfinLiveTv() {
-        if (ui.value.jellyfinLiveTvEnabled) syncSingleSource(SourceType.JELLYFIN_LIVE_SOURCE_ID)
+        if (ui.value.jellyfinLiveTvEnabled) requestSingleSource(SourceType.JELLYFIN_LIVE_SOURCE_ID, displayedHold = null)
     }
 
     internal fun targetMatchesSource(target: ActivePlaybackTarget?, sourceId: String): Boolean = when (target) {

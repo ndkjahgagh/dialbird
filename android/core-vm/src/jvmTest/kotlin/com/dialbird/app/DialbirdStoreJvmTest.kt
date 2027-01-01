@@ -143,6 +143,13 @@ class DialbirdStoreJvmTest {
             listeners.forEach { it.onFirstVideoFrame(slotId, url) }
         }
 
+        fun replacePreparation(slotId: Int) {
+            _slots.update { slots ->
+                val previous = slots.getValue(slotId)
+                slots + (slotId to previous.copy(prepGen = previous.prepGen + 1L))
+            }
+        }
+
         fun emitStreamUnavailable(slotId: Int, code: PlaybackErrorCode, message: String) {
             listeners.forEach { it.onStreamUnavailable(slotId, code, message) }
         }
@@ -712,6 +719,17 @@ class DialbirdStoreJvmTest {
                 Thread(r, "bg-player-callback").apply { isDaemon = true }
             }
             try {
+                // Hold Main until a new preparation owns the same tile on the same channel.
+                withContext(Dispatchers.Main) {
+                    bgExecutor.submit {
+                        engine.emitStreamUnavailable(0, PlaybackErrorCode.UNAVAILABLE, "Old stream failed")
+                    }.get()
+                    engine.replacePreparation(0)
+                }
+                withContext(Dispatchers.Main) {
+                    assertTrue(0 !in store.uiState.value.multiView.tileErrors)
+                    assertTrue(engine.focusedAudioCalls.isEmpty())
+                }
                 bgExecutor.submit {
                     engine.emitStreamUnavailable(0, PlaybackErrorCode.UNAVAILABLE, "Stream failed")
                 }.get()

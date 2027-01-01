@@ -231,8 +231,12 @@ internal class AndroidMpvObserverDelegate(
             }
 
             override fun event(eventId: Int) {
+                // Capture on the native event thread, before either the UI hop or the position read.
+                val observedSeekSeq = if (eventId == MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART) {
+                    seekAndRangeTracker.dispatchedSeekSeq(holder)
+                } else 0L
                 runOnMain {
-                    handleMpvEventOnMain(holder, eventId)
+                    handleMpvEventOnMain(holder, eventId, observedSeekSeq)
                 }
             }
         }
@@ -249,7 +253,7 @@ internal class AndroidMpvObserverDelegate(
         }
     }
 
-    private fun handleMpvEventOnMain(holder: AndroidMpvSlotHolder, eventId: Int) {
+    private fun handleMpvEventOnMain(holder: AndroidMpvSlotHolder, eventId: Int, observedSeekSeq: Long) {
         if (holder.isDisposedOrDestroying()) return
         if (eventId == MPVLib.MpvEvent.MPV_EVENT_START_FILE) {
             if (holder.reusedHandle && !holder.loadfileSubmitted) return
@@ -266,7 +270,7 @@ internal class AndroidMpvObserverDelegate(
                 holder.outputEpoch++
                 subtitleDelegate.refreshTracksAsync(holder, notifyListeners = true)
             }
-            MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> onPlaybackRestart(holder)
+            MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> onPlaybackRestart(holder, observedSeekSeq)
             MPVLib.MpvEvent.MPV_EVENT_END_FILE -> onEndFile(holder)
             MPVLib.MpvEvent.MPV_EVENT_SHUTDOWN -> {
                 holder.telemetryJob?.cancel()
@@ -394,9 +398,7 @@ internal class AndroidMpvObserverDelegate(
                         currentTimeSec = holder.lastKnownTimePosSec.takeIf { it.isFinite() },
                     )
                 }
-                if (metrics != null) {
-                    subtitleDelegate.applyVideoMetricsAndNotify(holder, metrics)
-                } else {
+                if (metrics == null || !subtitleDelegate.applyVideoMetricsAndNotify(holder, metrics)) {
                     publishSlotState(holder)
                 }
                 if (holder.isPlaying) {
@@ -412,7 +414,7 @@ internal class AndroidMpvObserverDelegate(
         }
     }
 
-    private fun onPlaybackRestart(holder: AndroidMpvSlotHolder) {
+    private fun onPlaybackRestart(holder: AndroidMpvSlotHolder, observedSeekSeq: Long) {
         holder.interruptOutputObservation()
         holder.playbackRestarted = true
         holder.isBuffering = false
@@ -435,7 +437,7 @@ internal class AndroidMpvObserverDelegate(
             }
             runOnMain {
                 if (holder.isDisposedOrDestroying()) return@runOnMain
-                val completed = seekAndRangeTracker.onPlaybackRestart(holder, liveTimePosSec)
+                val completed = seekAndRangeTracker.onPlaybackRestart(holder, liveTimePosSec, observedSeekSeq)
                 holder.lastKnownPositionMs = seekAndRangeTracker.confirmedPositionMs(holder)
                 holder.lastKnownTimePosSec = seekAndRangeTracker.confirmedTimePosSec(holder)
                 if (cacheStateJson != null) {

@@ -21,12 +21,6 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
     static let defaultBackgroundSessionIdentifier = "com.dialbird.app.vod.bgdownloads"
     private static let metadataFilename = ".dialbird_bg_transfers.json"
 
-    struct BackgroundTransferHandlers {
-        var destinationFilename: String
-        var onProgress: (@Sendable (Int64, Int64) -> Void)?
-        var onCompletion: (@Sendable (Result<URL, Error>) -> Void)?
-    }
-
     struct PersistedTransferMetadata: Codable, Equatable, Sendable {
         let downloadId: String
         let destinationFilename: String
@@ -56,14 +50,9 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
     private var hasInitialNetworkPath: Bool = false
     private var isUnmeteredWifiOrEthernet: Bool = false
     private var backgroundSessionsByCellular: [Bool: URLSession] = [:]
-    private var activeBackgroundTasks: [String: URLSessionDownloadTask] = [:]
-    private var taskIdToDownloadId: [Int: String] = [:]
-    private var transferHandlers: [String: BackgroundTransferHandlers] = [:]
     private var persistedMetadata: [String: PersistedTransferMetadata] = [:]
     private var redirectStates: [String: RedirectPolicyState] = [:]
-    private var pausedResumeData: [String: Data] = [:]
     private var backgroundEventsCompletionHandlers: [String: () -> Void] = [:]
-    private var backgroundCompletionObserver: (@Sendable (String, Result<URL, Error>) -> Void)?
 
     #if !os(tvOS)
     // Both are confined to the main queue.
@@ -145,15 +134,7 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
         lock.unlock()
     }
 
-    /// Registers a persistent observer notified when any background download finishes or fails
-    /// (including across cold app relaunch when per-request closures are no longer in memory).
-    func setBackgroundDownloadCompletionObserver(_ observer: (@Sendable (String, Result<URL, Error>) -> Void)?) {
-        lock.lock()
-        backgroundCompletionObserver = observer
-        lock.unlock()
-    }
-
-    // MARK: - Background URLSession Transfers (`URLSessionConfiguration.background`)
+    // MARK: - Finish legacy background URLSession transfers after an OS relaunch
 
     private static func metadataFileURL(in directory: URL) -> URL {
         directory.appendingPathComponent(metadataFilename, isDirectory: false)
@@ -223,106 +204,6 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
         _ = backgroundSession(allowsExpensiveAccess: allowsExpensive)
     }
 
-    /// Starts or resumes a background-capable offline media download inside `downloadsDirectoryURL`.
-    @discardableResult
-    func startBackgroundDownload(
-        downloadId: String,
-        request: URLRequest,
-        destinationFilename: String,
-        allowCellular: Bool = false,
-        allowPrivateLan: Bool = false,
-        customAuthHeaderNames: Set<String> = [],
-        onProgress: (@Sendable (Int64, Int64) -> Void)? = nil,
-        onCompletion: (@Sendable (Result<URL, Error>) -> Void)? = nil
-    ) -> Bool {
-        guard let url = request.url,
-              AppleStreamSecurity.isAllowedNetworkMediaURL(url),
-              let origin = AppleStreamSecurity.NormalizedOrigin(url: url),
-              !AppleNetworkAddressPolicy.isLoopbackOrMetadataHost(origin.host) else {
-            return false
-        }
-        let isLanHost = AppleStreamSecurity.isPrivateOrLanHostOrTunnel(origin.host)
-        if !allowPrivateLan && isLanHost {
-            return false
-        }
-        let safeFilename = Self.sanitizedFilename(destinationFilename)
-        guard !safeFilename.isEmpty else { return false }
-        ensureDirectoryExists()
-
-        var configuredRequest = request
-        configuredRequest.allowsExpensiveNetworkAccess = allowCellular
-        configuredRequest.allowsConstrainedNetworkAccess = allowCellular
-
-        let session = backgroundSession(allowsExpensiveAccess: allowCellular)
-        let meta = PersistedTransferMetadata(
-            downloadId: downloadId,
-            destinationFilename: safeFilename,
-            initialUrlString: url.absoluteString,
-            allowPrivateLan: allowPrivateLan,
-            customAuthHeaderNames: Array(customAuthHeaderNames)
-        )
-        let initialRedirectState = RedirectPolicyState(
-            initialOrigin: origin,
-            initialTargetIsLan: allowPrivateLan,
-            initialHostIsSplitDnsLan: allowPrivateLan && !isLanHost,
-            stillSameOrigin: true,
-            leftLanZone: false,
-            customAuthHeaderNames: customAuthHeaderNames
-        )
-        lock.lock()
-        let resumeData = pausedResumeData.removeValue(forKey: downloadId)
-        let task: URLSessionDownloadTask
-        if let resumeData {
-            task = session.downloadTask(withResumeData: resumeData)
-        } else {
-            task = session.downloadTask(with: configuredRequest)
-        }
-        task.taskDescription = downloadId
-        activeBackgroundTasks[downloadId] = task
-        taskIdToDownloadId[task.taskIdentifier] = downloadId
-        transferHandlers[downloadId] = BackgroundTransferHandlers(
-            destinationFilename: safeFilename,
-            onProgress: onProgress,
-            onCompletion: onCompletion
-        )
-        redirectStates[downloadId] = initialRedirectState
-        persistedMetadata[downloadId] = meta
-        persistMetadataLocked()
-        lock.unlock()
-        task.resume()
-        return true
-    }
-
-    func pauseBackgroundDownload(downloadId: String) {
-        lock.lock()
-        let task = activeBackgroundTasks.removeValue(forKey: downloadId)
-        if let task {
-            taskIdToDownloadId.removeValue(forKey: task.taskIdentifier)
-        }
-        lock.unlock()
-        task?.cancel(byProducingResumeData: { [weak self] data in
-            guard let self, let data, !data.isEmpty else { return }
-            self.lock.lock()
-            self.pausedResumeData[downloadId] = data
-            self.lock.unlock()
-        })
-    }
-
-    func cancelBackgroundDownload(downloadId: String) {
-        lock.lock()
-        let task = activeBackgroundTasks.removeValue(forKey: downloadId)
-        if let task {
-            taskIdToDownloadId.removeValue(forKey: task.taskIdentifier)
-        }
-        pausedResumeData.removeValue(forKey: downloadId)
-        transferHandlers.removeValue(forKey: downloadId)
-        redirectStates.removeValue(forKey: downloadId)
-        persistedMetadata.removeValue(forKey: downloadId)
-        persistMetadataLocked()
-        lock.unlock()
-        task?.cancel()
-    }
-
     static func sanitizedFilename(_ raw: String) -> String {
         let leaf = (raw as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !leaf.isEmpty, leaf != ".", leaf != "..", !leaf.contains("/"), !leaf.contains("\\") else {
@@ -340,7 +221,7 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        let downloadId = downloadIdForTask(task)
+        let downloadId = task.taskDescription
         lock.lock()
         let state: RedirectPolicyState
         if let downloadId, let existing = redirectStates[downloadId] {
@@ -409,17 +290,11 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        let downloadId = downloadIdForTask(downloadTask)
         let maxQuota = maxOfflineStorageBytes()
         if maxQuota > 0 && totalBytesWritten > maxQuota {
             downloadTask.cancel()
             return
         }
-        guard let downloadId else { return }
-        lock.lock()
-        let handler = transferHandlers[downloadId]?.onProgress
-        lock.unlock()
-        handler?(totalBytesWritten, totalBytesExpectedToWrite)
     }
 
     func urlSession(
@@ -427,19 +302,14 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
-        let downloadId = downloadIdForTask(downloadTask) ?? downloadTask.taskDescription ?? UUID().uuidString
+        guard let downloadId = downloadTask.taskDescription else { return }
         lock.lock()
-        let handlers = transferHandlers.removeValue(forKey: downloadId)
         let persisted = persistedMetadata.removeValue(forKey: downloadId)
         redirectStates.removeValue(forKey: downloadId)
-        activeBackgroundTasks.removeValue(forKey: downloadId)
-        taskIdToDownloadId.removeValue(forKey: downloadTask.taskIdentifier)
-        let observer = backgroundCompletionObserver
         persistMetadataLocked()
         lock.unlock()
 
-        let preferredName = (handlers?.destinationFilename.isEmpty == false ? handlers?.destinationFilename : nil)
-            ?? (persisted?.destinationFilename.isEmpty == false ? persisted?.destinationFilename : nil)
+        let preferredName = persisted?.destinationFilename
         let filename = preferredName.flatMap { Self.sanitizedFilename($0).isEmpty ? nil : Self.sanitizedFilename($0) }
             ?? Self.sanitizedFilename("\(downloadId).mp4")
         guard !filename.isEmpty else { return }
@@ -447,50 +317,22 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
         let destinationURL = downloadsDirectoryURL.appendingPathComponent(filename, isDirectory: false).standardizedFileURL
         let rootPath = downloadsDirectoryURL.standardizedFileURL.path
         let normalizedRoot = rootPath.hasSuffix("/") ? rootPath : "\(rootPath)/"
-        guard destinationURL.path.hasPrefix(normalizedRoot) else {
-            let err = CocoaError(.fileWriteNoPermission)
-            handlers?.onCompletion?(.failure(err))
-            observer?(downloadId, .failure(err))
-            return
-        }
-        do {
-            let fm = FileManager.default
-            if fm.fileExists(atPath: destinationURL.path) {
-                try fm.removeItem(at: destinationURL)
-            }
-            try fm.moveItem(at: location, to: destinationURL)
-            handlers?.onCompletion?(.success(destinationURL))
-            observer?(downloadId, .success(destinationURL))
-        } catch {
-            handlers?.onCompletion?(.failure(error))
-            observer?(downloadId, .failure(error))
+        guard destinationURL.path.hasPrefix(normalizedRoot) else { return }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path) {
+            _ = try? fm.replaceItemAt(destinationURL, withItemAt: location)
+        } else {
+            try? fm.moveItem(at: location, to: destinationURL)
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error else { return }
-        let downloadId = downloadIdForTask(task)
-        let nsErr = error as NSError
-        if let resumeData = nsErr.userInfo[NSURLSessionDownloadTaskResumeData] as? Data,
-           let downloadId, !resumeData.isEmpty {
-            lock.lock()
-            pausedResumeData[downloadId] = resumeData
-            lock.unlock()
-        }
-        guard let downloadId else { return }
+        guard error != nil, let downloadId = task.taskDescription else { return }
         lock.lock()
-        let handler = transferHandlers.removeValue(forKey: downloadId)?.onCompletion
-        let observer = backgroundCompletionObserver
-        activeBackgroundTasks.removeValue(forKey: downloadId)
-        taskIdToDownloadId.removeValue(forKey: task.taskIdentifier)
+        defer { lock.unlock() }
         redirectStates.removeValue(forKey: downloadId)
-        if pausedResumeData[downloadId] == nil {
-            persistedMetadata.removeValue(forKey: downloadId)
-            persistMetadataLocked()
-        }
-        lock.unlock()
-        handler?(.failure(error))
-        observer?(downloadId, .failure(error))
+        persistedMetadata.removeValue(forKey: downloadId)
+        persistMetadataLocked()
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
@@ -508,13 +350,6 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, URLSessi
                 handler()
             }
         }
-    }
-
-    private func downloadIdForTask(_ task: URLSessionTask) -> String? {
-        lock.lock()
-        let mapped = taskIdToDownloadId[task.taskIdentifier]
-        lock.unlock()
-        return mapped ?? task.taskDescription
     }
 
     // MARK: - VodDownloadPlatformHost

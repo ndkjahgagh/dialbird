@@ -402,6 +402,10 @@ internal fun GameHubTab(
                             activeTimeZone = activeTimeZone,
                             use24Hour = state.use24HourTime,
                             primaryActionKindOverride = resolvedActions.primaryActionKind,
+                            onAddGame = if (g.canAddLiveGame(state)) ({
+                                if (g.feeds.size == 1) viewModel.addGameToMultiView(g, 0)
+                                else broadcastPickerGame = g
+                            }) else null,
                             boxScoreAction = if (canShowBoxScore) {
                                 {
                                     val label = stringResource(Res.string.sports_box_score_button)
@@ -490,9 +494,8 @@ internal fun GameHubTab(
                 viewModel.openGameInSinglePlayer(g, idx)
             },
             onOfflineSelected = { viewModel.showToast(feedOfflineToast) },
-            onAddToMultiView = if (g.hasTvMultiViewAction(state)) ({
-                broadcastPickerGame = null
-                viewModel.addGameToMultiView(g, recIdx)
+            onAddToMultiView = if (g.canAddLiveGame(state)) ({ idx ->
+                if (viewModel.playback.addLiveChannelToMultiView(g.feeds[idx].channelId)) broadcastPickerGame = null
             }) else null,
             onOpenBoxScore = if (!state.effectiveParentRules.restricted && (g.isLive || g.isCompleted) && g.league.isNotBlank() && (g.espnEventId.isNotBlank() || g.gameId.isNotBlank())) ({
                 broadcastPickerGame = null
@@ -519,6 +522,7 @@ internal fun GameScorecard(
     longClickLabel: String? = null,
     primaryActionKindOverride: PrimaryActionKind? = null,
     boxScoreAction: (@Composable () -> Unit)? = null,
+    onAddGame: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val activeLocale = rememberActiveDialbirdLocale()
@@ -729,6 +733,15 @@ internal fun GameScorecard(
                 if (boxScoreAction != null) {
                     Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) { boxScoreAction() }
                 }
+            }
+            if (onAddGame != null) {
+                val label = stringResource(Res.string.multiview_add_feed)
+                DialbirdActionPill(
+                    label = label,
+                    contentDescription = "$label, ${game.title.ifBlank { game.shortTitle }}",
+                    accentTint = DialbirdLiveGreen,
+                    onClick = onAddGame,
+                )
             }
         }
     }

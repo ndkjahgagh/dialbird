@@ -39,6 +39,17 @@ internal fun backupChannelLabel(channel: ChannelEntity, providers: Map<String, S
     }.joinToString(" · ") { LocaleFormatters.bidiWrap(it, isRtl) }
 }
 
+internal fun resolveBackupRows(
+    orderedIds: List<String>,
+    prefs: Map<String, com.dialbird.app.data.db.ChannelPrefEntity>,
+    lookup: (String) -> ChannelEntity?,
+): Map<String, ChannelEntity> = buildMap {
+    for (id in orderedIds) {
+        if (prefs[id]?.hidden == true) continue
+        lookup(id)?.let { put(id, it) }
+    }
+}
+
 internal fun rankedBackupChannels(
     primary: ChannelEntity,
     channels: List<ChannelEntity>,

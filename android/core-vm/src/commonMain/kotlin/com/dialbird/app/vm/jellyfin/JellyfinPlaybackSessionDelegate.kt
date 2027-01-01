@@ -69,6 +69,7 @@ internal class JellyfinPlaybackSessionDelegate(
     private data class SavedStopRecord(
         val revision: Long,
         val scopeKey: String,
+        val queueRevision: Long,
     )
 
     private data class RemoteBaselineSnapshot(
@@ -591,6 +592,7 @@ internal class JellyfinPlaybackSessionDelegate(
                     serverMachineId = saved.scopeKey,
                     ratingKey = itemId,
                     expectedUpdatedAtEpochMs = saved.revision,
+                    expectedQueueRevision = saved.queueRevision,
                     syncedAtEpochMs = vmCurrentTimeMs(),
                 )
             }
@@ -923,7 +925,10 @@ internal class JellyfinPlaybackSessionDelegate(
                     ),
                 )
             }.getOrNull() ?: return@withContext null
-            SavedStopRecord(revision = revision, scopeKey = scopeKey)
+            val savedQueueRevision = runSuspendCatching {
+                dao.getByKey(profileId, cleanUser, scopeKey, cleanItem)?.queueRevision
+            }.getOrNull() ?: 0L
+            SavedStopRecord(revision = revision, scopeKey = scopeKey, queueRevision = savedQueueRevision)
         }
     }
 
@@ -956,15 +961,29 @@ internal class JellyfinPlaybackSessionDelegate(
         return cleanServerId.isEmpty() && legacyScope.isNotEmpty() && entry.serverMachineId == legacyScope
     }
 
+    private fun outboxScopesForRead(
+        cfg: JellyfinConfig,
+        explicitServerMachineId: String?,
+    ): List<String> {
+        val explicit = explicitServerMachineId?.trim()?.takeIf { it.isNotEmpty() }
+        if (explicit != null) return listOf(explicit)
+        val canonical = PlexOfflineOutboxSyncer.jellyfinServerId(cfg.serverUrl, cfg.serverId)
+        val legacy = PlexOfflineOutboxSyncer.jellyfinServerId(cfg.serverUrl)
+        return listOf(canonical, legacy).filter { it.isNotEmpty() }.distinct()
+    }
+
     suspend fun getOutboxConflicts(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> {
         val db = ctx.dbProvider ?: return emptyList()
         return withContext(ctx.ioDispatcher) {
             val cfg = runSuspendCatching { ctx.secretStore.getJellyfinConfig() }.getOrNull()
                 ?.takeIf { it.isConfigured } ?: return@withContext emptyList()
-            val targetScope = serverMachineId?.trim()?.takeIf { it.isNotEmpty() }
-                ?: PlexOfflineOutboxSyncer.jellyfinServerId(cfg.serverUrl, cfg.serverId).takeIf { it.isNotEmpty() }
-            PlexOfflineOutboxSyncer.getConflicts(db(), targetScope)
-                .filter { isOwnedByActiveJellyfinSession(it, cfg) }
+            val scopes = outboxScopesForRead(cfg, serverMachineId)
+            val rows = if (scopes.isEmpty()) {
+                emptyList()
+            } else {
+                scopes.flatMap { PlexOfflineOutboxSyncer.getConflicts(db(), it) }
+            }
+            rows.filter { isOwnedByActiveJellyfinSession(it, cfg) }
         }
     }
 
@@ -973,10 +992,9 @@ internal class JellyfinPlaybackSessionDelegate(
         return withContext(ctx.ioDispatcher) {
             val cfg = runSuspendCatching { ctx.secretStore.getJellyfinConfig() }.getOrNull()
                 ?.takeIf { it.isConfigured } ?: return@withContext emptyList()
-            val targetScope = serverMachineId?.trim()?.takeIf { it.isNotEmpty() }
-                ?: PlexOfflineOutboxSyncer.jellyfinServerId(cfg.serverUrl, cfg.serverId).takeIf { it.isNotEmpty() }
-            val rows = if (targetScope != null) {
-                PlexOfflineOutboxSyncer.getBlocked(db(), targetScope)
+            val scopes = outboxScopesForRead(cfg, serverMachineId)
+            val rows = if (scopes.isNotEmpty()) {
+                scopes.flatMap { PlexOfflineOutboxSyncer.getBlocked(db(), it) }
             } else {
                 PlexOfflineOutboxSyncer.getActionable(db(), null)
                     .filter { it.syncState == PlexOfflineProgressOutboxEntity.SYNC_STATE_BLOCKED }
@@ -990,10 +1008,13 @@ internal class JellyfinPlaybackSessionDelegate(
         return withContext(ctx.ioDispatcher) {
             val cfg = runSuspendCatching { ctx.secretStore.getJellyfinConfig() }.getOrNull()
                 ?.takeIf { it.isConfigured } ?: return@withContext emptyList()
-            val targetScope = serverMachineId?.trim()?.takeIf { it.isNotEmpty() }
-                ?: PlexOfflineOutboxSyncer.jellyfinServerId(cfg.serverUrl, cfg.serverId).takeIf { it.isNotEmpty() }
-            PlexOfflineOutboxSyncer.getActionable(db(), targetScope)
-                .filter { isOwnedByActiveJellyfinSession(it, cfg) }
+            val scopes = outboxScopesForRead(cfg, serverMachineId)
+            val rows = if (scopes.isEmpty()) {
+                emptyList()
+            } else {
+                scopes.flatMap { PlexOfflineOutboxSyncer.getActionable(db(), it) }
+            }
+            rows.filter { isOwnedByActiveJellyfinSession(it, cfg) }
         }
     }
 
@@ -1079,7 +1100,13 @@ internal class JellyfinPlaybackSessionDelegate(
             val progress = db.playbackProgressDao()
             for (row in pending) {
                 outbox.markSyncedIfRevisionMatches(
-                    profileId, user, row.serverMachineId, row.ratingKey, row.updatedAtEpochMs, retiredAtMs,
+                    profileId = profileId,
+                    plexUserUuid = user,
+                    serverMachineId = row.serverMachineId,
+                    ratingKey = row.ratingKey,
+                    expectedUpdatedAtEpochMs = row.updatedAtEpochMs,
+                    expectedQueueRevision = row.queueRevision,
+                    syncedAtEpochMs = retiredAtMs,
                 )
             }
             for (key in keys) progress.deleteByKey("jellyfin:$key", profileId)

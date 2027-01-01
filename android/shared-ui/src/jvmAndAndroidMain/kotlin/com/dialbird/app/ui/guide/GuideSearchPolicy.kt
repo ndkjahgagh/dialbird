@@ -5,6 +5,10 @@ import com.dialbird.app.EpgSearchResult
 import com.dialbird.app.LiveNowSearchHit
 import com.dialbird.app.LiveSearchMatchKind
 import com.dialbird.app.MainUiState
+import com.dialbird.app.GuideResultPages
+import com.dialbird.app.jellyfin.JellyfinItem
+import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.vm.ProfileController
@@ -16,10 +20,24 @@ import kotlinx.coroutines.withContext
 
 internal enum class GuideSearchTab { CHANNELS, PROGRAMS, LIBRARY }
 
+internal fun guideResultTab(
+    manual: GuideSearchTab?,
+    savedSearch: Boolean,
+    channelsEmpty: Boolean,
+    hasPrograms: Boolean,
+): GuideSearchTab = manual ?: if (savedSearch || (channelsEmpty && hasPrograms)) {
+    GuideSearchTab.PROGRAMS
+} else {
+    GuideSearchTab.CHANNELS
+}
+
 /** Explicit search lifecycle state so provider/DB errors never masquerade as loading or empty results (S01). */
 internal sealed interface GuideSearchOutcome<out T> {
     data object Loading : GuideSearchOutcome<Nothing>
-    data class Success<T>(val items: List<T>) : GuideSearchOutcome<T>
+    data class Success<T>(val items: List<T>) : GuideSearchOutcome<T> {
+        var inputTime: Long = 0
+        var generation: Long = 0
+    }
     data class Error(val message: String? = null) : GuideSearchOutcome<Nothing>
 }
 
@@ -115,13 +133,32 @@ internal suspend fun searchGuideLibrary(state: MainUiState, query: String): List
             query.isBlank() || (rules.restricted && rules.lockReplays)
         ) return@withContext emptyList()
         val words = query.trim().split(Regex("\\s+"))
-        val hits = linkedMapOf<String, GuideLibraryHit>()
-        fun matches(title: String, category: String, rating: String): Boolean {
+        val hits = GuideResultPages.Builder { key, item ->
+            when (item) {
+                is VodCatalogItem -> GuideLibraryHit(key, item.title, "IPTV") { store ->
+                    if (store.uiState.value.selectedOnDemandSourceKey != item.sourceId) store.selectOnDemandSource(item.sourceId)
+                    store.selectSection(NavSection.VOD_LIBRARY)
+                    store.openIptvVodDetail(item)
+                }
+                is PlexMediaItem -> GuideLibraryHit(key, item.title, "Plex") { store ->
+                    store.selectOnDemandSource("plex")
+                    store.selectSection(NavSection.VOD_LIBRARY)
+                    store.openPlexItemDetail(item)
+                }
+                is JellyfinItem -> GuideLibraryHit(key, item.name, "Jellyfin") { store ->
+                    store.selectOnDemandSource("jellyfin")
+                    store.selectSection(NavSection.VOD_LIBRARY)
+                    store.openJellyfinDetail(item)
+                }
+                else -> error("Unexpected guide item")
+            }
+        }
+        fun matches(title: String, category: String, rating: String, adult: Boolean = false): Boolean {
             ensureActive()
             if (words.any { !title.contains(it, ignoreCase = true) }) return false
             // The guide cannot fetch missing parent metadata to authorize an episode.
             if (rules.restricted && (category.isBlank() || rating.isBlank())) return false
-            return ParentalGate.allowsVodCategory(category, rules, rating) &&
+            return ParentalGate.allowsVodItem(category, rules, rating, adult) &&
                 ProfileController.allowsVodCategory(category, profile)
         }
 
@@ -131,14 +168,10 @@ internal suspend fun searchGuideLibrary(state: MainUiState, query: String): List
         ) {
             for (item in iptv.items) {
                 if (item.sourceId != iptv.selectedSourceId || item.id.isBlank() ||
-                    !matches(item.title, item.categoryName, item.rating)
+                    !matches(item.title, item.categoryName, item.rating, item.isAdult)
                 ) continue
                 val key = "iptv:${item.sourceId}:${item.kind}:${item.id}"
-                hits[key] = GuideLibraryHit(key, item.title, "IPTV") { store ->
-                    if (store.uiState.value.selectedOnDemandSourceKey != item.sourceId) store.selectOnDemandSource(item.sourceId)
-                    store.selectSection(NavSection.VOD_LIBRARY)
-                    store.openIptvVodDetail(item)
-                }
+                hits.add(key, item)
             }
         }
         val plex = state.plex
@@ -151,11 +184,7 @@ internal suspend fun searchGuideLibrary(state: MainUiState, query: String): List
             for (item in titles) {
                 if (item.ratingKey.isBlank() || !matches(item.title, item.librarySectionTitle, item.contentRating)) continue
                 val key = "plex:${item.ratingKey}"
-                hits[key] = GuideLibraryHit(key, item.title, "Plex") { store ->
-                    store.selectOnDemandSource("plex")
-                    store.selectSection(NavSection.VOD_LIBRARY)
-                    store.openPlexItemDetail(item)
-                }
+                hits.add(key, item)
             }
         }
         val jf = state.jellyfin
@@ -165,12 +194,8 @@ internal suspend fun searchGuideLibrary(state: MainUiState, query: String): List
             for (item in titles) {
                 if (item.id.isBlank() || !matches(item.name, item.libraryViewName, item.officialRating)) continue
                 val key = "jf:${item.id}"
-                hits[key] = GuideLibraryHit(key, item.name, "Jellyfin") { store ->
-                    store.selectOnDemandSource("jellyfin")
-                    store.selectSection(NavSection.VOD_LIBRARY)
-                    store.openJellyfinDetail(item)
-                }
+                hits.add(key, item)
             }
         }
-        hits.values.toList()
+        hits.build(catalogRevision = state.catalogRevision)
     }

@@ -124,7 +124,8 @@ struct LiveGuideView: View {
             rulesRestricted: st.effectiveParentRules.restricted,
             rulesLockReplays: st.effectiveParentRules.lockReplays,
             epgRevision: st.epgRevision,
-            listKey: searchScopeKey
+            listKey: searchScopeKey,
+            hiddenUnhealthy: filterKey.hiddenUnhealthy
         )
         let displayed = cachedChannels
         let activeSearchSnap: AppleGuideProgramSearchSnapshot? = {
@@ -133,6 +134,7 @@ struct LiveGuideView: View {
                   snap.key.queryRevision == searchTaskKey.queryRevision,
                   snap.key.profileId == st.activeProfile.id,
                   snap.key.rules == st.effectiveParentRules,
+                  snap.key.hiddenUnhealthy == searchTaskKey.hiddenUnhealthy,
                   snap.key.epgRevision == st.epgRevision else {
                 return nil
             }
@@ -462,6 +464,7 @@ struct LiveGuideView: View {
                     showSavedSearchesSheet = false
                     showHiddenChannelsSheet = false
                     activeSavedSearch = nil
+                    pendingInferredEndRecording = nil
                 }
             }
             .onChange(of: st.activeProfile.id) { _, _ in
@@ -588,7 +591,7 @@ struct LiveGuideView: View {
                 presenting: pendingInferredEndRecording
             ) { pending in
                 Button(model.loc("guide_inferred_end_record_extra_pad_btn")) {
-                    let extraPad: Int32 = max(st.dvrPostPaddingMin, 30)
+                    let extraPad: Int32 = max(model.currentState.dvrPostPaddingMin, 30)
                     pendingInferredEndRecording = nil
                     scheduleGuideRecording(
                         channel: pending.channel,
@@ -1256,6 +1259,7 @@ struct LiveGuideView: View {
               snap.key.queryRevision == queryRevision,
               snap.key.profileId == st.activeProfile.id,
               snap.key.rules == st.effectiveParentRules,
+              snap.key.hiddenUnhealthy == (st.showUnhealthyFeeds ? [] : st.unhealthyChannelIds),
               snap.key.epgRevision == st.epgRevision else { return }
         let wanted = Set(snap.hits.map { $0.channel.channelId })
         let visibleById = Self.resolveVisibleChannelsById(
@@ -1332,6 +1336,7 @@ struct LiveGuideView: View {
                   currentQuery == taskKey.query,
                   activeSavedSearch == savedSearch else { return }
             let snapKey = programSearchKey(current, query: currentQuery)
+            guard snapKey.hiddenUnhealthy == taskKey.hiddenUnhealthy else { return }
             programSearchSnapshot = AppleGuideProgramSearchSnapshot(key: snapKey, hits: hits)
             return
         }
@@ -1350,6 +1355,7 @@ struct LiveGuideView: View {
                   currentQuery == taskKey.query,
                   activeSavedSearch == nil else { return }
             let snapKey = programSearchKey(current, query: currentQuery)
+            guard snapKey.hiddenUnhealthy == taskKey.hiddenUnhealthy else { return }
             programSearchSnapshot = AppleGuideProgramSearchSnapshot(key: snapKey, hits: hits, liveNowHits: liveHits)
         } catch {
             return

@@ -23,6 +23,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -633,17 +634,8 @@ class G01LocalMediaControllerTest {
     fun overlappingSameProfileRefresh_publishesCompletedSnapshotInsteadOfReturningEmptyState() = runBlocking {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
         val (ioExec, baseIoDisp) = newDaemonSingleThreadDispatcher("g01-overlap-refresh-io")
-        val blockNextDispatch = AtomicBoolean(false)
-        val pausedTask = CompletableDeferred<Runnable>()
-        val gatedIo = object : CoroutineDispatcher() {
-            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
-                if (blockNextDispatch.compareAndSet(true, false)) {
-                    pausedTask.complete(block)
-                } else {
-                    baseIoDisp.dispatch(context, block)
-                }
-            }
-        }
+        val blockSecondDispatch = AtomicBoolean(false)
+        val pausedSecondTask = CompletableDeferred<Runnable>()
         val scope = CoroutineScope(SupervisorJob() + baseIoDisp)
         val clock = AtomicLong(1_767_000_500_000L)
         val fs = FakePlatformFs()
@@ -664,40 +656,70 @@ class G01LocalMediaControllerTest {
             nowMs = { clock.incrementAndGet() },
             initialProfileId = UserProfileEntity.DEFAULT_ID,
         )
-        val reader = LocalMediaController(
+        val genIoCount = AtomicInteger(0)
+        val pausedFirstTask = CompletableDeferred<Runnable>()
+        val dualGatedIo = object : CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                val idx = genIoCount.incrementAndGet()
+                when {
+                    idx == 1 -> pausedFirstTask.complete(block)
+                    blockSecondDispatch.compareAndSet(true, false) -> pausedSecondTask.complete(block)
+                    else -> baseIoDisp.dispatch(context, block)
+                }
+            }
+        }
+        val controlledReader = LocalMediaController(
             parent = scope,
             dbProvider = { db },
             platform = platform,
-            ioDispatcher = gatedIo,
+            ioDispatcher = dualGatedIo,
             nowMs = { clock.incrementAndGet() },
             initialProfileId = UserProfileEntity.DEFAULT_ID,
         )
         try {
             writer.addLibraryRootAndScan("file:///local/overlap", "Overlap", UserProfileEntity.DEFAULT_ID)
             assertEquals(1, writer.state.value.editions.size)
-            assertTrue(reader.state.value.editions.isEmpty())
+            assertTrue(controlledReader.state.value.editions.isEmpty())
 
-            // Start a refresh on reader (gen=1), then overlap with a second same-profile refresh (gen=2)
-            // that is paused in IO before gen=1 finishes. Gen=1 MUST still publish its loaded snapshot!
-            blockNextDispatch.set(true)
-            val firstJob = launch { reader.refresh(UserProfileEntity.DEFAULT_ID) }
-            val pausedFirst = withTimeout(5_000L) { pausedTask.await() }
+            // C-H7: Deterministically hold gen=2's IO task BEFORE gen=1 completes, then prove gen=1
+            // publishes its loaded snapshot WHILE gen=2 is still blocked in IO!
+            val firstJob = launch { controlledReader.refresh(UserProfileEntity.DEFAULT_ID) }
+            val heldGen1 = withTimeout(5_000L) { pausedFirstTask.await() }
 
-            // Same-profile onProfileChanged bumps gen to 2 and launches a second refresh,
-            // while gen=1 finishes right after.
-            reader.onProfileChanged(UserProfileEntity.DEFAULT_ID)
-            baseIoDisp.dispatch(kotlin.coroutines.EmptyCoroutineContext, pausedFirst)
+            blockSecondDispatch.set(true)
+            controlledReader.onProfileChanged(UserProfileEntity.DEFAULT_ID)
+            val heldGen2 = withTimeout(5_000L) { pausedSecondTask.await() }
+            assertTrue(controlledReader.state.value.editions.isEmpty(), "Neither refresh has completed yet")
+
+            // Release ONLY gen=1 while gen=2 remains paused in IO.
+            baseIoDisp.dispatch(kotlin.coroutines.EmptyCoroutineContext, heldGen1)
             firstJob.join()
 
             assertEquals(
                 1,
-                reader.state.value.editions.size,
-                "Completed same-profile refresh must publish loaded editions even when a newer same-profile refresh is in-flight",
+                controlledReader.state.value.editions.size,
+                "gen=1 MUST publish loaded editions WHILE newer same-profile gen=2 is still blocked in IO",
             )
+
+            // Add a second edition and release gen=2 -> monotonicity allows gen=2 (2 > 1) to publish 2 editions.
+            fs.mountDirectory(
+                accessRef = "file:///local/overlap2",
+                volumeId = "VOL-OVERLAP-2",
+                displayName = "Overlap2",
+                entries = listOf(
+                    FakeFileSpec(providerFileId = "o2", relativePath = "Encore Feature (2025).mkv", fileName = "Encore Feature (2025).mkv", content = "video"),
+                ),
+            )
+            writer.addLibraryRootAndScan("file:///local/overlap2", "Overlap2", UserProfileEntity.DEFAULT_ID)
+            baseIoDisp.dispatch(kotlin.coroutines.EmptyCoroutineContext, heldGen2)
+            withTimeout(5_000L) {
+                while (controlledReader.state.value.editions.size != 2) delay(10L)
+            }
+            assertEquals(2, controlledReader.state.value.editions.size)
         } finally {
             try {
                 closeDatabaseAfterWork(scope = scope, db = db, onBeforeJoin = {
-                    reader.onCleared()
+                    controlledReader.onCleared()
                     writer.onCleared()
                 })
             } finally {

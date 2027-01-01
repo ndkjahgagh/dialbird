@@ -171,10 +171,12 @@ struct SavedRecordingPlayerSheet: View {
         case generic
         case missingSegment
         case unreachableStorage
+        case conflict
     }
 
-    /// D04: Distinguishes missing/deleted NAS segments (`404`/`410` or `.absent`) from
-    /// temporarily unreachable NAS storage (`502`/`503` or `.unreachable`).
+    /// D04 / C-M22: Distinguishes missing/deleted segments (`404`/`410` or `.absent`),
+    /// temporarily unreachable storage (`502`/`503`/`504` or `.unreachable`), and manifest/share
+    /// conflicts (`409`) from generic decode errors.
     static func classifyPlaybackError(
         partAvailability: CompanionSegmentItem.Availability?,
         httpStatus: Int32?
@@ -183,6 +185,8 @@ struct SavedRecordingPlayerSheet: View {
             switch LanDvrCompanionClient.classifyStreamHttpStatus(Int(code)) {
             case .notFound:
                 return .missingSegment
+            case .conflict:
+                return .conflict
             case .transientUnavailable:
                 if code == 502 || code == 503 || code == 504 {
                     return .unreachableStorage
@@ -533,6 +537,8 @@ struct SavedRecordingPlayerSheet: View {
                 }
                 if current == .failed {
                     activeAdPromptMarker = nil
+                    // C-M20: Do not overwrite an immediate short-circuit classification with stale slot HTTP state.
+                    guard !openFailed else { continue }
                     let httpStatus = model.playbackEngine.lastSlotHttpError(slotId: 0)
                     let classified = Self.classifyPlaybackError(
                         partAvailability: target.companionPart(at: currentPartIndex)?.availability,
@@ -946,6 +952,9 @@ struct SavedRecordingPlayerSheet: View {
         case .unreachableStorage:
             titleKey = "recordings_segment_unreachable_title"
             bodyKey = "recordings_segment_unreachable_body"
+        case .conflict:
+            titleKey = "recordings_segment_conflict_title"
+            bodyKey = "recordings_segment_conflict_body"
         case .generic:
             titleKey = "recordings_decode_error_title"
             bodyKey = "recordings_decode_error_body"
@@ -1055,6 +1064,8 @@ struct SavedRecordingPlayerSheet: View {
         partErrorKind = .generic
         didPersistEnded = false
         phase = .loading
+        // C-M20: Clear any HTTP status left by a prior part before attempting/short-circuiting this part.
+        model.playbackEngine.recordSlotHttpError(slotId: 0, statusCode: nil)
         let st = model.currentState
         let companionPart = target.companionPart(at: index)
         let url = target.urls[index]

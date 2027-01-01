@@ -462,6 +462,16 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.JELLYFIN_TRANSCODE_FALLBACK -> R.string.jellyfin_transcode_fallback
     VmStringKey.MODULES_AT_LEAST_ONE_REQUIRED -> R.string.modules_at_least_one_required
     VmStringKey.MULTIVIEW_DEFAULT_PRESET_NAME -> R.string.multiview_default_preset_name
+    VmStringKey.OFFLINE_SUBTITLE_MISSING -> R.string.offline_subtitle_missing
+    VmStringKey.OFFLINE_SUBTITLES_MISSING -> R.string.offline_subtitles_missing
+    VmStringKey.OFFLINE_SUBTITLE_TRACK -> R.string.offline_subtitle_track
+    VmStringKey.OFFLINE_SUBTITLE_FORCED -> R.string.offline_subtitle_forced
+    VmStringKey.OFFLINE_SUBTITLE_SELECTED -> R.string.offline_subtitle_selected
+    VmStringKey.OFFLINE_SUBTITLE_REQUIRED -> R.string.offline_subtitle_required
+    VmStringKey.OFFLINE_SUBTITLE_NO_URL -> R.string.offline_subtitle_no_url
+    VmStringKey.OFFLINE_SUBTITLE_BLOCKED -> R.string.offline_subtitle_blocked
+    VmStringKey.OFFLINE_SUBTITLE_UNSUPPORTED -> R.string.offline_subtitle_unsupported
+    VmStringKey.OFFLINE_SUBTITLE_INVALID -> R.string.offline_subtitle_invalid
     VmStringKey.PARENTAL_ACCESS_REQUIRED -> R.string.parental_access_required
     VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL -> R.string.parental_access_required_channel
     VmStringKey.PARENTAL_ALREADY_ENABLED -> R.string.parental_already_enabled

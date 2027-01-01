@@ -164,6 +164,13 @@ class DesktopPlatformPaths internal constructor(
         const val ENV_DATA_DIR = "DIALBIRD_DATA_DIR"
         const val PROP_PACKAGE_FAMILY = "dialbird.packageFamilyName"
 
+        // A portable app or Gradle worker can inherit an unrelated launcher's MSIX identity.
+        // Only our package (windows/packaging/AppxManifest.xml) owns Dialbird's LocalState.
+        internal fun dialbirdPackageIdentity(raw: String?): String? = raw?.takeIf {
+            it.substringBefore('_').equals("Dialbird.DialbirdDesktop", ignoreCase = true) &&
+                it.substringAfter('_', "").isNotBlank()
+        }
+
         /** WP-02: ASCII-safe UTF-8 Base64 encoding for passing Unicode data paths across Windows argv. */
         fun encodeDataDirArgBase64(path: String): String =
             java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(path.toByteArray(Charsets.UTF_8))
@@ -194,14 +201,17 @@ class DesktopPlatformPaths internal constructor(
             val homeDir = homeDirOverride ?: File(System.getProperty("user.home"))
 
             val fullName = if (os == DesktopOs.WINDOWS) {
-                queryPackageString { k32, lenRef, buf -> k32.GetCurrentPackageFullName(lenRef, buf) }
+                dialbirdPackageIdentity(
+                    queryPackageString { k32, lenRef, buf -> k32.GetCurrentPackageFullName(lenRef, buf) },
+                )
             } else {
                 null
             }
             val familyName = if (os == DesktopOs.WINDOWS) {
                 sanitizePackageFamilyName(
-                    queryPackageString { k32, lenRef, buf -> k32.GetCurrentPackageFamilyName(lenRef, buf) }
-                        ?: System.getProperty(PROP_PACKAGE_FAMILY),
+                    dialbirdPackageIdentity(
+                        queryPackageString { k32, lenRef, buf -> k32.GetCurrentPackageFamilyName(lenRef, buf) },
+                    ) ?: System.getProperty(PROP_PACKAGE_FAMILY),
                 )
             } else {
                 null

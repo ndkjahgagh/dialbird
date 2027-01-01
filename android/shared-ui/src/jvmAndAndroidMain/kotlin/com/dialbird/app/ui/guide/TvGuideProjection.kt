@@ -48,7 +48,7 @@ internal fun guideFavoriteOrder(order: List<String>, ids: Set<String>): List<Str
         addAll(ids)
     }.toList()
 
-private data class GuideBaseProjectionKey(
+private class GuideBaseProjectionKey(
     val allChannels: List<ChannelEntity>,
     val selectedBucket: String?,
     val unhealthyChannelIds: Set<String>,
@@ -57,7 +57,7 @@ private data class GuideBaseProjectionKey(
     val showFavoritesOnly: Boolean,
 )
 
-private data class GuideReplayProjectionKey(
+private class GuideReplayProjectionKey(
     val baseKey: GuideBaseProjectionKey,
     val showReplaysOnly: Boolean,
     val replayEpgInput: Map<String, List<EpgProgramEntity>>?,
@@ -65,12 +65,12 @@ private data class GuideReplayProjectionKey(
     val replayNowSec: Long,
 )
 
-private data class GuideBaseProjectionState(
+private class GuideBaseProjectionState(
     val projection: GuideChannelProjection,
     val key: GuideBaseProjectionKey?,
 )
 
-private data class GuideProjectionState(
+private class GuideProjectionState(
     val projection: GuideChannelProjection,
     val key: GuideReplayProjectionKey?,
 )
@@ -322,11 +322,11 @@ internal fun rememberGuideChannelProjection(
     val replayWindowInput = if (showReplaysOnly) replayWindowProgramsByChannelId else null
     // Opt #7: Split base channel projection (time/EPG-independent) from replay-only filtering.
     val baseProjectionKey = remember(
-        allChannels,
+        SnapshotKey(allChannels),
         selectedBucket,
-        unhealthyChannelIds,
+        SnapshotKey(unhealthyChannelIds),
         showUnhealthyFeeds,
-        favoriteOrderIds,
+        SnapshotKey(favoriteOrderIds),
         showFavoritesOnly,
     ) {
         GuideBaseProjectionKey(
@@ -356,7 +356,7 @@ internal fun rememberGuideChannelProjection(
             key = if (fastUnfilteredProjection != null || allChannels.isEmpty()) baseProjectionKey else null,
         ),
         key1 = baseProjectionKey,
-        key2 = fastUnfilteredProjection,
+        key2 = SnapshotKey(fastUnfilteredProjection),
     ) {
         if (fastUnfilteredProjection != null) {
             value = GuideBaseProjectionState(fastUnfilteredProjection, key = baseProjectionKey)
@@ -385,8 +385,8 @@ internal fun rememberGuideChannelProjection(
     val replayProjectionKey = remember(
         baseProjectionKey,
         showReplaysOnly,
-        replayEpgInput,
-        replayWindowInput,
+        SnapshotKey(replayEpgInput),
+        SnapshotKey(replayWindowInput),
         replayNowSec,
     ) {
         GuideReplayProjectionKey(
@@ -404,7 +404,7 @@ internal fun rememberGuideChannelProjection(
         ),
         key1 = baseProjectionState,
         key2 = replayProjectionKey,
-        key3 = fastUnfilteredProjection,
+        key3 = SnapshotKey(fastUnfilteredProjection),
     ) {
         if (fastUnfilteredProjection != null) {
             value = GuideProjectionState(fastUnfilteredProjection, key = replayProjectionKey)

@@ -883,6 +883,38 @@ class VodDownloadManager(
                 OfflineSidecarCodec.evaluateReadiness(OfflineSidecarCodec.decode(entry.subtitleSidecarsJson)) ==
                 OfflineSubtitleReadiness.READY
 
+        private val storageProbeLock = SynchronizedObject()
+        private var storageProbeSeq = 0L
+
+        /**
+         * Verifies [dirPath] exists (or can be created) as a writable directory with usable space
+         * above the platform reserve before interrupting an active connection (LOW-21 / T05).
+         */
+        fun isStorageDirReady(dirPath: String): Boolean {
+            val trimmed = dirPath.trim()
+            if (trimmed.isEmpty()) return false
+            return runCatching {
+                val fs = platformFileSystem()
+                val dir = trimmed.toPath()
+                val meta = fs.metadataOrNull(dir)
+                if (meta != null && !meta.isDirectory) return@runCatching false
+                if (meta == null) {
+                    fs.createDirectories(dir, mustCreate = false)
+                }
+                val probeSeq = synchronized(storageProbeLock) { ++storageProbeSeq }
+                val probe = dir / ".dialbird_write_probe_${Clock.System.now().toEpochMilliseconds()}_$probeSeq"
+                try {
+                    fs.write(probe, mustCreate = true) { writeUtf8("ok") }
+                } finally {
+                    runCatching { fs.delete(probe, mustExist = false) }
+                }
+                val usable = platformUsableSpaceBytes(dir)
+                val reserve = platformFreeSpaceReserveBytes()
+                if (usable >= 0L && usable <= reserve) return@runCatching false
+                true
+            }.getOrDefault(false)
+        }
+
         internal fun isStrictSameOrigin(candidateUrl: String, referenceUrl: String): Boolean =
             OfflineSidecarFetcher.isStrictSameOrigin(candidateUrl, referenceUrl)
 

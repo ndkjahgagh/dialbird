@@ -87,15 +87,25 @@ class AndroidDvrPlatform(
         } else {
             RecordingStartMode.BACKGROUND
         }
-        return RecordingScheduler.retimeScheduledRecording(
-            context = app,
-            recordingId = recordingId,
-            newStartMs = newStartMs,
-            newEndMs = newEndMs,
-            newTitle = newTitle,
-            programUid = programUid,
-            startMode = mode,
-        )
+        return when (
+            val outcome = RecordingScheduler.retimeScheduledRecording(
+                context = app,
+                recordingId = recordingId,
+                newStartMs = newStartMs,
+                newEndMs = newEndMs,
+                newTitle = newTitle,
+                programUid = programUid,
+                startMode = mode,
+            )
+        ) {
+            is RecordingScheduler.RetimeOutcome.Retimed,
+            is RecordingScheduler.RetimeOutcome.StartedNow,
+            -> true
+            is RecordingScheduler.RetimeOutcome.Skipped -> false
+            is RecordingScheduler.RetimeOutcome.AlarmFailed -> {
+                throw IllegalStateException("Failed to arm retimed recording $recordingId: ${outcome.reason}")
+            }
+        }
     }
 
     override fun stopRecordingService(recordingId: String) {

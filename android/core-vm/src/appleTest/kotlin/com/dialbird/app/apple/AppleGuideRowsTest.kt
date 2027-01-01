@@ -14,6 +14,25 @@ class AppleGuideRowsTest {
     )
 
     @Test
+    fun sideGuideSkipsHiddenRowsWithoutVisitingTheEntireLineup() {
+        var reads = 0
+        val catalog = object : AbstractList<ChannelEntity>() {
+            override val size = 40_000
+            override fun get(index: Int): ChannelEntity {
+                reads++
+                return channel(index.toString(), "News")
+            }
+        }
+        val state = MainUiState(visibleChannels = catalog, showUnhealthyFeeds = false, unhealthyChannelIds = setOf("39995"))
+        val result = AppleModelBuilders.sideGuideWindow(state, 39_998, 250)
+        assertEquals((39_749..39_999).filter { it != 39_995 }.map { it.toString() }, result.map { it.channelId })
+        assertTrue(reads <= 252)
+        assertEquals("0", AppleModelBuilders.sideGuideWindow(state, 39_995, 250).first().channelId)
+        assertEquals("1234", AppleModelBuilders.sideGuideWindow(state, 1234, 1).single().channelId)
+        assertTrue(AppleModelBuilders.sideGuideWindow(MainUiState(), -1, 250).isEmpty())
+    }
+
+    @Test
     fun groupsKeepCatalogOrderAndHiddenRowsRespectOverridesAndEnabledChannels() {
         val snapshot = MainUiState(
             buckets = listOf("News", "Sports", "Missing"),

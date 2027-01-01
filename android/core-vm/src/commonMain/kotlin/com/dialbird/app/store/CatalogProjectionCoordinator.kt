@@ -2154,6 +2154,30 @@ internal class CatalogProjectionCoordinator(
         }
     }
 
+    fun setChannelBackupSlot(channelId: String, slot: Int, backupId: String?) {
+        val profile = store.uiStateHolder.value.activeProfile.id
+        if (slot !in 0 until ChannelPrefEntity.MAX_BACKUP_SLOTS) return
+        fun authorized(): Boolean {
+            val state = store.uiStateHolder.value
+            if (state.isMutationRestricted || state.isProfileSelectionRequired || state.activeProfile.id != profile ||
+                !store.parentalSession.allowsChannelIdWithPrefs(channelId)
+            ) return false
+            return backupId == null || (backupId != channelId && state.channelPrefs[backupId]?.hidden != true &&
+                enabledChannel(backupId, state) != null && store.parentalSession.allowsChannelIdWithPrefs(backupId))
+        }
+        if (!authorized()) return
+        store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
+            store.channelPrefMutex.withLock {
+                val dao = store.db.channelPrefDao()
+                val existing = dao.getById(channelId) ?: ChannelPrefEntity(channelId = channelId)
+                val next = existing.withBackupSlot(slot, backupId)
+                if (next == existing || !authorized()) return@withLock
+                dao.upsert(next)
+                store.userSync.recordChannelPrefUpdated(channelId)
+            }
+        }
+    }
+
     fun setChannelBackupChannelId(channelId: String, backupChannelId: String?) {
         if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
         val clean = backupChannelId?.trim()?.takeIf { it.isNotEmpty() && it != channelId }

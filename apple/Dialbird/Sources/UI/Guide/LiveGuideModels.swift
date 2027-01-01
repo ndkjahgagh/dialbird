@@ -15,6 +15,7 @@ struct AppleGuideProgramSearchKey: Equatable {
     let favoritesOnly: Bool
     let replaysOnly: Bool
     let bucket: String?
+    var hiddenUnhealthy: Set<String> = []
 }
 
 struct AppleGuideProgramSearchSnapshot {
@@ -61,6 +62,7 @@ struct AppleGuideProgramSearchTaskKey: Equatable {
     let rulesLockReplays: Bool
     let epgRevision: Int64
     let listKey: String
+    var hiddenUnhealthy: Set<String> = []
 }
 
 /// Time-grid geometry with DST-safe and fractional-offset-zone (:00/:30 local alignment) math (`A-PARITY-1`),

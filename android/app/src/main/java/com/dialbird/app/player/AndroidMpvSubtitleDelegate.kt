@@ -225,7 +225,6 @@ internal class AndroidMpvSubtitleDelegate(
             holder.status = SlotPlaybackStatus.READY
             holder.isBuffering = false
         }
-        holder.sessionPlayer?.publishSnapshot(holder.toSessionSnapshot())
         publishSlotState(holder)
         listeners.forEach {
             it.onVideoFormatChanged(
@@ -243,12 +242,24 @@ internal class AndroidMpvSubtitleDelegate(
 
     fun refreshVideoMetricsAsync(holder: AndroidMpvSlotHolder) {
         if (holder.isDisposedOrDestroying()) return
-        holder.nativeExecutor.submit {
-            val metrics = readVideoMetricsNative(holder) ?: return@submit
+        if (holder.metricsPending) {
+            holder.metricsDirty = true
+            return
+        }
+        holder.metricsPending = true
+        val submitted = holder.nativeExecutor.submit {
+            val metrics = runCatching { readVideoMetricsNative(holder) }.getOrNull()
             runOnMain {
-                applyVideoMetricsAndNotify(holder, metrics)
+                holder.metricsPending = false
+                if (holder.isDisposedOrDestroying()) return@runOnMain
+                if (metrics != null) applyVideoMetricsAndNotify(holder, metrics)
+                if (holder.metricsDirty) {
+                    holder.metricsDirty = false
+                    refreshVideoMetricsAsync(holder)
+                }
             }
         }
+        if (!submitted) holder.metricsPending = false
     }
 
     fun parseTracksFromMpvNative(mpv: MPVLib, aspectRatio: Float = 0f): AndroidMpvParsedTrackSnapshot? {

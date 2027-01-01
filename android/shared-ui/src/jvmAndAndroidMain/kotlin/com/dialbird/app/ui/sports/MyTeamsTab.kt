@@ -256,6 +256,10 @@ internal fun MyTeamsTab(
                 item.matchedTeams.firstOrNull()?.let { spotlightState.focusedTeamKey = it.key }
             },
             primaryActionKindOverride = primary,
+            onAddGame = if (game.canAddLiveGame(state)) ({
+                if (game.feeds.size == 1) viewModel.addGameToMultiView(game, 0)
+                else broadcastPickerGame = game
+            }) else null,
             longClickLabel = actions.longActionKind?.label(),
             onLongClick = actions.longActionKind?.let { kind ->
                 {
@@ -531,9 +535,8 @@ internal fun MyTeamsTab(
                 viewModel.openGameInSinglePlayer(g, idx, originTeamKey = originKey)
             },
             onOfflineSelected = { viewModel.showToast(feedOfflineToast) },
-            onAddToMultiView = if (g.hasTvMultiViewAction(state)) ({
-                broadcastPickerGame = null
-                viewModel.addGameToMultiView(g, recIdx)
+            onAddToMultiView = if (g.canAddLiveGame(state)) ({ idx ->
+                if (viewModel.playback.addLiveChannelToMultiView(g.feeds[idx].channelId)) broadcastPickerGame = null
             }) else null,
             onOpenBoxScore = if (!state.effectiveParentRules.restricted && (g.isLive || g.isCompleted) && g.league.isNotBlank() && (g.espnEventId.isNotBlank() || g.gameId.isNotBlank())) ({
                 broadcastPickerGame = null

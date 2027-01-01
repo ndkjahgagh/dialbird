@@ -94,6 +94,7 @@ internal object ChannelIdRemapper {
         stagingId: String,
         seenIds: Set<String>,
         preferenceIds: Set<String>,
+        ambiguous: MutableSet<String>? = null,
         stillOffered: (ChannelEntity) -> Boolean,
     ): Map<String, String> {
         val missing = missingSavedRows(db, sourceId, seenIds, preferenceIds)
@@ -106,9 +107,10 @@ internal object ChannelIdRemapper {
         val stagedByName = db.channelDao().stagedIdentities(stagingId).groupBy { name(it.title) }.filterKeys { it in wanted }
         val byIdentity = renumbered.mapNotNull { old ->
             val sharedGuide = old.tvgIdLower.takeIf { it.isNotBlank() && !it.startsWith("dialbird-name:") }
-            stagedByName[name(old.title)].orEmpty()
-                .singleOrNull { it.rawGroup == old.rawGroup || it.tvgId == sharedGuide }
-                ?.let { old.channelId to it.channelId }
+            val candidates = stagedByName[name(old.title)].orEmpty().asSequence()
+                .filter { it.rawGroup == old.rawGroup || it.tvgId == sharedGuide }.take(2).toList()
+            if (candidates.size > 1) ambiguous?.add(old.channelId)
+            candidates.singleOrNull()?.let { old.channelId to it.channelId }
         }.toMap()
         val installed = db.channelDao().getByIds(byIdentity.values.toList()).mapTo(HashSet()) { it.channelId }
         val claims = (byRef.values + byIdentity.values).groupingBy { it }.eachCount()

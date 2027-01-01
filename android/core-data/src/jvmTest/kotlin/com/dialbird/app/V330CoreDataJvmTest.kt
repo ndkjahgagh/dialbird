@@ -51,9 +51,22 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class V330CoreDataJvmTest {
+
+    @Test
+    fun packageDetectionIgnoresTheLaunchingApplicationsIdentity() {
+        val family = "Dialbird.DialbirdDesktop_publisher"
+        val full = "Dialbird.DialbirdDesktop_3.10.0.0_x64__publisher"
+        assertEquals(family, DesktopPlatformPaths.dialbirdPackageIdentity(family))
+        assertEquals(full, DesktopPlatformPaths.dialbirdPackageIdentity(full))
+        assertNull(DesktopPlatformPaths.dialbirdPackageIdentity("Another.Launcher_publisher"))
+        assertNull(DesktopPlatformPaths.dialbirdPackageIdentity("Dialbird.DialbirdDesktopPreview_publisher"))
+        assertNull(DesktopPlatformPaths.dialbirdPackageIdentity("Dialbird.DialbirdDesktop_"))
+        assertNull(DesktopPlatformPaths.dialbirdPackageIdentity(null))
+    }
 
     @Test
     fun desktopPlatformPathsResolveCrossOsLayoutsDeterministically() {

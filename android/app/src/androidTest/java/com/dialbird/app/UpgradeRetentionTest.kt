@@ -45,11 +45,13 @@ class UpgradeRetentionTest {
             assertEquals(expectedCode, BuildConfig.VERSION_CODE)
         } else {
             assertTrue(
-                "Expected upgraded BuildConfig.VERSION_CODE in 394..395 (or pass -e expectedVersionCode), got ${BuildConfig.VERSION_CODE}",
-                BuildConfig.VERSION_CODE == 394 || BuildConfig.VERSION_CODE == 395,
+                "Expected upgraded BuildConfig.VERSION_CODE in 394..396 (or pass -e expectedVersionCode), got ${BuildConfig.VERSION_CODE}",
+                BuildConfig.VERSION_CODE in 394..396,
             )
         }
-        verifyFixture(phase == "seed", origin = 363)
+        val origin = args.getString("originVersionCode")?.toIntOrNull() ?: 363
+        require(origin in 363..BuildConfig.VERSION_CODE)
+        verifyFixture(phase == "seed", origin = origin)
     }
 
     /** Replay a real 394 install over a distinct APK, including local rebuilds before code allocation. */
@@ -60,11 +62,17 @@ class UpgradeRetentionTest {
         requireDisposableEmulator(args)
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val installed = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
-        assertEquals("3.9.1", installed.versionName)
         val seed = phase == "seed"
         val target = requireNotNull(args.getString("targetCode")).toInt()
-        check(target == 394 || target == 395)
-        assertEquals(if (seed) 394L else target.toLong(), installed.longVersionCode)
+        check(target in 394..396)
+        val expectedCode = if (seed) 394 else target
+        assertEquals(expectedCode.toLong(), installed.longVersionCode)
+        val expectedName = when (expectedCode) {
+            394 -> "3.9.1"
+            395 -> "3.10.0"
+            else -> "3.11.0"
+        }
+        assertEquals(expectedName, installed.versionName)
         val digest = MessageDigest.getInstance("SHA-256")
         File(ctx.applicationInfo.sourceDir).inputStream().buffered().use { input ->
             val buffer = ByteArray(64 * 1024)

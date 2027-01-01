@@ -915,8 +915,22 @@ class Wave7BCoreVmUxFeaturesTest {
         // PIP preset & in-tile live match picker
         store.setMultiViewLayoutPreset(MultiViewLayoutPreset.PIP)
         assertEquals("PIP", store.uiState.value.multiView.layout)
+        val mirror = ch1.copy(channelId = "mirror")
+        val mirrorFeed = liveGame.feeds.single().copy(channelId = mirror.channelId)
+        store.mutableUiState.update { it.copy(
+            allEnabledChannels = it.allEnabledChannels + mirror,
+            games = listOf(liveGame.copy(feeds = listOf(mirrorFeed) + liveGame.feeds)),
+        ) }
         val matchOptions = store.liveMatchOptionsForTilePicker()
+        assertEquals(listOf("mv-3"), matchOptions.single().feeds.map { it.channelId })
         assertEquals(1, matchOptions.size)
+        // A restriction must block an otherwise playable feed even if its picker is already open.
+        val originalParent = store.uiState.value.parent
+        store.mutableUiState.update { it.copy(parent = originalParent.copy(enabled = true, unlocked = false)) }
+        assertTrue(store.liveMatchOptionsForTilePicker().isEmpty())
+        assertFalse(store.assignLiveMatchToTile(1, matchOptions.first()))
+        assertEquals(ch2.channelId, store.uiState.value.multiView.tileChannels[1].channelId)
+        store.mutableUiState.update { it.copy(parent = originalParent) }
         assertTrue(store.assignLiveMatchToTile(1, matchOptions.first()))
         assertEquals("mv-3", store.uiState.value.multiView.tileChannels[1].channelId)
         store.focusMultiViewTile(0)

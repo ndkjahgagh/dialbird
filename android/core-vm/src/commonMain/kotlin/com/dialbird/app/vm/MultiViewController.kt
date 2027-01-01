@@ -28,6 +28,7 @@ import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.recording.forSource
 import com.dialbird.app.sports.GameEventItem
+import com.dialbird.app.sports.GameFeedOption
 import com.dialbird.app.store.StreamFormatHintCache
 import com.dialbird.app.vm.core.DomainController
 import com.dialbird.app.vm.core.MultiViewPlatform
@@ -177,8 +178,9 @@ class MultiViewController(
     // M108: Keyed per-tile sustained-play reset jobs so recovered tiles regain their transport retry budget after 8 s.
     private val tileSustainedPlayJobs = HashMap<Int, SustainedPlay>()
     // Track by feed, not tile position. A layout change can move a standby or a refresh can promote it.
-    private val originalIdByStandby = HashMap<String, String>()
-    // One transport retry (mirror when present), then at most one independent standby per selection.
+    data class StandbyRecovery(val originalId: String, val orderedPins: List<String>)
+    private val originalIdByStandby = HashMap<String, StandbyRecovery>()
+    // One transport retry (mirror when present), the fixed saved order, then at most one automatic standby.
     private val retriedChannels = mutableSetOf<String>()
     private var pendingRestoredMultiViewIds: List<String>? = platform.readSavedTileIds()
 
@@ -212,12 +214,27 @@ class MultiViewController(
 
     data class PromotedTile(val id: String, val sourceId: String, val feed: String, val network: String)
 
+    /** Ephemeral origin of a live-player handoff. Never restored from disk or saved presets. */
+    data class LiveGridOrigin(
+        val profileId: String,
+        val catalogRevision: Long,
+        val section: NavSection,
+        val channelId: String,
+        val sourceId: String,
+        val canonicalKey: String,
+        val gameId: String?,
+        val originTeamKey: String?,
+        val feeds: List<GameFeedOption>,
+    )
+    internal var liveGridOrigin: LiveGridOrigin? = null
+
     data class PromotedMultiViewSnapshot(
         val layout: String,
         val tiles: List<PromotedTile>,
         val focusedTileIndex: Int,
         val audioPlayingTileIndex: Int,
-        val originalIdByStandby: Map<String, String> = emptyMap(),
+        val originalIdByStandby: Map<String, StandbyRecovery> = emptyMap(),
+        val liveGridOrigin: LiveGridOrigin? = null,
         val primaryTileIndex: Int = 0,
         val zoomedTileIndex: Int? = null,
     )
@@ -452,7 +469,7 @@ class MultiViewController(
     }
 
     private fun saveSelectedTileIds(channels: List<ChannelEntity>) {
-        platform.saveTileIds(channels.mapTo(ArrayList()) { originalIdByStandby[it.channelId] ?: it.channelId })
+        platform.saveTileIds(channels.mapTo(ArrayList()) { originalIdByStandby[it.channelId]?.originalId ?: it.channelId })
     }
 
     /** The multi-view half of maybeRestoreProcessDeathState (its last statement in the VM). */
@@ -623,7 +640,7 @@ class MultiViewController(
         }
     }
 
-    /** Only a visible feed may hop, at most once per tile selection. */
+    /** A visible feed can follow its own pins. An automatic standby never initiates another hop. */
     fun handleTerminalTileError(
         slot: TileSlot,
         expectedGen: Long,
@@ -643,16 +660,17 @@ class MultiViewController(
         if (tileUsedFormatHintChannel.remove(index) == expectedChannelId) {
             streamFormatHintCache?.invalidate(expectedChannelId)
         }
+        val recovery = originalIdByStandby[failed.channelId]
         val gateway = httpCode != null && httpCode in 502..504
         if (code == PlaybackErrorCode.UNAVAILABLE && (gateway || (transportFailure && httpCode == null)) &&
-            failed.channelId !in originalIdByStandby &&
+            (recovery == null || failed.channelId in recovery.orderedPins) &&
             state.activeSection == NavSection.MULTI_VIEW && host.isHostForeground() &&
             !state.singlePlayer.isSinglePlayerOpen && !state.cast.isConnectingOrConnected &&
             state.enabledModules.iptvLive && state.multiViewBudget.isMultiViewSupported &&
             !state.isProfileSelectionRequired && multiViewHydrateJob?.isActive != true &&
             tileHydrateJobs[index]?.isActive != true && host.allowsChannelWithPrefs(failed, state.effectiveParentRules, state.channelPrefs)
         ) {
-            if (retriedChannels.add(expectedChannelId)) {
+            if (recovery == null && retriedChannels.add(expectedChannelId)) {
                 val mirror = nextTileDnsIndex(index, expectedChannelId, failed.sourceId)
                 if (mirror != null || !gateway) {
                     scheduleTileRetryAfterError(
@@ -663,7 +681,7 @@ class MultiViewController(
                     return
                 }
             }
-            if (failed.visibility == "visible" && failed.canonicalKey.isNotBlank() && failed.bucket != "Live Events" &&
+            if ((recovery != null || failed.visibility == "visible") && failed.canonicalKey.isNotBlank() && failed.bucket != "Live Events" &&
                 tryStandby(state, slot, failed, message, code)
             ) return
         }
@@ -691,7 +709,18 @@ class MultiViewController(
         if (failed.sourceId !in enabled || !host.allowsChannelWithPrefs(failed, state.effectiveParentRules, state.channelPrefs)) return false
         val types = enabled.mapValues { it.value.sourceType }
         val others = state.multiView.tileChannels.filterIndexed { i, _ -> i != index }
-        val pinned = state.channelPrefs[failed.channelId]?.backupChannelId?.trim().orEmpty()
+        val recovery = originalIdByStandby[failed.channelId]
+        val origin = recovery?.let { host.enabledChannel(it.originalId, state) ?: return false } ?: failed
+        if (origin.canonicalKey != failed.canonicalKey || origin.sourceId !in enabled ||
+            state.channelPrefs[origin.channelId]?.hidden == true ||
+            !host.allowsChannelWithPrefs(origin, state.effectiveParentRules, state.channelPrefs)
+        ) return false
+        val saved = state.channelPrefs[origin.channelId]?.effectiveBackupChannelIds().orEmpty()
+        // Freeze the order for this recovery. Editing the preferences or a standby's own chain
+        // during playback can remove a pending choice but can never introduce a loop.
+        val order = recovery?.orderedPins ?: saved
+        val remaining = if (recovery == null) order else order.dropWhile { it != failed.channelId }.drop(1)
+        val pinned = remaining.filter { it in saved }
         fun guideCountry(ch: ChannelEntity) =
             SmartChannelMapper.normalizeEpgIdentity(ch.tvgId.ifBlank { ch.tvgIdLower })?.countryCode
         // A refresh may have regrouped the playing feed or removed its guide ID.
@@ -699,24 +728,34 @@ class MultiViewController(
         val playingCountry = guideCountry(previous)
         val country = guideCountry(failed) ?: playingCountry
         if (playingCountry != null && playingCountry != country) return false
-        val standbyCandidates = when {
-            pinned.isNotEmpty() -> listOfNotNull(host.enabledChannel(pinned, state))
-            failed.canonicalKey.isNotBlank() -> host.enabledChannelsByFeedKey(failed.canonicalKey, state)
-            else -> emptyList()
+        if (country != null && guideCountry(origin)?.let { it != country } == true) return false
+        val explicit = pinned.mapNotNull { host.enabledChannel(it, state) }
+        // A user pin to a different station does not authorize an automatic switch of station.
+        val incompatible = explicit.isNotEmpty() && explicit.none { it.canonicalKey == origin.canonicalKey }
+        val automatic = if (incompatible || origin.canonicalKey.isBlank()) emptyList() else {
+            host.enabledChannelsByFeedKey(origin.canonicalKey, state).filter {
+                it.channelId != origin.channelId && it.channelId !in order && it.channelId !in saved
+            }
         }
+        val standbyCandidates = explicit + automatic
         val peers = standbyCandidates.filter { ch ->
             ch.channelId !in refusedPeerIds && ch.visibility == "standby" && ch.canonicalKey == failed.canonicalKey && ch.bucket != "Live Events" &&
-                (pinned.isEmpty() || ch.channelId == pinned) &&
-                (pinned.isNotEmpty() || (SmartChannelMapper.networksCompatibleForSameCallSign(failed, ch) &&
+                (ch.channelId in pinned || (SmartChannelMapper.networksCompatibleForSameCallSign(origin, ch) &&
+                    SmartChannelMapper.networksCompatibleForSameCallSign(failed, ch) &&
                     SmartChannelMapper.networksCompatibleForSameCallSign(previous, ch))) &&
                 (country == null || guideCountry(ch)?.let { it == country } != false) &&
                 ch.channelId != failed.channelId && ch.sourceId != failed.sourceId && ch.streamRef.isNotBlank() &&
                 ch.sourceId in enabled && ch.sourceId in accounts && accounts[ch.sourceId] != currentAccount &&
+                accounts[ch.sourceId] != accounts[origin.sourceId] && !DispatcharrFailoverPolicy.isRedundantHop(origin, ch, types) &&
                 ch.channelId !in state.unhealthyChannelIds && state.channelPrefs[ch.channelId]?.hidden != true &&
                 !DispatcharrFailoverPolicy.isRedundantHop(failed, ch, types) &&
                 others.none { isSameMultiViewFeed(it, ch) } &&
                 host.allowsChannelWithPrefs(ch, state.effectiveParentRules, state.channelPrefs)
-        }.sortedWith(compareBy({ host.providerPenalty(it.sourceId) }, { enabled.getValue(it.sourceId).priority }))
+        }.sortedWith(compareBy(
+            { pinned.indexOf(it.channelId).let { rank -> if (rank < 0) Int.MAX_VALUE else rank } },
+            { host.providerPenalty(it.sourceId) },
+            { enabled.getValue(it.sourceId).priority },
+        ))
         if (peers.isEmpty()) return false
         for (peer in tileSwapCandidates(state, index, peers, allowSubstitution = false)) {
             val request = host.liveRequest(peer) ?: continue
@@ -739,7 +778,7 @@ class MultiViewController(
                 }
                 return true
             }
-            applyTileSwap(state, index, peer, request)
+            applyTileSwap(state, index, peer, request, StandbyRecovery(origin.channelId, order))
             return true
         }
         return false
@@ -1280,6 +1319,7 @@ class MultiViewController(
             playerPool.updateAudioSyncOffsetMs(host.currentEngineConfig(audCh.channelId).audioSyncOffsetMs)
         }
 
+        if (presetLayout != null) liveGridOrigin = null
         ui.update {
             it.copy(multiView = updatedMulti)
         }
@@ -1609,11 +1649,17 @@ class MultiViewController(
         addOrSwapTile(tileIndex, newChannel, null)
     }
 
-    private fun addOrSwapTile(tileIndex: Int, newChannel: ChannelEntity, onAccepted: (() -> Unit)?) {
+    private fun addOrSwapTile(
+        tileIndex: Int,
+        newChannel: ChannelEntity,
+        onAccepted: (() -> Unit)?,
+        exactLiveFeed: Boolean = false,
+    ) {
         val state = ui.value
+        if (exactLiveFeed && !canSelectLiveFeed(state, newChannel)) return
         val curTiles = state.multiView.tileChannels
         if (tileIndex in curTiles.indices) {
-            swapTile(tileIndex, newChannel, null, onAccepted)
+            swapTile(tileIndex, newChannel, null, onAccepted, exactLiveFeed)
             return
         }
         if (!host.isHostForeground() || state.singlePlayer.isSinglePlayerOpen ||
@@ -1640,7 +1686,7 @@ class MultiViewController(
                     cur.isProfileSelectionRequired
                 ) return@launch
                 if (hydrated.streamRef.isEmpty() || !host.allowsChannelWithPrefs(hydrated, cur.effectiveParentRules, cur.channelPrefs)) return@launch
-                addOrSwapTile(tileIndex, hydrated, onAccepted)
+                addOrSwapTile(tileIndex, hydrated, onAccepted, exactLiveFeed)
             }
             tileHydrateJobs[tileIndex] = lookup
             if (onAccepted != null) pickerJobs[tileIndex] = lookup
@@ -1665,7 +1711,7 @@ class MultiViewController(
         }
         // Adding a tile has the same account constraints as replacing one, including
         // recorder leases acquired before the corresponding database update arrives.
-        val resolved = tileSwapCandidates(state, curTiles.size, listOf(newChannel), allowSubstitution = true)
+        val resolved = tileSwapCandidates(state, curTiles.size, listOf(newChannel), allowSubstitution = !exactLiveFeed)
             .firstOrNull()
         if (resolved == null) {
             toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_ACCOUNT_LIMIT, newChannel.title))
@@ -1673,13 +1719,13 @@ class MultiViewController(
         }
         if (resolved.streamRef.isEmpty()) {
             // A fallback can itself be a lightweight row. Keep its lookup cancellable by the picker.
-            addOrSwapTile(tileIndex, resolved, onAccepted)
+            addOrSwapTile(tileIndex, resolved, onAccepted, exactLiveFeed)
             return
         }
         val requested = curTiles + resolved
         fun accepted() {
             if (ui.value.multiView.tileChannels.size > curTiles.size) {
-                if (onAccepted != null) focusMultiViewTile(curTiles.size)
+                if (onAccepted != null && !exactLiveFeed) focusMultiViewTile(curTiles.size)
                 onAccepted?.invoke()
             }
         }
@@ -1692,8 +1738,10 @@ class MultiViewController(
     private fun swapTile(
         tileIndex: Int, newChannel: ChannelEntity, clearedChannelId: String?,
         onAccepted: (() -> Unit)? = null,
+        exactLiveFeed: Boolean = false,
     ) {
         val state = ui.value
+        if (exactLiveFeed && !canSelectLiveFeed(state, newChannel)) return
         if (!host.isHostForeground() || state.singlePlayer.isSinglePlayerOpen ||
             state.cast.isConnectingOrConnected || state.activeSection != NavSection.MULTI_VIEW ||
             state.isProfileSelectionRequired
@@ -1724,7 +1772,7 @@ class MultiViewController(
                     cur.isProfileSelectionRequired
                 ) return@launch
                 if (hydrated.streamRef.isEmpty() || !host.allowsChannelWithPrefs(hydrated, cur.effectiveParentRules, cur.channelPrefs)) return@launch
-                swapTile(tileIndex, hydrated, null, onAccepted)
+                swapTile(tileIndex, hydrated, null, onAccepted, exactLiveFeed)
             }
             tileHydrateJobs[tileIndex] = lookup
             if (onAccepted != null) pickerJobs[tileIndex] = lookup
@@ -1738,18 +1786,18 @@ class MultiViewController(
             toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_ALREADY_ON_TILE, newChannel.title, dupIndex + 1))
             return
         }
-        val resolvedChannel = tileSwapCandidates(state, tileIndex, listOf(newChannel), allowSubstitution = true).firstOrNull()
+        val resolvedChannel = tileSwapCandidates(state, tileIndex, listOf(newChannel), allowSubstitution = !exactLiveFeed).firstOrNull()
         if (resolvedChannel == null) {
             toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_ACCOUNT_LIMIT, newChannel.title))
             return
         }
         if (resolvedChannel.streamRef.isEmpty()) {
-            swapTile(tileIndex, resolvedChannel, null, onAccepted)
+            swapTile(tileIndex, resolvedChannel, null, onAccepted, exactLiveFeed)
             return
         }
         if (state.effectiveParentRules.restricted && resolvedChannel.channelId != clearedChannelId) {
             launchBroadcastCheck(tileHydrateJobs, tileIndex, resolvedChannel, fromPicker = onAccepted != null) { allowed ->
-                if (allowed) swapTile(tileIndex, newChannel, resolvedChannel.channelId, onAccepted)
+                if (allowed) swapTile(tileIndex, newChannel, resolvedChannel.channelId, onAccepted, exactLiveFeed)
                 else if (canPlayTiles(ui.value)) toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL))
             }
             return
@@ -1827,13 +1875,14 @@ class MultiViewController(
         tileIndex: Int,
         resolvedChannel: ChannelEntity,
         recoveryRequest: ResolvedPlaybackRequest? = null,
+        recovery: StandbyRecovery? = null,
     ) {
         val cur = state.multiView.tileChannels.toMutableList()
         val previousId = cur[tileIndex].channelId
         cancelPendingStaggerForSlot(tileIndex)
         originalIdByStandby.remove(previousId)
         retriedChannels.remove(previousId)
-        if (recoveryRequest != null) originalIdByStandby[resolvedChannel.channelId] = previousId
+        if (recovery != null) originalIdByStandby[resolvedChannel.channelId] = recovery
         multiViewRecoveryJobs.remove(tileIndex)?.cancel()
         flippedUrlsByTile.remove(tileIndex)
         tileDnsCursors.remove(tileIndex)
@@ -1973,11 +2022,14 @@ class MultiViewController(
         }.distinctBy { it.gameId }
         if (liveCandidates.isEmpty()) return emptyList()
         val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
-        return liveCandidates.filter { game ->
-            game.feeds.any { feed ->
-                val ch = host.enabledChannel(feed.channelId, state) ?: return@any false
-                feed.channelId !in state.unhealthyChannelIds && allows(ch)
+        return liveCandidates.mapNotNull { game ->
+            val feeds = game.feeds.filter { feed ->
+                val ch = host.enabledChannel(feed.channelId, state) ?: return@filter false
+                (feed.sourceId.isBlank() || feed.sourceId == ch.sourceId) &&
+                    canSelectLiveFeed(state, ch) && allows(ch) &&
+                    state.multiView.tileChannels.none { isSameMultiViewFeed(it, ch) }
             }
+            if (feeds.isEmpty()) null else if (feeds.size == game.feeds.size) game else game.copy(feeds = feeds)
         }
     }
 
@@ -1998,23 +2050,17 @@ class MultiViewController(
         if (!budget.isMultiViewSupported) return
         val cap = maxTilesForEffectiveLayout(budget, state.multiView.layout)
         if (slotIndex !in 0 until cap) return
-        val orderedFeeds = buildList {
-            game.feeds.getOrNull(feedIndex)?.let(::add)
-            for (f in game.feeds) {
-                if (none { it.channelId == f.channelId }) add(f)
-            }
-        }
-        val channel = orderedFeeds.firstNotNullOfOrNull { feed ->
-            val ch = host.enabledChannel(feed.channelId, state) ?: return@firstNotNullOfOrNull null
-            if (feed.channelId in state.unhealthyChannelIds) return@firstNotNullOfOrNull null
-            ch.takeIf { host.allowsChannelWithPrefs(it, state.effectiveParentRules, state.channelPrefs) }
-        } ?: game.primaryChannelId?.let { pId ->
-            host.enabledChannel(pId, state)?.takeIf {
-                pId !in state.unhealthyChannelIds && host.allowsChannelWithPrefs(it, state.effectiveParentRules, state.channelPrefs)
-            }
-        } ?: return
-        addOrSwapTile(slotIndex, channel, onAccepted)
+        val feed = game.feeds.getOrNull(feedIndex)
+        val id = feed?.channelId ?: game.primaryChannelId?.takeIf { game.feeds.isEmpty() && feedIndex == 0 } ?: return
+        val channel = host.enabledChannel(id, state) ?: return
+        if (feed != null && feed.sourceId.isNotBlank() && feed.sourceId != channel.sourceId) return
+        addOrSwapTile(slotIndex, channel, onAccepted, exactLiveFeed = true)
     }
+
+    private fun canSelectLiveFeed(state: MainUiState, channel: ChannelEntity): Boolean =
+        state.enabledModules.effectiveSports && !state.effectiveParentRules.restricted &&
+            channel.channelId !in state.unhealthyChannelIds && state.channelPrefs[channel.channelId]?.hidden != true &&
+            state.sources.any { it.enabled && it.id == channel.sourceId }
 
     fun assignChannelToTile(slotIndex: Int, channel: ChannelEntity): Boolean {
         var accepted = false
@@ -2087,7 +2133,25 @@ class MultiViewController(
         }
     }
 
+    private var pendingCompanion: Pair<String, String>? = null
+
+    internal fun offerLiveCompanion(channelId: String) {
+        pendingCompanion = ui.value.activeProfile.id to channelId
+    }
+
+    /** Only the first composition of the original single-channel handoff may open the add picker. */
+    fun consumeLiveCompanionOffer(): Boolean {
+        val state = ui.value
+        val pending = pendingCompanion ?: return false
+        val first = state.multiView.tileChannels.singleOrNull() ?: return false
+        pendingCompanion = null
+        return canPlayTiles(state) && pending == (state.activeProfile.id to first.channelId) &&
+            state.multiView.effectiveMaxTiles(state.multiViewBudget) > 1
+    }
+
     fun releaseMultiViewSlotsOnly() {
+        liveGridOrigin = null
+        pendingCompanion = null
         cancelHydrate()
         flippedUrlsByTile.clear()
         tileDnsCursors.clear()
@@ -2137,6 +2201,7 @@ class MultiViewController(
             focusedTileIndex = tileIndex,
             audioPlayingTileIndex = tileIndex,
             originalIdByStandby = originalIdByStandby.toMap(),
+            liveGridOrigin = liveGridOrigin,
             primaryTileIndex = mv.primaryTileIndex.coerceIn(0, mv.tileChannels.lastIndex.coerceAtLeast(0)),
             zoomedTileIndex = mv.zoomedTileIndex?.takeIf { it in mv.tileChannels.indices },
         )
@@ -2184,6 +2249,7 @@ class MultiViewController(
         originalIdByStandby.clear()
         retriedChannels.clear()
         originalIdByStandby.putAll(snap.originalIdByStandby)
+        liveGridOrigin = snap.liveGridOrigin
         assignMultiViewChannelsInternal(
             requested = restored,
             sportsOnly = false,
@@ -2210,7 +2276,7 @@ class MultiViewController(
             return
         }
         val cleanName = name.trim().take(60).ifBlank { strings.str(VmStringKey.MULTIVIEW_DEFAULT_PRESET_NAME, mv.tileChannels.size) }
-        val idsJson = prefJson.encodeToString(mv.tileChannels.map { originalIdByStandby[it.channelId] ?: it.channelId })
+        val idsJson = prefJson.encodeToString(mv.tileChannels.map { originalIdByStandby[it.channelId]?.originalId ?: it.channelId })
         val entity = MultiViewPresetEntity(
             id = "mvp_${PlatformCrypto.generateUuid().take(8)}",
             name = cleanName,

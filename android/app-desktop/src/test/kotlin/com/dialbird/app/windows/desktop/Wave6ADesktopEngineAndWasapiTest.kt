@@ -54,8 +54,6 @@ class Wave6ADesktopEngineAndWasapiTest {
         assertEquals(72, WindowsDisplayHdrController.DISPLAYCONFIG_PATH_INFO().size())
         assertEquals(64, WindowsDisplayHdrController.DISPLAYCONFIG_MODE_INFO().size())
         assertEquals(20, WindowsDisplayHdrController.DISPLAYCONFIG_DEVICE_INFO_HEADER().size())
-        assertEquals(32, WindowsDisplayHdrController.DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO().size())
-        assertEquals(24, WindowsDisplayHdrController.DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE().size())
         assertEquals(84, WindowsDisplayHdrController.DISPLAYCONFIG_SOURCE_DEVICE_NAME().size())
         assertEquals(104, Win32DisplayNative.MONITORINFOEXW().size())
     }

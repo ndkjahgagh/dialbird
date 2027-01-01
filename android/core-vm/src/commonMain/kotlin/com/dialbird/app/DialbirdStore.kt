@@ -4,6 +4,7 @@ import com.dialbird.app.cast.CastPlaybackProgress
 import com.dialbird.app.data.config.BackgroundSyncScope
 import com.dialbird.app.data.config.CaptionStylePrefs
 import com.dialbird.app.data.config.CommercialSkipMode
+import com.dialbird.app.data.config.CorruptPersonalizationStoreException
 import com.dialbird.app.data.config.DialbirdBackupPayload
 import com.dialbird.app.data.config.DiscoveredCloneTv
 import com.dialbird.app.data.config.DoviProfile7Mode
@@ -196,6 +197,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -356,14 +358,14 @@ class DialbirdStore(
             var ownerChanged = false
             val after = uiStateHolder.updateAndGet { cur ->
                 val next = transform(cur)
-                if (next === cur || next == cur) return@updateAndGet cur
-                if (captureWorkCopyProjectionOwner(cur) != captureWorkCopyProjectionOwner(next)) {
-                    ownerChanged = true
-                    if (next.unifiedWorkCopyGroups.isNotEmpty()) {
-                        next.copy(unifiedWorkCopyGroups = emptyList())
-                    } else {
-                        next
-                    }
+                if (next === cur || next == cur) {
+                    ownerChanged = false
+                    return@updateAndGet cur
+                }
+                val changed = captureWorkCopyProjectionOwner(cur) != captureWorkCopyProjectionOwner(next)
+                ownerChanged = changed
+                if (changed && next.unifiedWorkCopyGroups.isNotEmpty()) {
+                    next.copy(unifiedWorkCopyGroups = emptyList())
                 } else {
                     next
                 }
@@ -377,7 +379,12 @@ class DialbirdStore(
                 before.localMedia.editions !== after.localMedia.editions ||
                 before.vodDownloads !== after.vodDownloads ||
                 before.unifiedContinueWatching !== after.unifiedContinueWatching ||
+                before.continueWatching !== after.continueWatching ||
+                before.recordings !== after.recordings ||
+                before.watchedThresholdPercent != after.watchedThresholdPercent ||
                 before.plex.isConfigured != after.plex.isConfigured ||
+                before.plex.serverMachineId != after.plex.serverMachineId ||
+                before.plex.activeBaseUrl != after.plex.activeBaseUrl ||
                 before.jellyfin.isConfigured != after.jellyfin.isConfigured ||
                 before.jellyfin.serverUrl != after.jellyfin.serverUrl
             if ((ownerChanged || copyInputsChanged) &&
@@ -491,16 +498,19 @@ class DialbirdStore(
 
     init {
         IptvHttpClient.hydrateDohPrefs(prefs)
+        epgGuide.attachGuideInvalidationListener()
         singlePlayback.wirePlayerCallbacks()
         if (autoStartStartupLoads) {
             bootstrap.startBackgroundInitialization()
+            // Kept under autoStartStartupLoads so unit tests with manual refresh calls remain deterministic (NIT-34).
             jobs.launchTracked(parentScope, mainImmediate) {
                 localMediaController.state
                     .map { it.editions }
                     .distinctUntilChanged()
                     .collect {
                         publishLocalMediaStateSnapshot()
-                        if (uiStateHolder.value.enabledModules.localMedia) {
+                        val st = uiStateHolder.value
+                        if (!st.isProfileSelectionRequired && st.enabledModules.localMedia) {
                             scheduleUnifiedWorkCopyGroupsRefresh()
                         }
                     }
@@ -818,6 +828,8 @@ class DialbirdStore(
 
     suspend fun searchGuideChannels(query: String, limit: Int = 80): List<ChannelEntity> =
         epgGuide.searchGuideChannels(query, limit)
+
+    suspend fun browseGuideChannels(query: String): List<ChannelEntity> = epgGuide.browseGuideChannels(query)
 
     suspend fun searchEpgChannels(query: String, limit: Int = 80): List<EpgChannelOption> =
         epgGuide.searchEpgChannels(query, limit)
@@ -1461,6 +1473,7 @@ class DialbirdStore(
         expectedFingerprintPrefix: String,
         typedVerificationCode: String,
     ): String = lan.pullLanCloneAndImport(host, port, pin, expectedFingerprintPrefix, typedVerificationCode)
+    fun startPhoneRemote() = lan.startPhoneRemote()
     fun stopLanOnboarding() = lan.stopLanOnboarding()
 
     @Throws(Exception::class)
@@ -1997,6 +2010,8 @@ class DialbirdStore(
             message = parts.joinToString("; "),
             canKeepRecoverableWatchlist = canKeepWatchlist,
             canKeepRecoverableFollowed = canKeepFollowed,
+            watchlistRecoveryTruncated = UxPreferencesStore.isVodWatchlistRecoveryTruncated(prefs),
+            followedRecoveryTruncated = UxPreferencesStore.isFollowedProgrammesRecoveryTruncated(prefs),
         )
         uiStateHolder.update { cur ->
             if (cur.personalizationHealth == health) cur else cur.copy(personalizationHealth = health)
@@ -2004,24 +2019,74 @@ class DialbirdStore(
         return health
     }
 
-    /** S01: Explicitly repairs damaged watchlist and/or followed-programme stores after user confirmation. */
-    fun repairPersonalizationStore(
-        watchlist: Boolean,
-        followed: Boolean,
-        keepRecoverableBase: Boolean,
+    /**
+     * S01: Explicitly repairs damaged watchlist and/or followed-programme stores independently per store
+     * so keeping a readable base on one store can never wipe an unreadable base on the other.
+     */
+    fun repairPersonalizationPerStore(
+        repairWatchlist: Boolean,
+        keepWatchlistBase: Boolean,
+        repairFollowed: Boolean,
+        keepFollowedBase: Boolean,
     ): PersonalizationHealthState {
         if (uiStateHolder.value.isMutationRestricted) {
             showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             return uiStateHolder.value.personalizationHealth
         }
-        if (watchlist) {
-            UxPreferencesStore.repairVodWatchlistStore(prefs, keepRecoverableBase = keepRecoverableBase)
+        var repairedAny = false
+        var refusedUnreadable = false
+        if (repairWatchlist) {
+            try {
+                UxPreferencesStore.repairVodWatchlistStore(prefs, keepRecoverableBase = keepWatchlistBase)
+                repairedAny = true
+            } catch (_: CorruptPersonalizationStoreException) {
+                refusedUnreadable = true
+            }
         }
-        if (followed) {
-            UxPreferencesStore.repairFollowedProgrammesStore(prefs, keepRecoverableBase = keepRecoverableBase)
+        if (repairFollowed) {
+            try {
+                UxPreferencesStore.repairFollowedProgrammesStore(prefs, keepRecoverableBase = keepFollowedBase)
+                repairedAny = true
+            } catch (_: CorruptPersonalizationStoreException) {
+                refusedUnreadable = true
+            }
         }
-        bootstrap.reloadUxAndProfilePrefs(uiStateHolder.value.activeProfile.id)
+        if (repairedAny) {
+            bootstrap.reloadUxAndProfilePrefs(uiStateHolder.value.activeProfile.id)
+        } else if (refusedUnreadable) {
+            val latestHealth = refreshPersonalizationHealth()
+            showToast(latestHealth.message.ifBlank { str(VmStringKey.ERR_SYNC_COULD_NOT_FINISH) })
+            return latestHealth
+        }
         return refreshPersonalizationHealth()
+    }
+
+    /**
+     * S01: Backwards-compatible repair wrapper delegating safely to [repairPersonalizationPerStore].
+     * When [keepRecoverableBase] is `true`, only stores with a readable base are repaired; unreadable
+     * stores are left untouched rather than silently wiped to empty.
+     */
+    fun repairPersonalizationStore(
+        watchlist: Boolean,
+        followed: Boolean,
+        keepRecoverableBase: Boolean,
+    ): PersonalizationHealthState {
+        val health = refreshPersonalizationHealth()
+        return if (keepRecoverableBase) {
+            repairPersonalizationPerStore(
+                repairWatchlist = watchlist && health.canKeepRecoverableWatchlist,
+                keepWatchlistBase = true,
+                repairFollowed = followed && health.canKeepRecoverableFollowed,
+                keepFollowedBase = true,
+            )
+        } else {
+            repairPersonalizationPerStore(
+                repairWatchlist = watchlist,
+                keepWatchlistBase = false,
+                repairFollowed = followed,
+                keepFollowedBase = false,
+            )
+        }
     }
 
     private suspend fun readActiveJellyfinConfigOrNull(): JellyfinConfig? =
@@ -2035,13 +2100,13 @@ class DialbirdStore(
     @Throws(Exception::class)
     suspend fun refreshOutboxSyncStatus(): OutboxSyncStatus {
         val jfConfig = readActiveJellyfinConfigOrNull()
-        return plexController.refreshOutboxSyncStatus(jfConfig)
+        return plexController.refreshOutboxSyncStatus(jfConfig, allowJellyfinUiFallback = false)
     }
 
     @Throws(Exception::class)
     suspend fun resolveOutboxConflictUseLocal(entry: PlexOfflineProgressOutboxEntity): Boolean {
         val jfConfig = readActiveJellyfinConfigOrNull()
-        val ok = plexController.resolveOutboxConflictUseLocal(entry, jfConfig)
+        val ok = plexController.resolveOutboxConflictUseLocal(entry, jfConfig, allowJellyfinUiFallback = false)
         refreshOutboxSyncStatus()
         return ok
     }
@@ -2049,7 +2114,7 @@ class DialbirdStore(
     @Throws(Exception::class)
     suspend fun resolveOutboxConflictUseServer(entry: PlexOfflineProgressOutboxEntity): Boolean {
         val jfConfig = readActiveJellyfinConfigOrNull()
-        val ok = plexController.resolveOutboxConflictUseServer(entry, jfConfig)
+        val ok = plexController.resolveOutboxConflictUseServer(entry, jfConfig, allowJellyfinUiFallback = false)
         refreshOutboxSyncStatus()
         return ok
     }
@@ -2057,7 +2122,7 @@ class DialbirdStore(
     @Throws(Exception::class)
     suspend fun retryBlockedOutboxEntry(entry: PlexOfflineProgressOutboxEntity): Boolean {
         val jfConfig = readActiveJellyfinConfigOrNull()
-        val ok = plexController.retryBlockedOutboxEntry(entry, jfConfig)
+        val ok = plexController.retryBlockedOutboxEntry(entry, jfConfig, allowJellyfinUiFallback = false)
         refreshOutboxSyncStatus()
         return ok
     }
@@ -2152,8 +2217,10 @@ class DialbirdStore(
     fun scanLocalMediaRoot(rootId: String): Job =
         localMediaController.startScanRoot(rootId = rootId, profileId = uiStateHolder.value.activeProfile.id).also { job ->
             job.invokeOnCompletion {
-                jobs.launchTracked(parentScope, mainImmediate) {
-                    onLocalMediaStateUpdated()
+                if (parentScope.isActive) {
+                    jobs.launchTracked(parentScope, mainImmediate) {
+                        onLocalMediaStateUpdated()
+                    }
                 }
             }
         }
@@ -2238,6 +2305,9 @@ class DialbirdStore(
             jellyfinServerId = state.jellyfin.serverId,
             jellyfinServerUrl = state.jellyfin.serverUrl,
             jellyfinUserId = state.jellyfin.userId,
+            isProfileSelectionRequired = state.isProfileSelectionRequired,
+            plexServerMachineId = state.plex.serverMachineId,
+            plexActiveBaseUrl = state.plex.activeBaseUrl,
         )
 
     private fun hasPotentialWorkCopyInputs(state: MainUiState): Boolean =
@@ -2280,7 +2350,10 @@ class DialbirdStore(
                 runSuspendCatching { db.localMediaDao().getAllRoots().isNotEmpty() }.getOrDefault(false)
             }
             if (hasLocalRoots) {
-                runSuspendCatching { localMediaController.refresh(state.activeProfile.id) }
+                if (workCopyRefreshGen.get() != reqGen || captureWorkCopyProjectionOwner(uiStateHolder.value) != owner) {
+                    return uiStateHolder.value.unifiedWorkCopyGroups
+                }
+                runSuspendCatching { localMediaController.refreshIfProfileMatches(state.activeProfile.id) }
                 if (workCopyRefreshGen.get() != reqGen || captureWorkCopyProjectionOwner(uiStateHolder.value) != owner) {
                     return uiStateHolder.value.unifiedWorkCopyGroups
                 }
@@ -2310,17 +2383,13 @@ class DialbirdStore(
             return uiStateHolder.value.unifiedWorkCopyGroups
         }
 
+        // C-M7: Never fall back to override-free grouping on DB errors (would silently re-merge unlinked copies).
         val computed = runSuspendCatching {
             uxPersonalization.computeUnifiedWorkCopyGroupsWithOverrides(
                 state = effectiveState,
                 localEditions = localEditions,
             )
-        }.getOrElse {
-            uxPersonalization.computeUnifiedWorkCopyGroups(
-                state = effectiveState,
-                localEditions = localEditions,
-            )
-        } ?: return uiStateHolder.value.unifiedWorkCopyGroups
+        }.getOrNull() ?: return uiStateHolder.value.unifiedWorkCopyGroups
 
         var published = false
         withContext(mainImmediate) {

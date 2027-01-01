@@ -99,6 +99,20 @@ class PlaybackDiagnosticsLog(
         }
     }
 
+    /** Atomically transforms the current route summary under [lock] to prevent lost concurrent updates (C-M5). */
+    fun updateRouteSummary(transform: (PlaybackRouteSummary) -> PlaybackRouteSummary?) {
+        synchronized(lock) {
+            val cur = _state.value.routeSummary ?: return
+            val next = transform(cur) ?: return
+            if (next == cur) return
+            val explanation = PlaybackDiagnosticsClipboardFormatter.formatViewerExplanation(next)
+            _state.value = _state.value.copy(
+                routeSummary = next,
+                viewerExplanation = explanation,
+            )
+        }
+    }
+
     fun recordRecoveryEvent(
         sessionId: String,
         selectionRevision: Long,
@@ -478,6 +492,9 @@ class UxPersonalizationAndDiagnosticsController(
 
     fun updateRouteSummary(summary: PlaybackRouteSummary) =
         playbackDiagnosticsLog.updateRouteSummary(summary)
+
+    fun updateRouteSummary(transform: (PlaybackRouteSummary) -> PlaybackRouteSummary?) =
+        playbackDiagnosticsLog.updateRouteSummary(transform)
 
     fun recordRecoveryEvent(
         sessionId: String,

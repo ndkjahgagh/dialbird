@@ -75,7 +75,12 @@ data class EditorChannelPatch(
     val customGroup: String? = null,
     val customTvgId: String? = null,
     val backupChannelId: String? = null,
+    val backupUndo: EditorBackupUndo? = null,
 )
+
+/** Returned only for an individual primary edit, without enlarging every catalog row. */
+@Serializable
+data class EditorBackupUndo(val token: String, val previous: String, val expected: String)
 
 @Serializable
 data class EditorChannelBatchRequest(
@@ -128,6 +133,7 @@ data class EditorApplyResult(
     val ok: Boolean = true,
     val updated: Int = 0,
     val message: String = "",
+    val backupUndo: EditorBackupUndo? = null,
 )
 
 @Serializable

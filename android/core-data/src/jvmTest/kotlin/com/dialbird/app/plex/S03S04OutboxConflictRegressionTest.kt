@@ -185,7 +185,9 @@ class S03S04OutboxConflictRegressionTest {
             paths.clear()
             failWithTransport = true
             assertEquals(0, PlexOfflineOutboxSyncer.flushPending(db, client, config, base, "Test TV", { 32_000L }))
-            assertEquals(1, outbox.getByKey("default", "owner", "B", "watchedItem")?.retryCount)
+            val afterTransport = assertNotNull(outbox.getByKey("default", "owner", "B", "watchedItem"))
+            assertEquals(PlexOfflineProgressOutboxEntity.SYNC_STATE_TIMELINE_SENT, afterTransport.syncState)
+            assertEquals(1, afterTransport.retryCount)
             assertEquals(listOf("/:/scrobble"), paths)
 
             // Scrobble recovers -> sends ONLY /:/scrobble (zero duplicate /:/timeline!) and marks SYNCED.
@@ -573,7 +575,78 @@ class S03S04OutboxConflictRegressionTest {
                 PlexOfflineOutboxSyncer.getBlockedForProfileAndServers(db, "p1", listOf("srv-plex", jfServer), allowedUsers).map { it.ratingKey },
             )
             assertTrue(PlexOfflineOutboxSyncer.getActionableForProfileAndServers(db, "p1", emptyList()).isEmpty())
+
+            // Case-insensitive / whitespace-trimmed allowedUsersByServer keys still resolve cleanly (LOW #19).
+            val mixedCaseAllowed = mapOf(" SRV-PLEX " to setOf("PLEX-U1"), jfServer.uppercase() to setOf(" JF-U1 "))
+            assertEquals(
+                setOf("plex-p1", "jf-p1"),
+                PlexOfflineOutboxSyncer.getActionableForProfileAndServers(db, "p1", listOf("srv-plex", jfServer), mixedCaseAllowed).map { it.ratingKey }.toSet(),
+            )
         } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun s03_retryBlockedOnOver30DayRowSurvivesTransientFailuresAndGuardsAllSixFlushUpdatesByQueueRevision() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        var status = 503
+        val okClient = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val body = if (req.url.encodedPath.startsWith("/library/metadata/")) {
+                """{"MediaContainer":{"Metadata":[{"type":"movie","ratingKey":"old","title":"Old","viewCount":0,"viewOffset":0,"lastViewedAt":1}]}}"""
+            } else {
+                "{}"
+            }
+            val code = if (req.url.encodedPath == "/:/timeline") status else 200
+            Response.Builder().request(req).code(code).message("Fixture").protocol(Protocol.HTTP_1_1)
+                .body(body.toResponseBody()).build()
+        }.build()
+        val client = PlexClient(IptvHttpClient(okClient))
+        val dao = db.plexOfflineProgressOutboxDao()
+        try {
+            val nowMs = 1_800_000_000_000L
+            val fortyDaysAgo = nowMs - 40L * 86_400_000L
+            val oldBlocked = pending("old", fortyDaysAgo).copy(
+                syncState = PlexOfflineProgressOutboxEntity.SYNC_STATE_BLOCKED,
+                failedOperation = PlexOfflineProgressOutboxEntity.OP_REPORT_PROGRESS,
+                lastHttpStatus = 404,
+            )
+            dao.upsert(oldBlocked)
+            assertTrue(PlexOfflineOutboxSyncer.retryBlocked(db, oldBlocked, nowMs = nowMs))
+            val retried = assertNotNull(dao.getByKey("default", "owner", "B", "old"))
+            assertEquals(fortyDaysAgo, retried.updatedAtEpochMs)
+            assertEquals(nowMs, retried.lastAttemptEpochMs)
+
+            // Transient 401/429/503 right after manual retry MUST NOT abandon the >30d row.
+            for (code in listOf(401, 429, 503)) {
+                status = code
+                assertEquals(0, PlexOfflineOutboxSyncer.flushPending(db, client, config, base, "Test TV", { nowMs + 1_000L }))
+                val row = assertNotNull(dao.getByKey("default", "owner", "B", "old"))
+                assertEquals(PlexOfflineProgressOutboxEntity.SYNC_STATE_PENDING, row.syncState, "HTTP $code must not abandon retried >30d row")
+                assertNull(row.syncedAtEpochMs)
+            }
+
+            // Backward clock skew in retryBlocked must not move lastAttemptEpochMs backwards.
+            dao.upsert(retried.copy(syncState = PlexOfflineProgressOutboxEntity.SYNC_STATE_BLOCKED))
+            val blockedAgain = assertNotNull(dao.getByKey("default", "owner", "B", "old"))
+            assertTrue(PlexOfflineOutboxSyncer.retryBlocked(db, blockedAgain, nowMs = nowMs - 50_000L))
+            assertEquals(nowMs, dao.getByKey("default", "owner", "B", "old")?.lastAttemptEpochMs)
+
+            // Stale queueRevision at the SAME updatedAtEpochMs must be rejected by ALL 6 flush-side SQL updates.
+            val row = pending("rev-guard", 20_000L).copy(queueRevision = 5L)
+            dao.upsert(row)
+            assertEquals(0, dao.markSyncedIfRevisionMatches("default", "owner", "B", "rev-guard", 20_000L, 4L, 21_000L))
+            assertEquals(0, dao.markTimelineSyncedIfRevisionMatches("default", "owner", "B", "rev-guard", 20_000L, 4L, 21_000L))
+            assertEquals(0, dao.markRetryableFailureIfRevisionMatches("default", "owner", "B", "rev-guard", 20_000L, 4L, "OP", 404, "err", true))
+            assertEquals(0, dao.markBlockedIfRevisionMatches("default", "owner", "B", "rev-guard", 20_000L, 4L, "OP", 404, "err"))
+            assertEquals(0, dao.markConflictIfRevisionMatches("default", "owner", "B", "rev-guard", 20_000L, 4L, true, 100L, 10L, "err"))
+            assertEquals(0, dao.abandonIfRevisionMatches("default", "owner", "B", "rev-guard", 20_000L, 4L))
+            assertEquals(5L, dao.getByKey("default", "owner", "B", "rev-guard")?.queueRevision)
+            assertEquals(1, dao.markConflictIfRevisionMatches("default", "owner", "B", "rev-guard", 20_000L, 5L, true, 100L, 10L, "err"))
+            assertEquals(6L, dao.getByKey("default", "owner", "B", "rev-guard")?.queueRevision)
+        } finally {
+            okClient.closeForTest()
             db.close()
         }
     }

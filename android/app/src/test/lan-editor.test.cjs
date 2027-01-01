@@ -401,3 +401,38 @@ test('D37: undoLast drains only the active entry and preserves remaining stacked
   assert.equal(env.UNDO[0].label, 'Older edit');
   assert.equal(env.CAT.channels[0].hidden, false);
 });
+
+test('backup lookups index each catalog once, including on replacement',()=>{
+  const env=editor();
+  let reads=0;
+  env.CAT.channels=Array.from({length:20000},(_,i)=>({
+    get channelId(){reads++;return String(i);},title:'Channel '+i
+  }));
+  for(let i=19960;i<20000;i++)assert.match(env.backupOptions(String(i)),/Channel/);
+  assert.equal(reads,20000);
+  env.CAT.channels=[{channelId:'19999',title:'New'}];
+  assert.match(env.backupOptions('19999'),/New/);
+});
+test('primary changes retain a server undo receipt, title edits omit it',async()=>{
+  for(const next of ['', 'B', 'A']){
+    const env=editor();
+    const item=env.CAT.channels[0];
+    item.backupChannelId='A';
+    const tr={dataset:{id:'0'},querySelector:s=>({value:s==='.bk'?next:s==='.ct'?'New title':'',checked:false})};
+    const patches=[];
+    env.api=async(_,__,body)=>{
+      patches.push(body.patches[0]);
+      return next==='A'?{}:{backupUndo:{token:'receipt',previous:'A',expected:next}};
+    };
+    await env.saveChannelRow({closest:()=>tr});
+    assert.equal(item.backupChannelId,next);
+    await env.undoLast();
+    assert.equal(patches.length,2);
+    if(next==='A'){
+      for(const p of patches)assert.equal(p.backupChannelId,undefined);
+    }else{
+      assert.deepEqual(patches[1].backupUndo,{token:'receipt',previous:'A',expected:next});
+      assert.equal(item.backupChannelId,'A');
+    }
+  }
+});

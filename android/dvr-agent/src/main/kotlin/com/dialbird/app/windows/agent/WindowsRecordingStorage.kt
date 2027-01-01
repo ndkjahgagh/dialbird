@@ -98,15 +98,10 @@ object WindowsRecordingStorage {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TerminalBytesCacheKey, MediaSnapshot<Long>>?): Boolean =
             size > MAX_TERMINAL_BYTES_CACHE_ENTRIES
     }
-    private val terminalPartCountCache = object : LinkedHashMap<TerminalBytesCacheKey, MediaSnapshot<Int>>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TerminalBytesCacheKey, MediaSnapshot<Int>>?): Boolean =
-            size > MAX_TERMINAL_BYTES_CACHE_ENTRIES
-    }
-
     private val streamParts = object : LinkedHashMap<TerminalBytesCacheKey, MediaSnapshot<List<File>>>(16, 0.75f, true) {
         override fun removeEldestEntry(
             eldest: MutableMap.MutableEntry<TerminalBytesCacheKey, MediaSnapshot<List<File>>>?,
-        ): Boolean = size > 64
+        ): Boolean = size > MAX_TERMINAL_BYTES_CACHE_ENTRIES
     }
 
     /** Only the part index is cached. The handler still verifies ownership and containment on every request. */
@@ -115,7 +110,14 @@ object WindowsRecordingStorage {
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
     ): List<File> {
-        val roots = computeStorageRootPaths(paths, prefs)
+        return streamPartsForRequest(recording, paths, computeStorageRootPaths(paths, prefs))
+    }
+
+    internal fun streamPartsForRequest(
+        recording: Recording,
+        paths: WindowsPlatformPaths,
+        roots: StorageRootPaths,
+    ): List<File> {
         val key = TerminalBytesCacheKey(
             paths.rootDir.absolutePath, roots.configuredRoot.absolutePath,
             recording.id, recording.status, recording.safDocumentUri,
@@ -134,7 +136,6 @@ object WindowsRecordingStorage {
         synchronized(terminalBytesCacheLock) {
             streamParts.keys.removeIf { it.recordingId == recordingId }
             terminalBytesCache.keys.removeIf { it.recordingId == recordingId }
-            terminalPartCountCache.keys.removeIf { it.recordingId == recordingId }
         }
     }
 
@@ -1047,36 +1048,6 @@ object WindowsRecordingStorage {
         return legacy.resolve(safeId).takeIf { isVerifiedPerRecordingDir(it, recording, roots) }
     }
 
-    internal fun localPlayablePartCount(
-        recording: Recording,
-        paths: WindowsPlatformPaths,
-        roots: StorageRootPaths,
-    ): Int {
-        val cacheKey = if (recording.status in TERMINAL_MEDIA_CACHE_STATUSES) {
-            TerminalBytesCacheKey(
-                rootDir = paths.rootDir.absolutePath,
-                configuredRoot = roots.configuredRoot.absolutePath,
-                recordingId = recording.id,
-                status = recording.status,
-                safDocumentUri = recording.safDocumentUri,
-            )
-        } else {
-            null
-        }
-        if (cacheKey != null) {
-            synchronized(terminalBytesCacheLock) {
-                terminalPartCountCache[cacheKey]?.takeIf { it.fresh() }?.let { return it.value }
-            }
-        }
-        val count = resolveLocalPlayableFiles(recording, paths, roots).size
-        if (cacheKey != null) {
-            synchronized(terminalBytesCacheLock) {
-                terminalPartCountCache[cacheKey] = MediaSnapshot(count, count == 0)
-            }
-        }
-        return count
-    }
-
     fun collectPlayableFilesInDir(dir: File): List<File> {
         if (!dir.isDirectory || !isUnlinkedEntry(dir)) return emptyList()
         val sessions = dir.listFiles { f -> f.name.startsWith("session-") && f.isDirectory && isUnlinkedEntry(f) }
@@ -1230,7 +1201,15 @@ object WindowsRecordingStorage {
     sealed class LeadingNasPartResult {
         data class Present(val relativePath: String, val sizeBytes: Long) : LeadingNasPartResult()
         data object Absent : LeadingNasPartResult()
-        data class Unreachable(val relativePath: String) : LeadingNasPartResult()
+        data class Unreachable(
+            val relativePath: String,
+            val unavailableReason: String? = null,
+        ) : LeadingNasPartResult() {
+            companion object {
+                const val REASON_UNCONFIGURED = "unconfigured"
+                const val REASON_SHARE_MISMATCH = "share_mismatch"
+            }
+        }
     }
 
     /** D04: Explicit tri-state availability for each immutable companion recording slot. */
@@ -1359,7 +1338,9 @@ object WindowsRecordingStorage {
 
     /**
      * Probes whether [recording] has a leading NAS media part using tri-state [SmbSizeResult] (D04):
-     * - Blank [Recording.smbRelativePath], unconfigured SMB, or mismatched target -> [LeadingNasPartResult.Absent].
+     * - Blank [Recording.smbRelativePath] -> [LeadingNasPartResult.Absent].
+     * - Unconfigured SMB or mismatched target -> [LeadingNasPartResult.Unreachable] (with reason)
+     *   so manifests report `"unavailable"` instead of falsely claiming permanent deletion (`"absent"`).
      * - [SmbSizeResult.Found] with `bytes >= MIN_VALID_TS_BYTES` -> [LeadingNasPartResult.Present].
      * - [SmbSizeResult.Found] with `bytes < MIN_VALID_TS_BYTES` or [SmbSizeResult.NotFound] -> [LeadingNasPartResult.Absent].
      * - [SmbSizeResult.Unreachable] (or thrown probe error) -> [LeadingNasPartResult.Unreachable].
@@ -1371,7 +1352,12 @@ object WindowsRecordingStorage {
         probe: (SmbDvrConfig, String) -> SmbSizeResult = { cfg, rel -> SmbRecordingStorage.recordingSizeResult(cfg, rel) },
     ): LeadingNasPartResult {
         val rel = recording.smbRelativePath?.takeIf { it.isNotBlank() } ?: return LeadingNasPartResult.Absent
-        if (!smbConfig.isConfigured || !recording.matchesSmbConfig(smbConfig)) return LeadingNasPartResult.Absent
+        if (!smbConfig.isConfigured) {
+            return LeadingNasPartResult.Unreachable(rel, LeadingNasPartResult.Unreachable.REASON_UNCONFIGURED)
+        }
+        if (!recording.matchesSmbConfig(smbConfig)) {
+            return LeadingNasPartResult.Unreachable(rel, LeadingNasPartResult.Unreachable.REASON_SHARE_MISMATCH)
+        }
         return when (val res = runCatching { probe(smbConfig, rel) }.getOrElse { SmbSizeResult.Unreachable }) {
             is SmbSizeResult.Found -> {
                 if (res.bytes >= Recording.MIN_VALID_TS_BYTES) {

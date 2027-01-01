@@ -166,6 +166,16 @@ internal fun SourcesSettingsCard(
                 onMarkFocus("lan_pair", SettingsCardId.SOURCES)
                 onStartLanOnboarding()
             }
+            val phoneActive = state.lanSetup.isCompanionMode
+            DialbirdActionPill(
+                stringResource(if (phoneActive) Res.string.phone_remote_stop else Res.string.phone_remote_start),
+                selected = phoneActive,
+                enabled = phoneActive || (!state.isMutationRestricted && !state.activeProfile.isKidsProfile),
+                focusRequester = focusRestore.rememberRequester("phone_remote"),
+            ) {
+                onMarkFocus("phone_remote", SettingsCardId.SOURCES)
+                if (phoneActive) viewModel.stopLanOnboarding() else viewModel.startPhoneRemote()
+            }
             DialbirdActionPill(
                 stringResource(if (state.isSyncing) Res.string.common_syncing else Res.string.settings_sync_all),
                 enabled = !state.isSyncing && state.sources.any { it.enabled },

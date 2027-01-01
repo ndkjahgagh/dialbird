@@ -101,8 +101,9 @@ internal class DispatcharrDvrDelegate(
         if (provider != null && rows.any { it.status in ACTIVE_PENDING_STATUSES }) {
             var quarantinedAny = false
             for ((srcId, srcRows) in rows.filter { it.status in ACTIVE_PENDING_STATUSES }.groupBy { it.sourceId }) {
-                val secrets = runCatching { provider.getSecrets(srcId) }.getOrNull()
-                val currentBindingKey = secrets?.let(::destinationBindingKeyFor).orEmpty()
+                // C-H1: Never quarantine valid bookings on transient secret-store read failures.
+                val secrets = runCatching { provider.getSecrets(srcId) }.getOrNull() ?: continue
+                val currentBindingKey = destinationBindingKeyFor(secrets)
                 val hasMismatch = srcRows.any { row ->
                     currentBindingKey.isBlank() ||
                         row.destinationBindingKey.isBlank() ||

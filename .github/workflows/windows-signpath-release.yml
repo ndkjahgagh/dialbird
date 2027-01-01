@@ -377,6 +377,8 @@ jobs:
         id: verify-signed
         env:
           SIGNPATH_PUBLISHER: ${{ vars.SIGNPATH_PUBLISHER }}
+          EXPECTED_PORTABLE_NAME: ${{ needs.build.outputs.portable_zip_name }}
+          EXPECTED_MSIX_NAME: ${{ needs.build.outputs.msix_name }}
           EXPECTED_LGPL_NAME: ${{ needs.build.outputs.lgpl_zip_name }}
           EXPECTED_LGPL_SHA256: ${{ needs.build.outputs.lgpl_sha256 }}
         run: |
@@ -406,12 +408,15 @@ jobs:
             }
           }
 
-          $signedPortable = Get-ChildItem -Path "signed-out/portable" -Recurse -Filter "DialbirdDesktop-*-windows-x86_64-portable.zip" | Select-Object -First 1
-          $signedMsix = Get-ChildItem -Path "signed-out/msix" -Recurse -Filter "DialbirdDesktop-*-windows-x86_64.msix" | Select-Object -First 1
-          $lgplZip = Get-ChildItem -Path "lgpl-out" -Recurse -Filter $env:EXPECTED_LGPL_NAME | Select-Object -First 1
-          if (-not $signedPortable) { throw "Signed Portable ZIP not found under signed-out/portable" }
-          if (-not $signedMsix) { throw "Signed MSIX not found under signed-out/msix" }
-          if (-not $lgplZip) { throw "LGPL source archive $($env:EXPECTED_LGPL_NAME) not found under lgpl-out" }
+          function Get-UniqueSignedAsset([string]$Root, [string]$Name) {
+            if ([string]::IsNullOrWhiteSpace($Name)) { throw "Missing expected artifact name under $Root" }
+            $files = @(Get-ChildItem -LiteralPath $Root -File -Recurse | Where-Object { $_.Name -ceq $Name })
+            if ($files.Count -ne 1) { throw "Expected one $Name under $Root, found $($files.Count)" }
+            return $files[0]
+          }
+          $signedPortable = Get-UniqueSignedAsset "signed-out/portable" $env:EXPECTED_PORTABLE_NAME
+          $signedMsix = Get-UniqueSignedAsset "signed-out/msix" $env:EXPECTED_MSIX_NAME
+          $lgplZip = Get-UniqueSignedAsset "lgpl-out" $env:EXPECTED_LGPL_NAME
 
           $actualLgplSha = (Get-FileHash -LiteralPath $lgplZip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actualLgplSha -ne $env:EXPECTED_LGPL_SHA256.Trim().ToLowerInvariant()) {

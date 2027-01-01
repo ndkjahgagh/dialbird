@@ -43,12 +43,12 @@ class JellyfinChaptersDialogTest {
             ) {
                 DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProvidePlatformBackHost {
-                        JellyfinChaptersDialog(
+                        PlayerChaptersModal(
                             chapters = listOf(
                                 JellyfinChapterInfo(index = 0, name = "Opening", startMs = 0L),
                                 JellyfinChapterInfo(index = 1, name = "", startMs = 60_000L),
                             ),
-                            currentPosMs = 0L,
+                            progressState = PlayerProgressState(),
                             isRtl = false,
                             onSelectChapter = {},
                             onDismiss = {},

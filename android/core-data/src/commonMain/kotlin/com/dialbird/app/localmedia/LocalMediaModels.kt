@@ -114,7 +114,7 @@ data class LocalMediaEditionWithDetails(
     val externalIds: Map<String, String> = emptyMap(),
 )
 
-private val localMediaExternalIdJson = Json { ignoreUnknownKeys = true; isLenient = true }
+private val localMediaExternalIdJson = Json { ignoreUnknownKeys = true; isLenient = false }
 
 /**
  * Deterministically encodes external metadata IDs (e.g. `imdb`, `tmdb`, `tvdb`) into a canonical
@@ -123,7 +123,9 @@ private val localMediaExternalIdJson = Json { ignoreUnknownKeys = true; isLenien
 fun encodeExternalIdsJson(externalIds: Map<String, String>): String {
     if (externalIds.isEmpty()) return ""
     val normalized = LinkedHashMap<String, String>()
-    for ((rawKey, rawVal) in externalIds.entries.sortedBy { it.key.trim().lowercase() }) {
+    for ((rawKey, rawVal) in externalIds.entries.sortedWith(
+        compareBy<Map.Entry<String, String>>({ it.key.trim().lowercase() }, { it.key }, { it.value }),
+    )) {
         val key = rawKey.trim().lowercase()
         val trimmedVal = rawVal.trim()
         if (key.isEmpty() || trimmedVal.isEmpty()) continue
@@ -139,7 +141,7 @@ fun encodeExternalIdsJson(externalIds: Map<String, String>): String {
 
 /**
  * Decodes [LocalMediaEditionEntity.externalIdsJson] into a normalized map of provider key to ID value (G02).
- * Returns an empty map for blank, empty-object, or malformed JSON values.
+ * Returns an empty map for blank, empty-object, or malformed JSON values; ignores non-string primitives.
  */
 fun decodeExternalIdsJson(raw: String): Map<String, String> {
     val trimmed = raw.trim()
@@ -148,9 +150,11 @@ fun decodeExternalIdsJson(raw: String): Map<String, String> {
         ?: return emptyMap()
     if (obj.isEmpty()) return emptyMap()
     val out = LinkedHashMap<String, String>(obj.size)
-    for ((rawKey, elem) in obj.entries.sortedBy { it.key.trim().lowercase() }) {
+    for ((rawKey, elem) in obj.entries.sortedWith(
+        compareBy<Map.Entry<String, kotlinx.serialization.json.JsonElement>>({ it.key.trim().lowercase() }, { it.key }),
+    )) {
         val prim = elem as? JsonPrimitive ?: continue
-        if (prim is JsonNull) continue
+        if (prim is JsonNull || !prim.isString) continue
         val key = rawKey.trim().lowercase()
         val value = prim.content.trim()
         if (key.isEmpty() || value.isEmpty()) continue
@@ -160,13 +164,15 @@ fun decodeExternalIdsJson(raw: String): Map<String, String> {
 }
 
 /**
- * Returns true when both [storedVolumeId] and [probedVolumeId] are non-blank and identify
- * different volumes (case-insensitive comparison after trimming) (G01).
+ * Returns true when [storedVolumeId] is non-blank and [probedVolumeId] either fails to report a
+ * volume identity (fail-closed) or identifies a different volume (case-insensitive after trim) (G01).
  */
 internal fun isVolumeMismatch(storedVolumeId: String, probedVolumeId: String): Boolean {
     val stored = storedVolumeId.trim()
     val probed = probedVolumeId.trim()
-    return stored.isNotEmpty() && probed.isNotEmpty() && !probed.equals(stored, ignoreCase = true)
+    if (stored.isEmpty()) return false
+    if (probed.isEmpty()) return true
+    return !probed.equals(stored, ignoreCase = true)
 }
 
 /** Validated, read-only local playback open request ready for platform players. */

@@ -33,8 +33,7 @@ import com.dialbird.app.data.ingest.GuideHealthPolicy
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.StreamCapacity.RecordingAvailability
 import com.dialbird.app.ui.collectAsStateMultiplatform
-import com.dialbird.app.ui.guide.resolveGuideDepthDisplay
-import com.dialbird.app.ui.guide.resolveLogoDiagnosticsDisplay
+import com.dialbird.app.ui.guide.GuideDepthAndLogoDiagnosticsLines
 import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -162,38 +161,14 @@ internal fun ProviderDiagnosticsPanel(state: MainUiState, viewModel: DialbirdSto
             live = hasSyncErr || isHorizonFrozen,
         )
         if (guide != null) {
-            val depth = resolveGuideDepthDisplay(guide.depthMetrics)
-            if (depth != null) {
-                Detail(
-                    text = stringResource(
-                        Res.string.guide_health_depth_summary,
-                        depth.onNowCount,
-                        depth.hasImmediateNextCount,
-                        depth.continuous24hCount,
-                    ),
-                )
-                if (depth.hasCaveats) {
-                    Detail(
-                        text = stringResource(
-                            Res.string.guide_health_depth_caveats,
-                            depth.singleBlockStationCount,
-                            depth.inferredEndCount,
-                        ),
-                        color = DialbirdGold,
-                    )
-                }
-            }
-            val logos = resolveLogoDiagnosticsDisplay(guide.logoDiagnostics, includeWhenZero = true)
-            if (logos != null) {
-                Detail(
-                    text = stringResource(
-                        Res.string.guide_health_logo_diagnostics,
-                        logos.missingLogoUrlCount,
-                        logos.logoLoadFailureCount,
-                    ),
-                    color = if (logos.logoLoadFailureCount > 0) DialbirdRose else DialbirdTextMuted,
-                )
-            }
+            GuideDepthAndLogoDiagnosticsLines(
+                depthMetrics = guide.depthMetrics,
+                logoDiagnostics = guide.logoDiagnostics,
+                includeZeroLogoDiagnostics = true,
+                fontSizeSp = 14,
+                textColor = DialbirdTextMuted,
+                lineHeightSp = 20,
+            )
         }
         PlaybackStatistics(health)
         val capacity = when (viewModel.recordingAvailability(source.id)) {

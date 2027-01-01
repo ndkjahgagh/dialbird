@@ -521,6 +521,39 @@ data class ChannelPrefEntity(
             audioGainPercent == 100 &&
             (backupChannelIdsJson.isBlank() || backupChannelIdsJson == "[]")
 
+    /** Slot one stays in the legacy column. Only the remaining choices belong in the JSON array. */
+    fun withBackupChain(ids: List<String>): ChannelPrefEntity {
+        val ordered = ids.asSequence().map { it.trim() }
+            .filter { it.isNotEmpty() && it != channelId }
+            .distinct().take(MAX_BACKUP_SLOTS).toList()
+        return copy(
+            backupChannelId = ordered.firstOrNull(),
+            backupChannelIdsJson = Json.encodeToString(ordered.drop(1)),
+        )
+    }
+
+    /** Edit the current row under the preference mutex. An existing choice trades places. */
+    fun withBackupSlot(slot: Int, id: String?): ChannelPrefEntity {
+        val ordered = effectiveBackupChannelIds().toMutableList()
+        if (slot !in 0 until MAX_BACKUP_SLOTS || slot > ordered.size) return this
+        val next = id?.trim()
+        if (next == null) {
+            if (slot !in ordered.indices) return this
+            ordered.removeAt(slot)
+        } else {
+            if (next.isEmpty() || next == channelId) return this
+            val previous = ordered.indexOf(next)
+            if (slot == ordered.size) {
+                if (previous >= 0) return this
+                ordered.add(next)
+            } else {
+                if (previous >= 0) ordered[previous] = ordered[slot]
+                ordered[slot] = next
+            }
+        }
+        return withBackupChain(ordered)
+    }
+
     /** A clear from the single-backup editor must clear the whole chain. */
     fun withPrimaryBackup(id: String?): ChannelPrefEntity {
         val next = id?.trim()?.takeIf { it.isNotEmpty() && it != channelId }

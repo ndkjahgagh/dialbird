@@ -48,8 +48,6 @@ struct SportsHubView: View {
     var body: some View {
         let _ = model.sportsRevision
         let st = model.currentState
-        let liveGames = st.games.filter { $0.isLive }
-        let spoilerSafe = st.scoreAlertsSpoilerSafe
         VStack(spacing: 0) {
             headerBar(st)
 
@@ -61,9 +59,6 @@ struct SportsHubView: View {
             default:
                 gameHubContent(st)
             }
-        }
-        .task(id: "\(st.enabledModules.effectiveSports)-\(st.effectiveParentRules.enabled)-\(st.effectiveParentRules.restricted)-\(spoilerSafe)-\(liveGames.map { "\($0.gameId):\($0.statusDetail)" }.joined(separator: ","))") {
-            model.syncTopShelfSports(games: liveGames)
         }
         .onChange(of: model.shellSlice.isSinglePlayerOpen) { _, playing in
             if playing {

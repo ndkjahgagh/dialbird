@@ -1265,4 +1265,271 @@ final class Wave3BAppleRemediationTests: XCTestCase {
         XCTAssertEqual(SettingsView.outboxProviderKey(for: jfEntry), "jellyfin_label")
         XCTAssertEqual(SettingsView.outboxProviderKey(for: plexEntry), "plex_label")
     }
+
+    // MARK: - Wave 4b Regression Tests (C-H8, C-H10, C-H11, C-H12, C-M19, C-M22, G02, T05, TuneTiming)
+
+    func testFirstSeekAfterStreamChangeIgnoresPriorRestarts() throws {
+        var tracker = AppleSeekPositionTracker()
+        tracker.reset(generation: 1)
+        tracker.observeConfirmedTime(5_000, generation: 1)
+        let first = try XCTUnwrap(tracker.beginSeek(generation: 1, targetMs: 20_000))
+        tracker.markSeekCommandCompleted(generation: 1, sequence: first, succeeded: true, nowUptimeSec: 10)
+        let second = try XCTUnwrap(tracker.beginSeek(generation: 1, targetMs: 40_000))
+        XCTAssertEqual(tracker.priorRestartsExpected, 1)
+
+        tracker.reset(generation: 2)
+        XCTAssertEqual(tracker.priorRestartsExpected, 0)
+        XCTAssertNil(tracker.pendingSeekPositionMs(for: 2))
+        XCTAssertNil(tracker.confirmedPositionMs(for: 2))
+        let current = try XCTUnwrap(tracker.beginSeek(generation: 2, targetMs: 80_000))
+        tracker.markSeekCommandCompleted(generation: 2, sequence: current, succeeded: true, nowUptimeSec: 11)
+        tracker.markSeekCommandCompleted(generation: 1, sequence: second, succeeded: false, nowUptimeSec: 11.01)
+        tracker.markPlaybackRestartObserved(generation: 1, nowUptimeSec: 11.02)
+        XCTAssertFalse(tracker.canConfirmPendingSeekFromTimePos(generation: 2, nowUptimeSec: 11.03))
+
+        // A single restart must confirm immediately, well before either fallback can fire.
+        tracker.markPlaybackRestartObserved(generation: 2, nowUptimeSec: 11.04)
+        XCTAssertEqual(tracker.confirmSeek(
+            generation: 2, sequence: nil, confirmedPositionMs: 79_975,
+            requireCompletedCommand: true, nowUptimeSec: 11.05
+        ), 79_975)
+    }
+
+    func testLateSeekCompletionCannotOverwriteConfirmedTimeAfterCancellation() throws {
+        var tracker = AppleSeekPositionTracker()
+        tracker.reset(generation: 1)
+        tracker.observeConfirmedTime(5_000, generation: 1)
+        let seek = try XCTUnwrap(tracker.beginSeek(generation: 1, targetMs: 20_000))
+        tracker.cancelSeek(generation: 1, sequence: seek)
+        XCTAssertNil(tracker.confirmSeek(generation: 1, sequence: seek, confirmedPositionMs: 20_100))
+        XCTAssertEqual(tracker.confirmedPositionMs(for: 1), 5_000)
+    }
+
+    func testCH12MpvSeekCorrelationFalseConfirmPreReplyAndFallbacks() throws {
+        // 1. Delayed PLAYBACK_RESTART from Seek A after Seek B COMMAND_REPLY succeeds MUST NOT confirm Seek B.
+        var tracker = AppleSeekPositionTracker()
+        tracker.reset(generation: 1)
+        tracker.observeConfirmedTime(10_000, generation: 1)
+
+        let seqA = try XCTUnwrap(tracker.beginSeek(generation: 1, targetMs: 60_000))
+        tracker.markSeekCommandCompleted(generation: 1, sequence: seqA, succeeded: true, nowUptimeSec: 100.0)
+        let seqB = try XCTUnwrap(tracker.beginSeek(generation: 1, targetMs: 180_000))
+        XCTAssertEqual(tracker.priorRestartsExpected, 1)
+        tracker.markSeekCommandCompleted(generation: 1, sequence: seqB, succeeded: true, nowUptimeSec: 100.1)
+
+        // Seek A's delayed PLAYBACK_RESTART arrives AFTER Seek B's COMMAND_REPLY succeeded.
+        tracker.markPlaybackRestartObserved(generation: 1, nowUptimeSec: 100.2)
+        XCTAssertEqual(tracker.priorRestartsExpected, 0)
+        XCTAssertFalse(tracker.canConfirmPendingSeekFromTimePos(generation: 1, nowUptimeSec: 100.2))
+        XCTAssertNil(tracker.confirmSeek(generation: 1, sequence: nil, confirmedPositionMs: 60_200, requireCompletedCommand: true, nowUptimeSec: 100.2))
+        XCTAssertEqual(tracker.confirmedPositionMs(for: 1), 10_000)
+
+        // Coalesced restart fallback allows confirmation once coalesceFallbackSec elapses.
+        XCTAssertTrue(tracker.canConfirmPendingSeekFromTimePos(generation: 1, nowUptimeSec: 101.3))
+        XCTAssertEqual(tracker.confirmSeek(generation: 1, sequence: nil, confirmedPositionMs: 179_900, requireCompletedCommand: true, nowUptimeSec: 101.3), 179_900)
+
+        // 2. PLAYBACK_RESTART arriving BEFORE COMMAND_REPLY MUST NOT deadlock time-pos once reply arrives.
+        let seqC = try XCTUnwrap(tracker.beginSeek(generation: 1, targetMs: 240_000))
+        tracker.markPlaybackRestartObserved(generation: 1, nowUptimeSec: 200.0)
+        XCTAssertFalse(tracker.canConfirmPendingSeekFromTimePos(generation: 1, nowUptimeSec: 200.0))
+        tracker.markSeekCommandCompleted(generation: 1, sequence: seqC, succeeded: true, nowUptimeSec: 200.1)
+        XCTAssertTrue(tracker.canConfirmPendingSeekFromTimePos(generation: 1, nowUptimeSec: 200.1))
+        XCTAssertEqual(tracker.confirmSeek(generation: 1, sequence: nil, confirmedPositionMs: 240_100, requireCompletedCommand: true, nowUptimeSec: 200.1), 240_100)
+
+        // 3. Missing PLAYBACK_RESTART falls back after missingRestartFallbackSec.
+        let seqD = try XCTUnwrap(tracker.beginSeek(generation: 1, targetMs: 300_000))
+        tracker.markSeekCommandCompleted(generation: 1, sequence: seqD, succeeded: true, nowUptimeSec: 300.0)
+        XCTAssertFalse(tracker.canConfirmPendingSeekFromTimePos(generation: 1, nowUptimeSec: 301.0))
+        XCTAssertTrue(tracker.canConfirmPendingSeekFromTimePos(generation: 1, nowUptimeSec: 302.6))
+
+        // 4. Dropped updateMpv command cancels pending seek cleanly without mutating confirmedMs.
+        tracker.cancelSeek(generation: 1, sequence: seqD)
+        XCTAssertNil(tracker.pendingSeekPositionMs(for: 1))
+        XCTAssertEqual(tracker.confirmedPositionMs(for: 1), 240_100)
+        XCTAssertEqual(tracker.priorRestartsExpected, 0)
+
+        // 5. Stale failed reply for earlier seek decrements priorRestartsExpected without cancelling newer seek.
+        let seqE = try XCTUnwrap(tracker.beginSeek(generation: 1, targetMs: 320_000))
+        let seqF = try XCTUnwrap(tracker.beginSeek(generation: 1, targetMs: 340_000))
+        XCTAssertEqual(tracker.priorRestartsExpected, 1)
+        tracker.markSeekCommandCompleted(generation: 1, sequence: seqE, succeeded: false, nowUptimeSec: 400.0)
+        XCTAssertEqual(tracker.priorRestartsExpected, 0)
+        XCTAssertEqual(tracker.pendingSeekPositionMs(for: 1), 340_000)
+        tracker.markSeekCommandCompleted(generation: 1, sequence: seqF, succeeded: true, nowUptimeSec: 400.1)
+        tracker.markPlaybackRestartObserved(generation: 1, nowUptimeSec: 400.2)
+        XCTAssertTrue(tracker.canConfirmPendingSeekFromTimePos(generation: 1, nowUptimeSec: 400.2))
+
+        // 6. Seek A -> Seek B -> cancel B -> Seek C preserves Seek A's un-restarted count (#43 #2).
+        var cancelTracker = AppleSeekPositionTracker()
+        cancelTracker.reset(generation: 2)
+        cancelTracker.observeConfirmedTime(5_000, generation: 2)
+        let rA = try XCTUnwrap(cancelTracker.beginSeek(generation: 2, targetMs: 50_000))
+        cancelTracker.markSeekCommandCompleted(generation: 2, sequence: rA, succeeded: true, nowUptimeSec: 500.0)
+        let rB = try XCTUnwrap(cancelTracker.beginSeek(generation: 2, targetMs: 90_000))
+        XCTAssertEqual(cancelTracker.priorRestartsExpected, 1)
+        cancelTracker.cancelSeek(generation: 2, sequence: rB)
+        XCTAssertNil(cancelTracker.pendingSeekPositionMs(for: 2))
+        XCTAssertEqual(cancelTracker.priorRestartsExpected, 1)
+        let rC = try XCTUnwrap(cancelTracker.beginSeek(generation: 2, targetMs: 140_000))
+        cancelTracker.markSeekCommandCompleted(generation: 2, sequence: rC, succeeded: true, nowUptimeSec: 500.1)
+        // Seek A's delayed restart must be absorbed without confirming Seek C.
+        cancelTracker.markPlaybackRestartObserved(generation: 2, nowUptimeSec: 500.2)
+        XCTAssertEqual(cancelTracker.priorRestartsExpected, 0)
+        XCTAssertNil(cancelTracker.confirmSeek(generation: 2, sequence: nil, confirmedPositionMs: 50_100, requireCompletedCommand: true, nowUptimeSec: 500.2))
+        // Seek C's own restart confirms Seek C.
+        cancelTracker.markPlaybackRestartObserved(generation: 2, nowUptimeSec: 500.3)
+        XCTAssertEqual(cancelTracker.confirmSeek(generation: 2, sequence: nil, confirmedPositionMs: 139_900, requireCompletedCommand: true, nowUptimeSec: 500.3), 139_900)
+    }
+
+    func testCH11AlignedCompanionPartsNeverShiftSlotOnNilUrl() throws {
+        let item = CompanionRecordingItem(
+            id: "rec-align",
+            channelId: "ch-1",
+            sourceId: "src-1",
+            channelTitle: "News",
+            title: "Evening News",
+            startMs: 1_000,
+            endMs: 2_000,
+            status: Recording.Companion.shared.PARTIAL,
+            detail: "",
+            streamReady: true,
+            partCount: 2,
+            segments: [
+                CompanionSegmentItem(segmentId: "seg_nas_0", partIndex: 0, storage: "NAS", availability: "ABSENT"),
+                CompanionSegmentItem(segmentId: "seg_local_1", partIndex: 1, storage: "LOCAL", availability: "PRESENT")
+            ],
+            manifestRevision: "rev-7"
+        )
+        let aligned = try XCTUnwrap(AppleDvrBridge.alignedCompanionPlaybackParts(for: item) { partIdx, _, _ in
+            partIdx == 0 ? nil : "http://127.0.0.1:9999/tok/rec-align/1/stream.ts"
+        })
+        XCTAssertEqual(aligned.urls.count, 2)
+        XCTAssertEqual(aligned.companionParts.count, 2)
+        XCTAssertEqual(aligned.urls[0], "")
+        XCTAssertEqual(aligned.companionParts[0].partIndex, 0)
+        XCTAssertEqual(aligned.companionParts[0].availability, .absent)
+        XCTAssertEqual(aligned.urls[1], "http://127.0.0.1:9999/tok/rec-align/1/stream.ts")
+        XCTAssertEqual(aligned.companionParts[1].partIndex, 1)
+        XCTAssertEqual(aligned.companionParts[1].availability, .present)
+
+        // All-nil URLs return nil so caller falls through cleanly.
+        XCTAssertNil(AppleDvrBridge.alignedCompanionPlaybackParts(for: item) { _, _, _ in nil })
+    }
+
+    func testCM22Http409ClassifiedAsConflictNotGenericDecodeError() {
+        XCTAssertEqual(LanDvrCompanionClient.classifyStreamHttpStatus(409), .conflict(httpStatus: 409))
+        XCTAssertEqual(
+            SavedRecordingPlayerSheet.classifyPlaybackError(partAvailability: .present, httpStatus: 409),
+            .conflict
+        )
+        XCTAssertEqual(
+            SavedRecordingPlayerSheet.classifyPlaybackError(partAvailability: .absent, httpStatus: 404),
+            .missingSegment
+        )
+        XCTAssertEqual(
+            SavedRecordingPlayerSheet.classifyPlaybackError(partAvailability: .unreachable, httpStatus: 503),
+            .unreachableStorage
+        )
+    }
+
+    func testCH8PartialDamagePersonalizationRepairPolicyAndG02KeyNormalization() {
+        let partialDamage = PersonalizationHealthState(
+            watchlistDamaged: true,
+            watchlistRecoverableCount: 0,
+            followedDamaged: true,
+            followedRecoverableCount: 3,
+            message: "corrupt",
+            canKeepRecoverableWatchlist: false,
+            canKeepRecoverableFollowed: true,
+            watchlistRecoveryTruncated: false,
+            followedRecoveryTruncated: true
+        )
+        let policy = SettingsView.personalizationRepairPolicy(health: partialDamage)
+        XCTAssertTrue(policy.watchlistDamaged)
+        XCTAssertTrue(policy.followedDamaged)
+        XCTAssertFalse(policy.canKeepWatchlist)
+        XCTAssertTrue(policy.canKeepFollowed)
+        XCTAssertFalse(policy.watchlistRecoveryTruncated)
+        XCTAssertTrue(policy.followedRecoveryTruncated)
+        XCTAssertTrue(policy.anyDamagedWithoutRecoverableBase)
+
+        XCTAssertEqual(WorkCopyChooserSheet.normalizedManualTargetGroupId("isolated:abc-123"), "manual:abc-123")
+        XCTAssertEqual(WorkCopyChooserSheet.normalizedManualTargetGroupId("manual:xyz"), "manual:xyz")
+    }
+
+    func testCH10MandatorySubtitleWarningAndCM19PipSentinelAndTuneTimingNoBackfill() throws {
+        let sidecarsJson = """
+        [{"streamId":7,"language":"en","languageCode":"en","displayTitle":"English Forced","codec":"srt","url":"","isDefault":false,"isForced":true,"isHearingImpaired":false,"role":"forced","acquisitionState":"MISSING","isMandatory":true,"localFileName":"","mimeType":"application/x-subrip","providerKind":"jellyfin","unavailableReason":"missing_delivery_url","isUserSelected":false}]
+        """
+        let dl = VodDownloadEntity(
+            downloadId: "dl-1", profileId: "default", sourceId: "jellyfin", itemKind: "movie", itemId: "item-1",
+            seriesId: nil, seasonNumber: 0, episodeNumber: 0, title: "Film", subtitle: "", posterUrl: "",
+            streamRef: "", localPath: "/tmp/film.mp4", bytesDownloaded: 100, totalBytes: 100,
+            status: VodDownloadEntity.companion.STATUS_COMPLETED, errorDetail: "", updatedAtEpochMs: 1,
+            downloadMode: "ORIGINAL", subtitleSidecarsJson: sidecarsJson, markersJson: "[]",
+            plexServerMachineId: "jellyfin:srv", plexUserUuid: "user", localPosterPath: "", localBackdropPath: ""
+        )
+        let warning = VodDownloadManager.companion.missingMandatorySubtitleWarning(entry: dl)
+        XCTAssertNotNil(warning)
+        XCTAssertTrue(warning?.contains("English Forced") == true)
+
+        XCTAssertEqual(AppModel.resolvedPipEndedToken(captured: nil, isSinglePlayerOpen: false), 0)
+        XCTAssertNil(AppModel.resolvedPipEndedToken(captured: nil, isSinglePlayerOpen: true))
+        XCTAssertEqual(AppModel.resolvedPipEndedToken(captured: 42, isSinglePlayerOpen: false), 42)
+
+        // NIT: Observing a late stage MUST NOT backfill earlier unobserved stage timestamps.
+        var timing = AppleTuneTimingState(requestStartMs: 1_000)
+        timing.mark(.firstRenderedFrame, nowMs: 1_550)
+        XCTAssertNil(timing.responseHeadersMs)
+        XCTAssertNil(timing.firstPacketMs)
+        XCTAssertNil(timing.firstKeyframeMs)
+        XCTAssertNil(timing.firstDecodedFrameMs)
+        XCTAssertEqual(timing.firstRenderedFrameMs, 1_550)
+        XCTAssertEqual(ApplePlaybackDiagnosticsFormatter.tuneTimingSummary(timing.toKotlin()), "RND 550ms")
+    }
+
+    func testT05WeakOwnerEngineAcquiresAndReleasesQuotaLeaseViaOpen() async throws {
+        let engine = ApplePlaybackEngine()
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        let engineConfig = PlayerEngineConfig(
+            liveBufferProfile: .normal,
+            audioOutputMode: .auto,
+            videoDecoderMode: .hardware,
+            abrPolicy: .autoAbr,
+            tunneledPlayback: false,
+            stereoDownmix: false,
+            afrMode: .seamlessOnly,
+            audioSyncOffsetMs: 0,
+            multiViewTileCount: 1,
+            liveBackBufferMs: 0,
+            liveTimeshiftSec: 0,
+            broadcastLoudnessMode: .off,
+            audioGainPercent: 100,
+            playbackEnginePreference: .auto,
+            doviProfile7Mode: DoviProfile7Mode.companion.fromString(raw: "CONVERT_TO_8_1"),
+            pgsHdrBrightnessPercent: 70,
+            useLibassForAss: true,
+            forceTrueHdPassthrough: false,
+            plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
+            plexSubtitlePolicy: .clientSideNeverBurn
+        )
+        let config = SlotPlaybackConfig(
+            channelId: "ch-t05-open", isLive: true, isMultiView: false, forcedFormat: .auto,
+            playWhenReady: false, startPositionMs: nil, isVodReplay: false, bypassVodDiskCache: true,
+            preserveTrackOverrides: false, preferExtensionAudio: false, enableMediaSession: false,
+            engineConfig: engineConfig, aspectMode: .fit, videoDecoderOverride: nil,
+            loudnessMode: .off, backupDnsAttempted: false, externalSubtitles: [], subtitlesDisabled: false
+        )
+        let request = ResolvedPlaybackRequest(
+            url: "", userAgent: "", headers: [:], resolvePortalLink: nil,
+            quota: ProviderQuota(account: "acct-weak-owner", limit: 1), allowPrivateLan: false,
+            resolvePortalLinkSuspend: nil, drmConfig: nil, preferredEngine: .auto
+        )
+        XCTAssertEqual(slot.capacityLeaseState(), .unmetered)
+        try await AppleSlotOpener.shared.openSlot(handle: slot, request: request, config: config)
+        XCTAssertEqual(slot.capacityLeaseState(), .held)
+        XCTAssertTrue(slot.ownsCapacityLease())
+        engine.releaseSlot(slotId: 0)
+        XCTAssertEqual(slot.capacityLeaseState(), .unmetered)
+    }
 }

@@ -71,7 +71,9 @@ object DialbirdStringMappers {
         else -> null
     }
 
-    fun bucketLabelRes(canonicalBucket: String): StringResource? = when (bucketLabel(canonicalBucket)) {
+    fun bucketLabelRes(canonicalBucket: String): StringResource? = bucketLabel(canonicalBucket)?.let(::bucketResource)
+
+    internal fun bucketResource(label: BucketLabel): StringResource = when (label) {
         BucketLabel.SPORTS -> Res.string.bucket_sports
         BucketLabel.LOCAL_NEWS -> Res.string.bucket_local_news
         BucketLabel.REGIONAL_TV -> Res.string.bucket_regional_tv
@@ -86,7 +88,6 @@ object DialbirdStringMappers {
         BucketLabel.INTERNATIONAL -> Res.string.bucket_international
         BucketLabel.OTHER -> Res.string.bucket_other
         BucketLabel.LIVE_TV -> Res.string.bucket_live_tv
-        null -> null
     }
 
     @Composable

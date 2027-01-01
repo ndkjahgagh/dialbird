@@ -617,6 +617,7 @@ internal class AutoDvrDelegate(
             )
         }.getOrDefault(false)
 
+        var needsFallbackPersist = !handledByPlatform
         val updatedRecording = if (handledByPlatform) {
             val afterPlatform = ctx.db.recordingDao().find(decision.recordingId)
             if (afterPlatform != null &&
@@ -627,6 +628,7 @@ internal class AutoDvrDelegate(
             ) {
                 afterPlatform
             } else {
+                needsFallbackPersist = true
                 persistRetimedWindowInDb(decision)
             }
         } else {
@@ -637,7 +639,7 @@ internal class AutoDvrDelegate(
 
         val windowChanged = decision.newStartMs != decision.oldStartMs || decision.newEndMs != decision.oldEndMs
         if (!windowChanged) return
-        if (!handledByPlatform) {
+        if (needsFallbackPersist) {
             rescheduleRetimedRecording?.invoke(updatedRecording)
         }
     }
@@ -666,11 +668,11 @@ internal class AutoDvrDelegate(
             return@runInWriteTransaction null
         }
         if (decision.newStartMs != existing.startMs) {
-            ctx.db.recordingDao().deleteDismissedAtSlot(existing.channelId, decision.newStartMs)
             val slotOccupant = ctx.db.recordingDao().findBySlot(existing.channelId, decision.newStartMs)
-            if (slotOccupant != null && slotOccupant.id != existing.id) {
+            if (slotOccupant != null && slotOccupant.id != existing.id && slotOccupant.status != Recording.DISMISSED) {
                 return@runInWriteTransaction null
             }
+            ctx.db.recordingDao().deleteDismissedAtSlot(existing.channelId, decision.newStartMs)
         }
         val updatedRows = ctx.db.recordingDao().updateScheduledWindow(
             id = decision.recordingId,

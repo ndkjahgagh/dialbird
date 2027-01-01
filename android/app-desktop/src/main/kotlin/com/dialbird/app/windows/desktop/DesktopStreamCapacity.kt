@@ -323,15 +323,25 @@ class DesktopRecordingCapacityMirror(
         nowMs: Long,
         quotaForRecording: (Recording) -> ProviderQuota?,
     ): Long? {
-        val dueWithQuota = LinkedHashMap<String, Pair<Recording, ProviderQuota>>()
+        val dueWithQuota = LinkedHashMap<String, ProviderQuota>()
+        var next: Long? = null
+        fun consider(time: Long) {
+            if (time > nowMs && time < (next ?: Long.MAX_VALUE)) next = time
+        }
         for (rec in recordings) {
-            if (!isDue(rec, nowMs)) continue
+            if (isExemptRecording(rec)) continue
             val quota = quotaForRecording(rec) ?: continue
-            dueWithQuota[rec.id] = rec to quota
+            if (isDue(rec, nowMs)) dueWithQuota[rec.id] = quota
+            when (rec.status) {
+                Recording.SCHEDULED -> {
+                    consider(rec.startMs - startLeadMs)
+                    consider(minOf(rec.endMs, rec.startMs + scheduledGraceMs))
+                }
+                Recording.ACTIVE -> consider(rec.endMs + activeGraceMs)
+            }
         }
         held.keys.filter { it !in dueWithQuota }.forEach { id -> held.remove(id)?.let(capacity::release) }
-        for ((id, pair) in dueWithQuota) {
-            val (_, quota) = pair
+        for ((id, quota) in dueWithQuota) {
             val owner = held[id] ?: RecorderLease(id)
             if (capacity.record(owner, quota)) {
                 held[id] = owner
@@ -340,20 +350,7 @@ class DesktopRecordingCapacityMirror(
                 held.remove(id)
             }
         }
-        return recordings.asSequence()
-            .filter { !isExemptRecording(it) && quotaForRecording(it) != null }
-            .flatMap { rec ->
-                when (rec.status) {
-                    Recording.SCHEDULED -> sequenceOf(
-                        rec.startMs - startLeadMs,
-                        minOf(rec.endMs, rec.startMs + scheduledGraceMs),
-                    )
-                    Recording.ACTIVE -> sequenceOf(rec.endMs + activeGraceMs)
-                    else -> emptySequence()
-                }
-            }
-            .filter { it > nowMs }
-            .minOrNull()
+        return next
     }
 
     fun heldRecordingIds(): Set<String> = LinkedHashSet(held.keys)
@@ -369,7 +366,6 @@ class DesktopRecordingCapacityMirror(
             rec.originDevice?.contains("dispatcharr", ignoreCase = true) == true
 
     private fun isDue(rec: Recording, nowMs: Long): Boolean {
-        if (isExemptRecording(rec)) return false
         return when (rec.status) {
             Recording.ACTIVE -> nowMs < rec.endMs + activeGraceMs
             // A SCHEDULED row that never turned ACTIVE shortly after its start means the agent did not run;

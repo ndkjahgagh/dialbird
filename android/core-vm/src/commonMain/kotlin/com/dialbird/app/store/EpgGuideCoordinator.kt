@@ -3,6 +3,8 @@ package com.dialbird.app.store
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.EpgSearchResult
 import com.dialbird.app.GuideCombinedSearchResult
+import com.dialbird.app.GuideResultPages
+import com.dialbird.app.nearGuideTitle
 import com.dialbird.app.GuideProgramFilter
 import com.dialbird.app.LiveNowSearchHit
 import com.dialbird.app.LiveSearchMatchKind
@@ -96,6 +98,27 @@ internal class EpgGuideCoordinator(
     private val pendingChangedTvgIds = HashSet<String>()
     private var pendingFullRefreshRequested: Boolean = false
     private val narrowInvalidationSignal = MutableStateFlow(0L)
+    private val guideInvalidationListener: (Set<String>) -> Unit = { changedIds ->
+        notifyGuideTvgIdsChanged(changedIds)
+    }
+
+    /** Section 8 (C-H4): Subscribes to [SyncRepository.setGuideTvgIdsChangedListener] for narrow updates. */
+    fun attachGuideInvalidationListener() {
+        synchronized(listenerOwnerLock) {
+            activeListenerOwner = this
+            SyncRepository.setGuideTvgIdsChangedListener(guideInvalidationListener)
+        }
+    }
+
+    /** Section 8 (C-H4): Detaches from [SyncRepository] only if this coordinator still owns the registration. */
+    fun detachGuideInvalidationListener() {
+        synchronized(listenerOwnerLock) {
+            if (activeListenerOwner === this) {
+                activeListenerOwner = null
+                SyncRepository.setGuideTvgIdsChangedListener(null)
+            }
+        }
+    }
 
     private val telemetryLock = SynchronizedObject()
     private var cumulativeEpgQueryCount: Long = 0L
@@ -106,16 +129,6 @@ internal class EpgGuideCoordinator(
 
     /** Real EPG query/row/affected-channel/follow/duration telemetry updated on every guide refresh. */
     val refreshTelemetry: EpgRefreshTelemetry get() = _refreshTelemetry.get()
-
-    internal fun resetRefreshTelemetry() {
-        synchronized(telemetryLock) {
-            cumulativeEpgQueryCount = 0L
-            cumulativeLoadedProgramRows = 0L
-            cumulativeFollowEvaluations = 0L
-            cumulativeRefreshCount = 0L
-            _refreshTelemetry.set(EpgRefreshTelemetry())
-        }
-    }
 
     private fun recordSqlChunkTelemetry(rowCount: Int) {
         synchronized(telemetryLock) {
@@ -698,22 +711,27 @@ internal class EpgGuideCoordinator(
                 var forceFollowEvalOnNarrow = false
 
                 val published = SyncRepository.epgRevision.value
-                val currentNarrowSignal = narrowInvalidationSignal.value
-                if (published != revision || currentNarrowSignal != handledNarrowSignal) {
-                    val (changedTvgs, forceFull) = synchronized(narrowInvalidationLock) {
+                val preCheckNarrowSignal = narrowInvalidationSignal.value
+                if (published != revision || preCheckNarrowSignal != handledNarrowSignal) {
+                    // C-M11: Read narrowInvalidationSignal inside the lock while draining so a concurrent
+                    // notification can never leave handledNarrowSignal behind and trigger a spurious full rebuild.
+                    val (changedTvgs, forceFull, currentNarrowSignal) = synchronized(narrowInvalidationLock) {
                         val copy = HashSet(pendingChangedTvgIds)
                         val full = pendingFullRefreshRequested
                         pendingChangedTvgIds.clear()
                         pendingFullRefreshRequested = false
-                        copy to full
+                        Triple(copy, full, narrowInvalidationSignal.value)
                     }
+                    val revisionChanged = published != revision
                     revision = published
                     handledNarrowSignal = currentNarrowSignal
                     val latestState = store.uiStateHolder.value
                     val sameScope = latestState.activeProfile.id == state.activeProfile.id &&
                         latestState.effectiveParentRules == effParent &&
                         latestState.catalogRevision == state.catalogRevision
-                    val canUseNarrow = !forceFull &&
+                    // C-H5: Never swallow a concurrent full epgRevision bump via the narrow path.
+                    val canUseNarrow = !revisionChanged &&
+                        !forceFull &&
                         changedTvgs.isNotEmpty() &&
                         sameScope &&
                         epgChannels.isNotEmpty() &&
@@ -1795,7 +1813,12 @@ internal class EpgGuideCoordinator(
         return kept
     }
 
-    suspend fun searchGuideChannels(query: String, limit: Int = 80): List<ChannelEntity> = withContext(store.ioDispatcher) {
+    suspend fun searchGuideChannels(query: String, limit: Int = 80): List<ChannelEntity> =
+        channelMatches(query, limit.coerceIn(1, 150))
+
+    suspend fun browseGuideChannels(query: String): List<ChannelEntity> = channelMatches(query, null)
+
+    private suspend fun channelMatches(query: String, limit: Int?): List<ChannelEntity> = withContext(store.ioDispatcher) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@withContext emptyList()
         val state = store.uiStateHolder.value
@@ -1803,13 +1826,14 @@ internal class EpgGuideCoordinator(
         val normalized = SmartChannelMapper.normalizeProviderText(trimmed).uppercase()
         val tokens = trimmed.split(searchTokenSplitRe).filter { it.isNotBlank() }
         val normalizedTokens = tokens.map { SmartChannelMapper.normalizeProviderText(it).uppercase() }
-        state.visibleChannels.asSequence().mapNotNull { channel ->
+        fun rankOf(index: Int, channel: ChannelEntity): Int? {
+            if (index % 128 == 0) ensureActive()
             val pref = safePrefs[channel.channelId]
             if (!matchesDirectoryQuery(channel, pref, trimmed, normalized, tokens, normalizedTokens)) {
-                return@mapNotNull null
+                return null
             }
             val title = pref?.customTitle?.takeIf { it.isNotBlank() } ?: channel.title
-            val rank = when {
+            return when {
                 channel.channelNumber?.toString() == trimmed -> 0
                 title.equals(trimmed, ignoreCase = true) || channel.callSign.equals(trimmed, ignoreCase = true) -> 1
                 channel.callSign.startsWith(trimmed, ignoreCase = true) -> 2
@@ -1818,8 +1842,49 @@ internal class EpgGuideCoordinator(
                     matchesQueryTerm(channel.tvgName, trimmed, normalized) -> 4
                 else -> 5
             }
-            Triple(rank, title.lowercase(), channel)
-        }.smallest(limit.coerceIn(1, 150), compareBy({ it.first }, { it.second }, { it.third.channelId })).map { it.third }
+        }
+        if (limit != null) {
+            val matches = state.visibleChannels.asSequence().mapIndexedNotNull { i, channel ->
+                val rank = rankOf(i, channel) ?: return@mapIndexedNotNull null
+                val title = safePrefs[channel.channelId]?.customTitle?.takeIf { it.isNotBlank() } ?: channel.title
+                Triple(rank, title.lowercase(), channel)
+            }
+            return@withContext matches.smallest(limit, compareBy({ it.first }, { it.second }, { it.third.channelId })).map { it.third }
+        }
+        // Full search retains references, avoiding a lowercase copy of every matching title.
+        val ranks = List(6) { mutableListOf<ChannelEntity>() }
+        state.visibleChannels.forEachIndexed { i, channel ->
+            rankOf(i, channel)?.let { rank -> ranks[rank].add(channel) }
+        }
+        val index = GuideResultPages.Builder { _, item -> item as ChannelEntity }
+        fun title(ch: ChannelEntity) = safePrefs[ch.channelId]?.customTitle?.takeIf { it.isNotBlank() } ?: ch.title
+        var comparisons = 0
+        for (rank in ranks) {
+            ensureActive()
+            rank.sortWith { a, b ->
+                if (++comparisons % 1024 == 0) ensureActive()
+                val comparison = title(a).compareTo(title(b), ignoreCase = true)
+                if (comparison != 0) comparison else a.channelId.compareTo(b.channelId)
+            }
+            rank.forEachIndexed { i, channel ->
+                if (i % 128 == 0) ensureActive()
+                index.add("gs_ch_${channel.channelId}", channel)
+            }
+            rank.clear()
+        }
+        val exact = index.size
+        // Suggestions never change automatic tuning, saved queries or program matching.
+        if (exact < 3 && trimmed.length in 4..40) {
+            for ((i, ch) in state.visibleChannels.withIndex()) {
+                if (i % 128 == 0) ensureActive()
+                val title = safePrefs[ch.channelId]?.customTitle?.takeIf { it.isNotBlank() } ?: ch.title
+                if (nearGuideTitle(trimmed, title) || nearGuideTitle(trimmed, ch.callSign)) {
+                    index.add("gs_ch_${ch.channelId}", ch)
+                    if (index.size >= exact + 8) break
+                }
+            }
+        }
+        index.build(exact, state.catalogRevision)
     }
 
     suspend fun searchEpgChannels(query: String, limit: Int = 80): List<EpgChannelOption> {
@@ -2238,5 +2303,7 @@ internal class EpgGuideCoordinator(
         }
 
         const val PREF_DUMMY_EPG_FALLBACK = "enable_dummy_epg_fallback"
+        private val listenerOwnerLock = SynchronizedObject()
+        private var activeListenerOwner: EpgGuideCoordinator? = null
     }
 }

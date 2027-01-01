@@ -16,7 +16,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.referentialEqualityPolicy
+import com.dialbird.app.ui.guide.SnapshotKey
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -76,7 +77,7 @@ internal fun friendlyMultiViewLayoutLabel(layoutKey: String): String = when (lay
 internal fun LiveMatchPickerDialog(
     slotIndex: Int,
     games: List<GameEventItem>,
-    onSelectGame: (GameEventItem) -> Unit,
+    onSelectGame: (GameEventItem, Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
@@ -101,7 +102,7 @@ internal fun LiveMatchPickerDialog(
                     modifier = Modifier.fillMaxWidth().let {
                         if (idx == 0) it.focusRequester(firstFocus) else it
                     },
-                    onClick = { onSelectGame(game) },
+                    onClick = { onSelectGame(game, 0) },
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
@@ -126,6 +127,15 @@ internal fun LiveMatchPickerDialog(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                        }
+                        if (game.feeds.size > 1) {
+                            game.feeds.forEachIndexed { feedIndex, feed ->
+                                DialbirdActionPill(
+                                    label = feed.title,
+                                    contentDescription = "${game.title}, ${feed.title}",
+                                    onClick = { onSelectGame(game, feedIndex) },
+                                )
+                            }
                         }
                     }
                 }
@@ -274,6 +284,21 @@ internal fun MultiViewPresetsDialog(
     }
 }
 
+internal fun filterMultiViewOptions(
+    channels: List<ChannelEntity>,
+    query: String,
+    localizedLabels: List<String>,
+): List<ChannelEntity> {
+    val matches = HashMap<String, Boolean>()
+    return channels.filter { channel ->
+        channel.title.contains(query, true) || matches.getOrPut(channel.bucket) {
+            channel.bucket.contains(query, true) || DialbirdStringMappers.bucketLabel(channel.bucket)?.let {
+                localizedLabels[it.ordinal].contains(query, true)
+            } == true
+        }
+    }
+}
+
 @Composable
 internal fun MultiViewPickerOverlay(
     channels: List<ChannelEntity>,
@@ -290,7 +315,8 @@ internal fun MultiViewPickerOverlay(
         }
     }
     // Reconcile against the complete roster, independent of the temporary search filter.
-    androidx.compose.runtime.LaunchedEffect(channels, picked) {
+    androidx.compose.runtime.LaunchedEffect(SnapshotKey(channels), picked) {
+        if (picked.isEmpty()) return@LaunchedEffect
         val ids = picked.map { it.channelId }
         val eligible = withContext(Dispatchers.Default) {
             channels.asSequence().filter { it.channelId in ids }.associateBy { it.channelId }
@@ -302,36 +328,22 @@ internal fun MultiViewPickerOverlay(
     }
     var query by remember { mutableStateOf("") }
     val hasQuery = query.isNotBlank()
-    val bucketResources = remember(channels, hasQuery) {
-        if (!hasQuery) emptyMap()
-        else channels.asSequence()
-            .map { it.bucket }
-            .filter { it.isNotBlank() }
-            .distinct()
-            .associateWith(DialbirdStringMappers::bucketLabelRes)
+    // Resolve the fixed vocabulary in composition. Only the worker visits playlist rows.
+    val labels = if (hasQuery) DialbirdStringMappers.BucketLabel.entries.map {
+        stringResource(DialbirdStringMappers.bucketResource(it))
+    } else emptyList()
+    var filtered by remember(SnapshotKey(channels)) {
+        mutableStateOf(channels, referentialEqualityPolicy())
     }
-    val distinctBucketResources = remember(bucketResources) {
-        bucketResources.values.filterNotNull().distinct()
-    }
-    val translatedBuckets = distinctBucketResources.map { stringResource(it) }
-    val localizedBuckets = remember(bucketResources, translatedBuckets) {
-        val byResource = distinctBucketResources.zip(translatedBuckets).toMap()
-        bucketResources.mapValues { (raw, resource) -> resource?.let(byResource::get) ?: raw }
-    }
-    // UI-P0-09: Debounce & offload O(20k) playlist filtering to Dispatchers.Default.
-    val filtered by produceState(initialValue = channels, channels, query, localizedBuckets) {
+    androidx.compose.runtime.LaunchedEffect(SnapshotKey(channels), query, labels) {
         val q = query.trim()
         if (q.isEmpty()) {
-            value = channels
-            return@produceState
+            filtered = channels
+            return@LaunchedEffect
         }
         delay(120L)
-        value = withContext(Dispatchers.Default) {
-            channels.filter {
-                it.title.contains(q, true) ||
-                    it.bucket.contains(q, true) ||
-                    localizedBuckets[it.bucket]?.contains(q, true) == true
-            }
+        filtered = withContext(Dispatchers.Default) {
+            filterMultiViewOptions(channels, q, labels)
         }
     }
 

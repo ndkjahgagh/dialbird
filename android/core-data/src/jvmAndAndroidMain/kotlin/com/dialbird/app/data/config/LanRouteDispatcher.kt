@@ -41,6 +41,7 @@ internal class LanRouteDispatcher(
     data class SessionSnapshot(
         val cloneExportMode: Boolean,
         val cloneIncludeCredentials: Boolean,
+        val phone: LanPhoneAccess? = null,
         val onCloneTransferComplete: () -> Unit = {},
     )
 
@@ -98,6 +99,12 @@ internal class LanRouteDispatcher(
                     null
                 }
             }
+        }
+
+        // A phone session has an exclusive route table. Never fall through to setup or the editor.
+        session.phone?.let { phone ->
+            phone.dispatch(head, peerKey, out, ::checkPinOrWriteError) { readBoundedBodyOrWriteError(2_048) }
+            return
         }
 
         when {

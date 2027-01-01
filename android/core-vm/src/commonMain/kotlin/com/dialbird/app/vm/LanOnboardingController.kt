@@ -1,6 +1,9 @@
 package com.dialbird.app.vm
 
 import com.dialbird.app.LanSetupUiState
+import com.dialbird.app.MainUiState
+import com.dialbird.app.NavSection
+import com.dialbird.app.data.config.LanPhoneSession
 import com.dialbird.app.LocalizedCloneImportException
 import com.dialbird.app.data.config.CloneClientErrorCode
 import com.dialbird.app.data.config.CloneClientException
@@ -34,6 +37,15 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.concurrent.Volatile
 
+fun interface PhoneRemoteCommands {
+    suspend fun execute(body: String, current: () -> Boolean): String?
+}
+
+internal fun MainUiState.phoneRemoteAllowed(profileId: String): Boolean =
+    activeProfile.id == profileId && isHostForeground && !isInPictureInPictureMode &&
+        !activeProfile.isKidsProfile && !isReminderPresentationBlocked &&
+        !ControllerAccessPolicy.isMutationBlocked(this) && !effectiveParentRules.restricted
+
 /**
  * LanOnboardingServer lifecycle (start/stop, generation-guarded auto-stop, timeout/lockout notices,
  * default language), the lanSetup sub-state, and client-side TV clone discovery/probe/pull.
@@ -49,6 +61,7 @@ class LanOnboardingController(
     private val editorHandlerFactory: () -> LanPlaylistEditorHandler?,
     private val ioDispatcher: CoroutineDispatcher = vmIoDispatcher,
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val phoneFactory: (() -> PhoneRemoteCommands)? = null,
 ) : DomainController(parent) {
     private val lanLifecycleMutex = Mutex()
     private val lanSessionSeq = VmAtomicLong(0L)
@@ -187,16 +200,60 @@ class LanOnboardingController(
     fun startLanOnboarding(
         cloneShareMode: Boolean = false,
         cloneIncludeCredentials: Boolean = false,
-    ) {
+    ) = startSession(cloneShareMode, cloneIncludeCredentials, phone = false)
+
+    fun startPhoneRemote() = startSession(cloneShareMode = false, cloneIncludeCredentials = false, phone = true)
+
+    private fun phoneSession(profileId: String, seq: Long): LanPhoneSession {
+        val commands = checkNotNull(phoneFactory).invoke()
+        val page = readAssetText("lan_remote.html").also { check(it.isNotBlank()) }
+        fun current(): Boolean {
+            val st = ui.value
+            return lanSessionSeq.get() == seq && st.lanSetup.isCompanionMode &&
+                st.phoneRemoteAllowed(profileId) && serverInstance?.isRunning == true
+        }
+        fun revoke() {
+            scope.launch(mainImmediate) {
+                if (lanSessionSeq.get() == seq) stopLanOnboarding()
+            }
+        }
+        return LanPhoneSession(
+            page = page,
+            pair = {
+                withContext(mainImmediate) {
+                    if (!current() || ui.value.activeSection != NavSection.SETTINGS || !ui.value.lanSetup.isActive) {
+                        false
+                    } else {
+                        ui.update { it.copy(lanSetup = LanSetupUiState(isCompanionMode = true)) }
+                        true
+                    }
+                }
+            },
+            command = { body ->
+                if (!current()) {
+                    revoke()
+                    null
+                } else {
+                    commands.execute(body, ::current).also { if (!current()) revoke() }
+                }
+            },
+            disconnect = ::revoke,
+        )
+    }
+
+    private fun startSession(cloneShareMode: Boolean, cloneIncludeCredentials: Boolean, phone: Boolean) {
         val st = ui.value
+        if (phone && (st.activeSection != NavSection.SETTINGS || !st.phoneRemoteAllowed(st.activeProfile.id))) return
         if (ControllerAccessPolicy.isMutationBlocked(st) || ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
             return host.openSettings()
         }
+        if (st.lanSetup.isCompanionMode || st.lanSetup.isActive) stopLanOnboarding()
         val mySeq = lanSessionSeq.incrementAndGet()
         lanStartJob?.cancel()
         lanStartJob = scope.launch(ioDispatcher) {
             lanLifecycleMutex.withLock {
                 if (!isActive || lanSessionSeq.get() != mySeq) return@withLock
+                serverInstance?.stop(notifyTimeout = false)
                 val ip = platform.resolveLocalLanIp()
                 if (ip.isBlank() || isLoopbackIpString(ip)) {
                     showToast(str(VmStringKey.ERR_LAN_CONNECT_WIFI))
@@ -210,7 +267,9 @@ class LanOnboardingController(
                     return@withLock
                 }
                 val port = runSuspendCatching {
-                    endpoint.start(
+                    if (phone) {
+                        endpoint.startPhoneRemote(scope, ip, effectiveLang, phoneSession(st.activeProfile.id, mySeq))
+                    } else endpoint.start(
                         scope,
                         bindHostIp = ip,
                         langTag = effectiveLang,
@@ -236,9 +295,16 @@ class LanOnboardingController(
                     endpoint.stopIfGeneration(serverGen, notifyTimeout = false)
                     return@withLock
                 }
+                if (phone && (!ui.value.phoneRemoteAllowed(st.activeProfile.id) ||
+                        ui.value.activeSection != NavSection.SETTINGS)) {
+                    endpoint.stopIfGeneration(serverGen, notifyTimeout = false)
+                    return@withLock
+                }
                 ui.update {
+                    if (lanSessionSeq.get() != mySeq) return@update it
                     it.copy(
                         lanSetup = LanSetupUiState(
+                            isCompanionMode = phone,
                             isActive = true,
                             url = url,
                             pin = endpoint.activePin,

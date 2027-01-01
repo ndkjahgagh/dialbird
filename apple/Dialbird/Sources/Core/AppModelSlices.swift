@@ -31,10 +31,6 @@ struct AppleShellSlice: Equatable {
     let pendingPlexOfflineAlternatePrompt: PlexOfflineAlternatePrompt?
     let backgroundPipEndedRevision: Int32
     let waitingForPreviousTuner: Bool
-    let liveSeekableRangeMs: SeekableRangeMs?
-    let confirmedPositionMs: Int64?
-    let pendingSeekPositionMs: Int64?
-    let tuneTiming: TuneTimingBreakdown?
 
     init(state st: MainUiState) {
         self.themeMode = st.themeMode
@@ -63,10 +59,6 @@ struct AppleShellSlice: Equatable {
         self.pendingPlexOfflineAlternatePrompt = st.pendingPlexOfflineAlternatePrompt
         self.backgroundPipEndedRevision = st.backgroundPipEndedRevision
         self.waitingForPreviousTuner = st.waitingForPreviousTuner
-        self.liveSeekableRangeMs = st.singlePlayer.liveSeekableRangeMs
-        self.confirmedPositionMs = st.singlePlayer.confirmedPositionMs?.int64Value
-        self.pendingSeekPositionMs = st.singlePlayer.pendingSeekPositionMs?.int64Value
-        self.tuneTiming = st.singlePlayer.tuneTiming
     }
 }
 
@@ -468,6 +460,8 @@ struct AppleSettingsSlice: Equatable {
     let appLanguageTag: String
     let personalizationHealth: PersonalizationHealthState
     let canKeepRecoverableBase: Bool
+    let canKeepRecoverableWatchlist: Bool
+    let canKeepRecoverableFollowed: Bool
     let outboxSyncStatus: OutboxSyncStatus
     let heldGuideSourceIds: [String]
     let guideDepthMetrics: GuideDepthMetrics
@@ -576,6 +570,8 @@ struct AppleSettingsSlice: Equatable {
         self.appLanguageTag = st.appLanguageTag
         self.personalizationHealth = st.personalizationHealth
         self.canKeepRecoverableBase = st.personalizationHealth.canKeepRecoverableBase
+        self.canKeepRecoverableWatchlist = st.personalizationHealth.canKeepRecoverableWatchlist
+        self.canKeepRecoverableFollowed = st.personalizationHealth.canKeepRecoverableFollowed
         self.outboxSyncStatus = st.outboxSyncStatus
         self.heldGuideSourceIds = st.guideHealthBySource
             .filter { $0.value.hasHeldGuideFeed }

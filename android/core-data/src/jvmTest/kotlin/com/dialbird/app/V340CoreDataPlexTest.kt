@@ -678,8 +678,17 @@ class V340CoreDataPlexTest {
                 db.plexOfflineProgressOutboxDao().upsert(outboxItem)
                 assertEquals(1, db.plexOfflineProgressOutboxDao().getPending().size)
                 assertNull(db.plexOfflineProgressOutboxDao().getByKey("default", "plex-home-1", "mach-1", "555")?.syncedAtEpochMs)
+                val insertedOutbox = assertNotNull(db.plexOfflineProgressOutboxDao().getByKey("default", "plex-home-1", "mach-1", "555"))
                 db.plexOfflineProgressOutboxDao()
-                    .markSyncedIfRevisionMatches("default", "plex-home-1", "mach-1", "555", 1_700_000_000_000L, 1_700_000_060_000L)
+                    .markSyncedIfRevisionMatches(
+                        profileId = "default",
+                        plexUserUuid = "plex-home-1",
+                        serverMachineId = "mach-1",
+                        ratingKey = "555",
+                        expectedUpdatedAtEpochMs = insertedOutbox.updatedAtEpochMs,
+                        expectedQueueRevision = insertedOutbox.queueRevision,
+                        syncedAtEpochMs = 1_700_000_060_000L,
+                    )
                 assertTrue(db.plexOfflineProgressOutboxDao().getPending().isEmpty())
                 assertEquals(1_700_000_060_000L, db.plexOfflineProgressOutboxDao().getByKey("default", "plex-home-1", "mach-1", "555")?.syncedAtEpochMs)
 

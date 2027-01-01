@@ -60,6 +60,14 @@ private class FakeVodDownloadDao : VodDownloadDao {
     override suspend fun getForProfile(profileId: String): List<VodDownloadEntity> =
         rows.value.values.filter { it.profileId == profileId }.sortedByDescending { it.updatedAtEpochMs }
 
+    override suspend fun completedPlexEpisodes(
+        profileId: String, server: String, series: String?, user: String?,
+    ): List<VodDownloadEntity> = getForProfile(profileId).filter {
+        it.sourceId == "plex" && it.itemKind == "plex_episode" && it.status == VodDownloadEntity.STATUS_COMPLETED &&
+            it.plexServerMachineId == server && (series == null || it.seriesId == series) &&
+            (user == null || it.plexUserUuid == user)
+    }
+
     override suspend fun getAll(): List<VodDownloadEntity> =
         rows.value.values.sortedByDescending { it.updatedAtEpochMs }
 

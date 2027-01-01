@@ -1,6 +1,6 @@
-# Dialbird: Google Play Console Submission Kit (`v3.9.1`)
+# Dialbird: Google Play Console Submission Kit (`v3.11.0`)
 
-Use this checklist to prepare **Dialbird 3.9.1** (`com.dialbird.app`) for Google Play. The source defaults to version code `394`. Verification uses provisional code `395`. Check every track and draft for an unused code before signing the final bundle, and confirm the version in its manifest before upload.
+Use this checklist to prepare **Dialbird 3.11.0** (`com.dialbird.app`) for Google Play. The source defaults to version code `396`. Check every track and draft for an unused code before signing the final bundle, and confirm the version in its manifest before upload.
 
 ### Materials for review
 

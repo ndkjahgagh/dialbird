@@ -269,6 +269,7 @@ class ReminderControllerTest {
     @Test fun missedReminderHasNoCountdown() = runTest(dispatcher) {
         val e = env()
         val r = reminder("old", trigger = NOW_BASE_MS / 1000L - 600L)
+        e.store.rows[r.reminderId] = r
         e.ui.update { it.copy(reminders = listOf(r)) }
         e.c.startReminderWatcher(); runCurrent()
         assertEquals(true, e.ui.value.activeReminderBanner?.missed)
@@ -437,6 +438,7 @@ class ReminderControllerTest {
         try {
             e.host.channels["ch1"] = channel("ch1")
             val r = reminder("soon", trigger = NOW_BASE_MS / 1000L + 30L)
+            e.store.rows[r.reminderId] = r
             e.ui.update { it.copy(reminders = listOf(r)) }
             e.c.startReminderWatcher(); runCurrent()
             assertNull(e.ui.value.activeReminderBanner, "30 s out is too early")
@@ -473,6 +475,8 @@ class ReminderControllerTest {
             e.host.channels["ch2"] = channel("ch2")
             val first = reminder("r1", channelId = "ch1")
             val second = reminder("r2", channelId = "ch2")
+            e.store.rows[first.reminderId] = first
+            e.store.rows[second.reminderId] = second
             e.ui.update { it.copy(reminders = listOf(first, second)) }
             e.c.startReminderWatcher(); runCurrent()
             assertEquals("r1", e.ui.value.activeReminderBanner?.reminder?.reminderId)
@@ -502,6 +506,7 @@ class ReminderControllerTest {
         try {
             val locked = ParentRules(enabled = true, unlocked = false)
             val r = reminder("r1", channelId = "hidden")
+            e.store.rows[r.reminderId] = r
             e.ui.update { it.copy(reminders = listOf(r), parent = locked) }
             e.c.startReminderWatcher(); runCurrent()
             advanceTimeBy(10_001); runCurrent()
@@ -531,7 +536,9 @@ class ReminderControllerTest {
             e.c.startReminderWatcher(); runCurrent()
             e.ui.update { it.copy(isInPictureInPictureMode = true) }
             advanceTimeBy(10_001); runCurrent() // the loop sees PiP and exits
-            e.ui.update { it.copy(reminders = listOf(reminder("r1", trigger = NOW_BASE_MS / 1000L + 20L)), isInPictureInPictureMode = false) }
+            val r = reminder("r1", trigger = NOW_BASE_MS / 1000L + 20L)
+            e.store.rows[r.reminderId] = r
+            e.ui.update { it.copy(reminders = listOf(r), isInPictureInPictureMode = false) }
             advanceTimeBy(30_000); runCurrent()
             assertNull(e.ui.value.activeReminderBanner, "the watcher ended while in PiP")
 
@@ -546,7 +553,9 @@ class ReminderControllerTest {
         val e = env()
         try {
             e.host.channels["ch1"] = channel("ch1")
-            e.ui.update { it.copy(reminders = listOf(reminder("r1"))) }
+            val r = reminder("r1")
+            e.store.rows[r.reminderId] = r
+            e.ui.update { it.copy(reminders = listOf(r)) }
             e.c.startReminderWatcher(); runCurrent()
             e.host.foreground = false
             e.c.tuneActiveReminderBanner()
@@ -580,6 +589,7 @@ class ReminderControllerTest {
         val e = env()
         e.host.windowHidden = true
         val old = reminder("old", trigger = NOW_BASE_MS / 1000L - 600L)
+        e.store.rows[old.reminderId] = old
         e.ui.update { it.copy(reminders = listOf(old)) }
         e.c.startReminderWatcher(); runCurrent()
         assertTrue(e.alarms.notified.isEmpty())

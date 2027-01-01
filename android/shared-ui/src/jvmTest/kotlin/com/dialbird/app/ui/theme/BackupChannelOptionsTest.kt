@@ -15,6 +15,25 @@ class BackupChannelOptionsTest {
     private val providers = mapOf("a" to "Antenna", "b" to "City Cable")
 
     @Test
+    fun savedSlotsUseBoundedLookupsAndHiddenRowsCannotBeSuggestedOrSearched() {
+        val hidden = other.copy(channelId = "hidden")
+        val prefs = mapOf("hidden" to com.dialbird.app.data.db.ChannelPrefEntity("hidden", hidden = true))
+        val reads = mutableListOf<String>()
+        val rows = resolveBackupRows(listOf("hidden", "two", "missing"), prefs) {
+            reads += it
+            if (it == "two") other else null
+        }
+        assertEquals(listOf("two", "missing"), reads)
+        assertEquals(mapOf("two" to other), rows)
+        for (q in listOf("", "news")) {
+            val results = rankedBackupChannels(primary, listOf(primary, hidden, other), providers, q) {
+                prefs[it.channelId]?.hidden != true
+            }
+            assertEquals(listOf(other), results)
+        }
+    }
+
+    @Test
     fun aHighRankingTierDoesNotAttestToTheProviderFrameRate() {
         val title = "Sunrise Documentary Channel UHD"
         val (tier, height) = com.dialbird.app.data.mapping.SmartChannelMapper.detectQualityMetrics(title, "")

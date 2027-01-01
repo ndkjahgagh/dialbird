@@ -102,36 +102,11 @@ enum AppleNavPolicy {
         isMultiViewSupported: Bool = true,
         availableSlots: Int = 5
     ) -> AppleCompactNavLayout {
-        var list: [AppleNavItem] = []
-        if mods.iptvLive || mods.hasAnyVod || mods.localMedia {
-            list.append(AppleNavItem(section: .home, titleKey: "nav_home", icon: "house.fill"))
-        }
-        if mods.iptvLive {
-            list.append(AppleNavItem(section: .tvGuide, titleKey: "nav_tv_guide", icon: "tv.fill"))
-            if isMultiViewSupported {
-                list.append(AppleNavItem(section: .multiView, titleKey: "nav_multi_view", icon: "square.grid.2x2.fill"))
-            }
-        }
-        if mods.effectiveSports {
-            list.append(AppleNavItem(section: .sports, titleKey: "nav_sports", icon: "sportscourt.fill"))
-        }
-        if mods.effectiveDvr {
-            list.append(AppleNavItem(section: .recordings, titleKey: "nav_recordings", icon: "record.circle"))
-        }
-        if showOnDemandTab && mods.hasAnyVod {
-            let promotePlex = mods.isPlexOnly || (mods.pinPlexRail && mods.plex)
-            list.append(
-                AppleNavItem(
-                    section: .vodLibrary,
-                    titleKey: promotePlex ? "plex_label" : "nav_on_demand",
-                    icon: promotePlex ? "play.rectangle.on.rectangle.fill" : "film.stack.fill"
-                )
-            )
-        }
-        if mods.localMedia {
-            list.append(AppleNavItem(section: .localLibrary, titleKey: "nav_local_library", icon: "folder.fill"))
-        }
-        list.append(AppleNavItem(section: .settings, titleKey: "nav_settings", icon: "gearshape.fill"))
+        let list = visibleSections(
+            modules: mods,
+            showOnDemandTab: showOnDemandTab,
+            isMultiViewSupported: isMultiViewSupported
+        ).filter { $0.section != .favorites && $0.section != .allChannels }
 
         // Reserve room for localized labels at narrow widths or large type.
         let slots = min(5, max(3, availableSlots))

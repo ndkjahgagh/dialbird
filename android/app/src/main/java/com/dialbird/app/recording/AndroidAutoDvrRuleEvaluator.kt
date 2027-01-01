@@ -52,17 +52,24 @@ suspend fun AutoDvrRuleEvaluator.evaluateAndSchedule(
     guideDb: com.dialbird.app.data.db.DialbirdDatabase? = null,
     persistedRules: Set<AutoDvrRuleEntity> = emptySet(),
     retimeFn: (suspend (AutoDvrReconcileDecision.Retime) -> Unit)? = { decision ->
-        val applied = RecordingScheduler.retimeScheduledRecording(
-            context = context,
-            recordingId = decision.recordingId,
-            newStartMs = decision.newStartMs,
-            newEndMs = decision.newEndMs,
-            newTitle = decision.newTitle,
-            programUid = decision.programUid,
-            startMode = startMode,
-        )
-        if (!applied) {
-            throw IllegalStateException("Failed to retime scheduled recording ${decision.recordingId}")
+        when (
+            val outcome = RecordingScheduler.retimeScheduledRecording(
+                context = context,
+                recordingId = decision.recordingId,
+                newStartMs = decision.newStartMs,
+                newEndMs = decision.newEndMs,
+                newTitle = decision.newTitle,
+                programUid = decision.programUid,
+                startMode = startMode,
+            )
+        ) {
+            is RecordingScheduler.RetimeOutcome.Retimed,
+            is RecordingScheduler.RetimeOutcome.StartedNow,
+            is RecordingScheduler.RetimeOutcome.Skipped,
+            -> Unit
+            is RecordingScheduler.RetimeOutcome.AlarmFailed -> {
+                throw IllegalStateException("Failed to retime scheduled recording ${decision.recordingId}: ${outcome.reason}")
+            }
         }
     },
 ): AutoDvrEvaluationResult = evaluateAndSchedule(

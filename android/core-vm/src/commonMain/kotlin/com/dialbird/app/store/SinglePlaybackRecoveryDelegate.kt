@@ -412,8 +412,14 @@ internal class SinglePlaybackRecoveryDelegate(
         store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_ERROR_RECOVERY, store.mainImmediate) {
             while (true) {
                 val snap = store.uiStateHolder.value
-                val rules = snap.effectiveParentRules
+                // Both peer selection and the broadcast rating check suspend. Start again if
+                // a profile edit, newly hidden feed, or reordered backup arrived in the meantime.
+                fun selectionChanged(state: MainUiState): Boolean =
+                    snap.effectiveParentRules != state.effectiveParentRules || snap.activeProfile != state.activeProfile ||
+                        snap.catalogRevision != state.catalogRevision || snap.channelPrefs !== state.channelPrefs ||
+                        snap.sources !== state.sources
                 val triedSnapshot = playback.singleSessionTriedChannelIds.toHashSet()
+                val backupOriginId = playback.liveBackupOriginId ?: current.channelId
                 val refusedSnapshot = HashMap(playback.accountRefusals)
                 val rawById = store.catalogProjection.rawEnabledChannelsById
                 val enabledById = store.catalogProjection.enabledChannelsById
@@ -425,6 +431,7 @@ internal class SinglePlaybackRecoveryDelegate(
                         current = current,
                         state = snap,
                         triedIds = triedSnapshot,
+                        backupOriginId = backupOriginId,
                         accountRefusals = refusedSnapshot,
                         rawById = rawById,
                         enabledById = enabledById,
@@ -439,7 +446,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     afterSearch.isProfileSelectionRequired || !afterSearch.singlePlayer.isSinglePlayerOpen ||
                     afterSearch.singlePlayer.activeChannelId != current.channelId
                 ) return@launchKeyed
-                if (rules != afterSearch.effectiveParentRules) continue
+                if (selectionChanged(afterSearch)) continue
                 if (!afterSearch.effectiveParentRules.restricted) {
                     onSelected(peer)
                     return@launchKeyed
@@ -452,7 +459,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     now.isProfileSelectionRequired || !now.singlePlayer.isSinglePlayerOpen ||
                     now.singlePlayer.activeChannelId != current.channelId
                 ) return@launchKeyed
-                if (rules != now.effectiveParentRules) continue
+                if (selectionChanged(now)) continue
                 if (allowed) {
                     onSelected(peer)
                     return@launchKeyed
@@ -1576,7 +1583,8 @@ internal class SinglePlaybackRecoveryDelegate(
                     store.uiStateHolder.update { cur ->
                         cur.copy(
                             singlePlayer = cur.singlePlayer.copy(
-                                isJellyfinTranscoding = enrichedPlan.conversionEvidence != ConversionEvidence.SERVER_DECLARED_COPY,
+                                isJellyfinTranscoding = enrichedPlan.conversionEvidence == ConversionEvidence.SERVER_DECLARED_TRANSCODE ||
+                                    enrichedPlan.conversionEvidence == ConversionEvidence.DECODER_OBSERVED_TRANSCODE,
                                 isBuffering = true,
                                 errorMessage = null,
                                 errorCode = PlaybackErrorCode.NONE,
@@ -1730,6 +1738,7 @@ internal class SinglePlaybackRecoveryDelegate(
         current: ChannelEntity,
         state: MainUiState,
         triedIds: Set<String>,
+        backupOriginId: String,
         accountRefusals: Map<String, Boolean>,
         rawById: Map<String, ChannelEntity>,
         enabledById: Map<String, ChannelEntity>,
@@ -1740,18 +1749,20 @@ internal class SinglePlaybackRecoveryDelegate(
         val projected = enabledById[current.channelId] ?: current
         fun isRefused(channel: ChannelEntity) =
             accountRefusals[playback.quotaFor(state, channel.sourceId).account] == true
-        val explicitBackupIds = state.channelPrefs[current.channelId]?.effectiveBackupChannelIds().orEmpty()
+        val explicitBackupIds = state.channelPrefs[backupOriginId]?.effectiveBackupChannelIds().orEmpty()
         for (explicitBackupId in explicitBackupIds) {
-            if (explicitBackupId in triedIds) continue
+            if (explicitBackupId in triedIds || explicitBackupId == current.channelId ||
+                state.channelPrefs[explicitBackupId]?.hidden == true
+            ) continue
             val explicitMatch = (rawById[explicitBackupId]
                 ?: state.allEnabledChannels.firstOrNull { it.channelId == explicitBackupId })
                 ?.takeIf { !isRefused(it) && store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs, state.activeProfile) }
-            if (explicitMatch != null) return explicitMatch
+            if (explicitMatch != null && state.sources.any { it.enabled && it.id == explicitMatch.sourceId }) return explicitMatch
         }
         val sourceTypeById = state.sources.associate { it.id to it.sourceType }
         val sp = state.singlePlayer
         val sortedOpts = sp.feedOptions
-            .filter { it.channelId !in triedIds }
+            .filter { it.channelId !in triedIds && state.channelPrefs[it.channelId]?.hidden != true }
             .sortedWith(
                 compareBy<GameFeedOption>(
                     { healthSnapshot[it.channelId]?.first ?: 0 },
@@ -1775,7 +1786,8 @@ internal class SinglePlaybackRecoveryDelegate(
             healthTiers = healthSnapshot,
             verifiedStats = state.verifiedStreamStats,
         ).mapNotNull { enabledById[it.channelId] }.firstOrNull {
-            !isRefused(it) && ChannelGrouping.allowsAutomaticPeer(projected, it) &&
+            !isRefused(it) && state.channelPrefs[it.channelId]?.hidden != true &&
+                ChannelGrouping.allowsAutomaticPeer(projected, it) &&
                 store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs, state.activeProfile) &&
                 !DispatcharrFailoverPolicy.isRedundantHop(current, it, sourceTypeById)
         }

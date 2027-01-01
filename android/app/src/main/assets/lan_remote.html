@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
+<title>Dialbird Remote</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:720px;background:#0a1018;color:#f3f6fb;font:16px/1.45 system-ui,sans-serif;padding:20px 16px calc(42px + env(safe-area-inset-bottom))}
+header,.row,.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.row{justify-content:space-between}header{margin-bottom:24px;font-weight:750;letter-spacing:.04em}
+.logo{display:inline-block;width:21px;height:21px;vertical-align:-4px;margin-inline-end:9px;border:5px solid #66e2ca;border-radius:50% 50% 50% 0}
+h1,h2,p{margin:0;overflow-wrap:anywhere}h1{font-size:1.45rem;line-height:1.18}h2{font-size:1.02rem;line-height:1.3}
+section,.result{background:#141f2d;border-radius:18px;border:1px solid #2d3d50;padding:16px;margin-bottom:12px}
+#pair{margin:12vh auto 0;max-width:420px;padding:24px;background:linear-gradient(150deg,#193a41,#131e2c 80%)}
+p,label{color:#b9c9d9}.label{color:#66e2ca;font-size:.77rem;font-weight:750;letter-spacing:.1em;text-transform:uppercase}
+button,input,select{font:inherit;font-size:1rem;border-radius:12px;min-height:46px;border:1px solid #3f536a;padding:10px 14px;background:#1c2b3d;color:inherit;max-width:100%}
+button{font-weight:650;cursor:pointer;touch-action:manipulation}button:active{background:#375574}button.primary,button[aria-pressed=true]{background:#66e2ca;color:#081b20;border-color:transparent}
+button:disabled{opacity:.5}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #a3deff;outline-offset:3px}
+input{background:#0b1420}#pin{font-size:1.5rem;letter-spacing:.35em;text-align:center;width:100%;margin:8px 0 14px}
+#pair button{width:100%}#pair p{margin:12px 0 20px}
+.actions{margin-top:12px;gap:8px}.actions>*{flex:1 1 auto}
+#controls label{display:block;margin-top:12px}select{width:100%;margin-top:4px}
+#query{flex:1;min-width:100px}#browse{position:sticky;top:0;padding:10px 0;background:#0a1018;z-index:1}
+#status{font-size:.94rem;color:#ffc47e;min-height:1.45em;margin:6px 0}#results{display:grid;gap:10px}
+.result{margin:0;padding:14px}.result p{font-size:.91rem;margin-top:4px}.result button{font-size:.92rem}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header><span><span class="logo" aria-hidden="true"></span>Dialbird</span><button id="leave" hidden data-t="leave"></button></header>
+<section id="pair">
+<h1 data-t="remote"></h1>
+<p data-t="instructions"></p>
+<form id="pairForm" autocomplete="off">
+<label for="pin">PIN</label>
+<input id="pin" type="password" required inputmode="numeric" dir="ltr" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code">
+<button class="primary" id="connect" data-t="connect"></button>
+</form>
+</section>
+<main id="app" hidden>
+<section>
+<div class="label" data-t="now"></div>
+<h1 id="title" dir="auto"></h1>
+<div id="controls" hidden>
+<div class="actions">
+<button id="back" dir="ltr">−10 s</button><button class="primary" id="play"></button><button id="ahead" dir="ltr">+30 s</button>
+</div>
+<label id="audioLabel"><span data-t="audio"></span><select id="audio"></select></label>
+<label id="subsLabel"><span data-t="subs"></span><select id="subs"></select></label>
+</div>
+</section>
+<div id="browse">
+<form id="search" class="row">
+<input type="search" id="query" maxlength="96" autocomplete="off" dir="auto">
+<button id="favorites" aria-pressed="false" data-t="favorites"></button>
+</form>
+</div>
+</main>
+<p id="status" role="status" aria-live="polite"></p>
+<div id="results"></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const words = {
+en:['Phone remote','Enter the six-digit PIN shown on your TV. Keep this tab open while watching.','Connect','Disconnect','Now playing','Choose a channel','Channels or current programs','Favorites','Play','Pause','Audio','Subtitles','Off','Watch on TV','Add to Multi-View','Resume','No matches','The TV changed. Try again.','Unavailable now','Check the PIN or restart pairing on TV.','Disconnected. Start pairing again on TV.','TV unavailable. Check Wi-Fi.','Multi-View','Add favorite','Remove favorite'],
+es:['Mando del teléfono','Introduce el PIN de seis dígitos que muestra el televisor. Mantén esta pestaña abierta.','Conectar','Desconectar','Reproduciendo','Elige un canal','Canales o programas actuales','Favoritos','Reproducir','Pausa','Audio','Subtítulos','Desactivados','Ver en TV','Añadir a vista múltiple','Continuar','Sin resultados','La TV ha cambiado. Inténtalo de nuevo.','No disponible','Comprueba el PIN o vuelve a emparejar en la TV.','Desconectado. Vuelve a emparejar en la TV.','TV no disponible. Comprueba la red Wi-Fi.','Vista múltiple','Añadir favorito','Quitar favorito'],
+fr:['Télécommande mobile','Entrez le PIN à six chiffres affiché sur votre téléviseur. Gardez cet onglet ouvert.','Connecter','Déconnecter','En cours','Choisir une chaîne','Chaînes ou émissions en cours','Favoris','Lecture','Pause','Audio','Sous-titres','Désactivés','Voir sur TV','Ajouter à la vue multiple','Reprendre','Aucun résultat','La TV a changé. Réessayez.','Indisponible','Vérifiez le PIN ou relancez le jumelage sur la TV.','Déconnecté. Relancez le jumelage sur la TV.','TV indisponible. Vérifiez le Wi-Fi.','Vue multiple','Ajouter aux favoris','Retirer des favoris'],
+pt:['Controle pelo celular','Digite o PIN de seis dígitos exibido na TV. Mantenha esta aba aberta.','Conectar','Desconectar','Em reprodução','Escolha um canal','Canais ou programas atuais','Favoritos','Reproduzir','Pausar','Áudio','Legendas','Desligadas','Assistir na TV','Adicionar à multivisualização','Continuar','Sem resultados','A TV mudou. Tente novamente.','Indisponível agora','Confira o PIN ou reinicie o pareamento na TV.','Desconectado. Reinicie o pareamento na TV.','TV indisponível. Confira o Wi-Fi.','Multivisualização','Adicionar favorito','Remover favorito'],
+zh:['手机遥控器','输入电视上的六位 PIN 码。观看期间请保持此页面打开。','连接','断开连接','正在播放','选择频道','频道或当前节目','收藏','播放','暂停','音频','字幕','关闭','在电视上观看','添加到多画面','继续播放','没有结果','电视状态已变化，请重试。','暂不可用','请检查 PIN 码或在电视上重新配对。','已断开，请在电视上重新配对。','电视不可用，请检查无线网络。','多画面','收藏频道','取消收藏'],
+hi:['फ़ोन रिमोट','टीवी पर दिख रहा छह अंकों का पिन डालें। यह टैब खुला रखें।','कनेक्ट करें','डिस्कनेक्ट करें','अभी चल रहा है','चैनल चुनें','चैनल या मौजूदा कार्यक्रम','पसंदीदा','चलाएँ','रोकें','ऑडियो','सबटाइटल','बंद','टीवी पर देखें','मल्टी-व्यू में जोड़ें','जारी रखें','कोई परिणाम नहीं','टीवी की स्थिति बदली। फिर कोशिश करें।','अभी उपलब्ध नहीं','पिन जाँचें या टीवी पर दोबारा पेयर करें।','डिस्कनेक्ट हुआ। टीवी पर दोबारा पेयर करें।','टीवी उपलब्ध नहीं। वाई-फ़ाई जाँचें।','मल्टी-व्यू','पसंदीदा में जोड़ें','पसंदीदा से हटाएँ'],
+ar:['التحكم بالهاتف','أدخل الرقم المكوّن من ستة أرقام المعروض على التلفزيون. أبقِ علامة التبويب مفتوحة.','اتصال','قطع الاتصال','قيد التشغيل','اختر قناة','القنوات أو البرامج الحالية','المفضلة','تشغيل','إيقاف مؤقت','الصوت','الترجمة','إيقاف','شاهد على التلفزيون','إضافة إلى العرض المتعدد','استئناف','لا نتائج','تغيرت حالة التلفزيون. حاول مرة أخرى.','غير متاح الآن','تحقق من الرقم أو أعد الاقتران بالتلفزيون.','انقطع الاتصال. أعد الاقتران بالتلفزيون.','تحقق من اتصال التلفزيون بالواي فاي.','العرض المتعدد','إضافة إلى المفضلة','إزالة من المفضلة']
+};
+const lang=(navigator.language||'en').split('-')[0];
+const terms=words[lang]||words.en;
+const names='remote instructions connect leave now choose query favorites play pause audio subs off watch add resume empty stale unavailable pin ended offline multi star unstar'.split(' ');
+const t=key=>terms[names.indexOf(key)]||key;
+document.documentElement.lang=words[lang]?lang:'en';
+document.documentElement.dir=lang==='ar'?'rtl':'ltr';
+document.title='Dialbird · '+t('remote');
+document.querySelectorAll('[data-t]').forEach(el=>el.textContent=t(el.dataset.t));
+$('query').placeholder=t('query');$('query').setAttribute('aria-label',t('query'));
+let pendingCommand=null;
+let session='', info=null, rows=[], onlyFav=false, searchTimer, pollTimer, inFlight=false, needSearch=false, offlineSince=0;
+function message(key){$('status').textContent=key?t(key):''}
+function clearScreen(){
+  info=null;rows=[];$('results').replaceChildren();$('title').textContent='';$('controls').hidden=true;
+  for(const id of ['audio','subs']){$(id).replaceChildren();delete $(id).dataset.signature}
+}
+function reset(){
+  session='';offlineSince=0;pendingCommand=null;inFlight=false;clearTimeout(pollTimer);clearTimeout(searchTimer);needSearch=false;
+  clearScreen();$('app').hidden=$('leave').hidden=true;$('pair').hidden=false;
+  $('query').value='';onlyFav=false;$('favorites').setAttribute('aria-pressed','false');
+  message('ended');
+}
+async function post(path, headers, body){
+  const timer=new AbortController(), timeout=setTimeout(()=>timer.abort(),12000);
+  try{return await fetch(path,{method:'POST',cache:'no-store',credentials:'omit',redirect:'error',headers,body,signal:timer.signal})}
+  finally{clearTimeout(timeout)}
+}
+$('pairForm').onsubmit=async event=>{
+  event.preventDefault();$('connect').disabled=true;message('');
+  const pin=$('pin').value;$('pin').value='';
+  try{
+    const result=await post('/pair',{'X-Setup-Pin':pin});
+    if(!result.ok){message('pin');return}
+    const json=await result.json();if(!json.session){message('pin');return}
+    session=json.session;$('pair').hidden=true;$('app').hidden=$('leave').hidden=false;
+    await send('search')
+  }catch(_){message('offline')}finally{$('connect').disabled=false}
+};
+$('leave').onclick=async()=>{
+  const value=session;reset();
+  try{await post('/disconnect',{'X-Dialbird-Session':value})}catch(_){message('offline')}
+};
+function search(){
+  clearTimeout(searchTimer);searchTimer=setTimeout(()=>send('search'),240)
+}
+$('query').oninput=search;
+$('search').onsubmit=ev=>{ev.preventDefault();search()};
+$('favorites').type='button';
+$('favorites').onclick=()=>{onlyFav=!onlyFav;$('favorites').setAttribute('aria-pressed',String(onlyFav));search()};
+function select(id,tracks,v){
+  const el=$(id);$(id+'Label').hidden=!tracks.length;
+  const signature=JSON.stringify([v,tracks]);
+  if(el.dataset.signature===signature)return;
+  el.dataset.signature=signature;el.replaceChildren();
+  if(id==='subs')el.add(new Option(t('off'),'-1'));
+  for(const track of tracks)el.add(new Option(track.label,String(track.index),false,track.selected));
+  el.onchange=()=>{
+    const index=Number(el.value);
+    // Show only confirmed values, including after a rejected or stale action.
+    el.value=String(tracks.find(track=>track.selected)?.index ?? (id==='subs'?-1:tracks[0]?.index));
+    send(id,{index},v)
+  };
+}
+function render(){
+  const v=info.version;
+  $('title').textContent=info.now||t(info.multi?'multi':'choose');
+  $('controls').hidden=!info.control;
+  $('play').textContent=t(info.paused?'play':'pause');
+  const intent=info.paused?'play':'pause';
+  $('play').onclick=()=>send(intent,{},v);
+  for(const op of ['back','ahead']){$(op).hidden=!info.seek;$(op).onclick=()=>send(op,{},v)}
+  select('audio',info.audio||[],v);select('subs',info.subs||[],v);
+  const list=$('results');list.replaceChildren();
+  if(!rows.length){list.textContent=t('empty');return}
+  for(const row of rows){
+    const card=document.createElement('article');card.className='result';
+    const heading=document.createElement('h2');heading.dir='auto';heading.textContent=row.name;card.append(heading);
+    if(row.detail){const detail=document.createElement('p');detail.dir='auto';detail.textContent=row.detail;card.append(detail)}
+    const actions=document.createElement('div');actions.className='actions';
+    function button(label,op,primary){
+      const el=document.createElement('button');el.textContent=t(label);
+      if(primary)el.className='primary';
+      el.onclick=()=>send(op,{handle:row.handle},v);actions.append(el)
+    }
+    if(!info.multi)button(row.resume?'resume':'watch',row.resume?'resume':'tune',true);
+    if(!row.resume){
+      if(info.canAdd)button('add','add',info.multi);
+      button(row.favorite?'unstar':'star','favorite',false)
+    }
+    if(actions.childElementCount){card.append(actions);list.append(card)}
+  }
+}
+async function send(op,data={},version){
+  if(!session)return;
+  if(inFlight){
+    if(op==='search')needSearch=true;
+    else if(op!=='state'){
+      if(!pendingCommand && (inFlight==='state'||inFlight==='search')){
+        pendingCommand={op,data,version,catalog:info?.catalog}
+      }else message('stale')
+    }
+    return
+  }
+  clearTimeout(pollTimer);inFlight=op;
+  const active=session;
+  let confirmed=false;
+  if(op==='search')data={q:$('query').value,filter:onlyFav?'favorites':'all'};
+  try{
+    const resp=await post('/control',{'X-Dialbird-Session':active,'Content-Type':'application/json'},JSON.stringify({op,version,...data}));
+    if(active!==session)return;
+    if(resp.status===403){reset();return}
+    if(!resp.ok)throw Error();
+    const next=await resp.json();if(active!==session)return;
+    offlineSince=0;
+    if(!next.ok){message(next.error||'unavailable');needSearch=next.error==='stale';return}
+    if(op!=='state'||$('status').textContent===t('offline'))message('');
+    if(info && info.catalog!==next.catalog && !next.rows){rows=[];needSearch=true}
+    const changed=!info||info.version!==next.version||info.catalog!==next.catalog||
+      info.canAdd!==next.canAdd||info.multi!==next.multi||info.seek!==next.seek;
+    info=next;confirmed=true;
+    if(next.rows)rows=next.rows;
+    if(changed||next.rows||op!=='state')render();
+    else{
+      $('title').textContent=info.now||t(info.multi?'multi':'choose');
+      $('controls').hidden=!info.control;
+      $('play').textContent=t(info.paused?'play':'pause');
+      $('play').onclick=()=>send(next.paused?'play':'pause',{},next.version);
+      select('audio',info.audio||[],next.version);select('subs',info.subs||[],next.version)
+    }
+    if(op==='favorite')search()
+  }catch(_){
+    if(active===session){
+      clearScreen();
+      if(!offlineSince)offlineSince=Date.now();
+      if(Date.now()-offlineSince>30000)reset();else message('offline')
+    }
+  }finally{
+    if(active===session){
+      inFlight=false;
+      const pending=pendingCommand;pendingCommand=null;
+      if(pending&&confirmed&&info?.version===pending.version&&info.catalog===pending.catalog){
+        await send(pending.op,pending.data,pending.version)
+      }else{
+        if(pending&&confirmed)message('stale');
+        const refresh=needSearch||!info;needSearch=false;
+        pollTimer=setTimeout(()=>send(refresh?'search':'state'),refresh&&!offlineSince?400:2800)
+      }
+    }
+  }
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&session)send('search')});
+</script>
+</body>
+</html>

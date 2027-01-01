@@ -120,8 +120,8 @@ struct ProviderHealthSheet: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
 
-                            let depth = guide?.depthMetrics ?? model.settingsSlice.guideDepthMetrics
-                            if depth.hasAnyMetrics {
+                            // C-M21: Only display per-source depth metrics (never fall back to aggregate totals).
+                            if let depth = guide?.depthMetrics, depth.hasAnyMetrics {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(model.loc("guide_health_depth_title"))
                                         .font(.caption.weight(.semibold))
@@ -146,13 +146,8 @@ struct ProviderHealthSheet: View {
                                 }
                             }
 
-                            let logos: LogoDiagnosticsSummary = {
-                                if let g = guide, g.logoDiagnostics.totalVisibleChannels > 0 {
-                                    return g.logoDiagnostics
-                                }
-                                return model.settingsSlice.logoDiagnostics
-                            }()
-                            if logos.totalVisibleChannels > 0 {
+                            // C-M21: Only display per-source logo diagnostics (never fall back to aggregate totals).
+                            if let logos = guide?.logoDiagnostics, logos.totalVisibleChannels > 0 {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(model.loc("guide_health_logos_title"))
                                         .font(.caption.weight(.semibold))

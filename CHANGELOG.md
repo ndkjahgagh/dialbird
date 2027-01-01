@@ -6,7 +6,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased] (`3.9.1` / `versionCode 394`, Room schema `v22`)
+## [Unreleased]
+
+## [3.11.0] - 2026-12-31 (`versionCode 396`, Room schema `v24`)
+
+### Added
+
+- Start Multi-View from live TV with the current game in the first tile. Pick another live game or a specific broadcast, subject to device and provider limits.
+- Pair a browser from Settings for local playback controls. Browse channels and current programs, resume an item, choose tracks or add a game without opening source administration. Changing profiles ends access.
+- Review a provider refresh that loses favorites, scheduled recordings, followed-team coverage, sports channels or guide data. The previous lineup stays available until the matching change is accepted.
+- Discover new episodes on Home after the first profile-specific catalog scan. Discovery uses available Plex, Jellyfin and IPTV metadata and excludes watched copies.
+- Turn on the session dashboard under Network diagnostics. See rolling median and p95 timings, failed opens, playback errors, UI frame cadence, heap use and channel count.
+
+### Changed
+
+- Single playback, Multi-View and DVR honor up to three ordered backup choices. Each mode still checks eligibility, capacity and provider-specific fallback rules.
+- Guide channel and library searches page through results, preserve focus by item ID, offer suggestions for sparse channel searches and limit concurrent channel artwork requests.
+- No database migration is required. Existing Room schema v24 is unchanged.
+
+## [3.10.0] - 2026-12-31 (`versionCode 395`, Room schema `v24`)
+
+Quality, security, concurrency, and reliability hardening release resolving Round 2 review findings across household sync/outbox, Jellyfin/Plex offline playback, EPG health/narrow invalidation, Android/Desktop local media, DVR scheduling & Windows NAS continuity, Compose/Apple UI, and the G04 release verification gate. No Room schema migration (`v24` unchanged).
+
+- **Sync & Outbox (`S01`–`S06`, `P03`)**: Zero-migration chunked `SyncApplyCheckpointStore` avoiding Android's 2 MB `CursorWindow` limit with full post-crash baselines for modules, UX settings, and tombstones; `SyncTombstonePolicy` preserving pre-S05 published tombstones and intersecting post-crash `validProfileIds`; explicit truncated-recovery handling and fail-closed `repair*Store(keepRecoverableBase = true)`; `queueRevision` optimistic locking across all 6 flush-side outbox updates; case-insensitive `homeUserId` and equal-timestamp `markedWatched` migration tie-breaks.
+- **G04 & CI**: Fail-closed `jsonschema` enforcement (installed pinned in Android CI), table-driven semantic parity, release-gate evidence minimums, artifact path-traversal/symlink checks, and fail-closed relative-link validation for `RELEASE_VERIFICATION_MATRIX.md`.
+- **Media, EPG, Local Media, DVR & UI**: Shared `TuneTimingTracker` and `LocalMediaFileUtils`, Jellyfin subtitle/negotiation hardening, MinHash station-overlap guide health, fail-closed volume identity & SAF/Desktop security, serialized Android DVR alarm retiming, unified `D04` segment availability and `rev` checks, Apple MPV seek correlation, and Compose/Apple `S01`/`P04`/`G02`/`G03`/`T04` polish.
+
+## [3.9.1] - 2026-12-25 (`versionCode 394` pre-release, Room schema `v24`)
 
 ### Android and shared code
 

@@ -297,7 +297,7 @@ class P02JellyfinNegotiationRegressionTest {
 
         // Pinned source B whose TranscodingUrl explicitly names A must be rejected on forced transcode.
         val conflictingRaw = """{"PlaySessionId":"ps-conflict","MediaSources":[{"Id":"B","Bitrate":4000000,"Container":"mkv","SupportsDirectPlay":true,"TranscodingUrl":"/Videos/film/master.m3u8?MediaSourceId=A&VideoCodec=h264","MediaStreams":[{"Index":0,"Type":"Video","Codec":"hevc"}]}]}"""
-        assertFailsWith<IllegalStateException> {
+        val err1 = assertFailsWith<JellyfinClient.ConflictingMediaSourceIdException> {
             JellyfinClient.parsePlaybackInfoResponse(
                 serverUrl = "https://jf.example.com",
                 itemId = "film",
@@ -309,10 +309,11 @@ class P02JellyfinNegotiationRegressionTest {
                 preferredMediaSourceId = "B",
             )
         }
+        assertTrue(err1 is IOException)
 
         // Unpinned source B disallowing DirectPlay whose TranscodingUrl names A must also be rejected.
         val unpinnedConflictingRaw = """{"PlaySessionId":"ps-conflict2","MediaSources":[{"Id":"B","Bitrate":4000000,"Container":"mkv","SupportsDirectPlay":false,"TranscodingUrl":"/Videos/film/master.m3u8?mediasourceid=A&VideoCodec=h264","MediaStreams":[{"Index":0,"Type":"Video","Codec":"hevc"}]}]}"""
-        assertFailsWith<IllegalStateException> {
+        val err2 = assertFailsWith<JellyfinClient.ConflictingMediaSourceIdException> {
             JellyfinClient.parsePlaybackInfoResponse(
                 serverUrl = "https://jf.example.com",
                 itemId = "film",
@@ -323,6 +324,74 @@ class P02JellyfinNegotiationRegressionTest {
                 forceTranscode = false,
             )
         }
+        assertTrue(err2 is IOException)
+
+        // Duplicate MediaSourceId params with one conflicting value must be rejected.
+        assertTrue(
+            JellyfinClient.hasConflictingMediaSourceId(
+                "https://jf.example.com/Videos/film/master.m3u8?MediaSourceId=B&MediaSourceId=A",
+                "B",
+            ),
+        )
+
+        // B-M8: Contradictory DirectStreamUrl must fail closed even when a valid TranscodingUrl is present.
+        val conflictingDirectStreamRaw = """{"PlaySessionId":"ps-ds","MediaSources":[{"Id":"B","Bitrate":4000000,"Container":"mkv","SupportsDirectPlay":false,"SupportsDirectStream":true,"DirectStreamUrl":"/Videos/film/stream?MediaSourceId=A","TranscodingUrl":"/Videos/film/master.m3u8?MediaSourceId=B&VideoCodec=h264","MediaStreams":[{"Index":0,"Type":"Video","Codec":"hevc"}]}]}"""
+        assertFailsWith<JellyfinClient.ConflictingMediaSourceIdException> {
+            JellyfinClient.parsePlaybackInfoResponse(
+                serverUrl = "https://jf.example.com",
+                itemId = "film",
+                rawJson = conflictingDirectStreamRaw,
+                maxBitrateBps = 8_000_000,
+                authHeaderValue = "",
+                allowPrivateLan = false,
+                forceTranscode = false,
+                preferredMediaSourceId = "B",
+            )
+        }
+
+        // B-M8: Unpinned multi-source selection skips candidate with conflicting DirectStreamUrl and picks clean source.
+        val unpinnedMultiSourceRaw = """{"PlaySessionId":"ps-ms","MediaSources":[
+            {"Id":"BAD","Bitrate":4000000,"Container":"mkv","SupportsDirectPlay":false,"SupportsDirectStream":true,"DirectStreamUrl":"/Videos/film/stream?MediaSourceId=OTHER","MediaStreams":[{"Index":0,"Type":"Video","Codec":"hevc"}]},
+            {"Id":"GOOD","Bitrate":4000000,"Container":"mkv","SupportsDirectPlay":true,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"}]}
+        ]}"""
+        val pickedGood = JellyfinClient.parsePlaybackInfoResponse(
+            serverUrl = "https://jf.example.com",
+            itemId = "film",
+            rawJson = unpinnedMultiSourceRaw,
+            maxBitrateBps = 8_000_000,
+            authHeaderValue = "",
+            allowPrivateLan = false,
+            forceTranscode = false,
+        )
+        assertEquals("GOOD", pickedGood.mediaSourceId)
+
+        // UUID-normalized wantedSourceId matches hyphenated vs compact 32-char UUID.
+        val uuidRaw = """{"PlaySessionId":"ps-uuid","MediaSources":[{"Id":"11111111222233334444555555555555","Bitrate":4000000,"Container":"mkv","SupportsDirectPlay":true,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"}]}]}"""
+        val uuidPlan = JellyfinClient.parsePlaybackInfoResponse(
+            serverUrl = "https://jf.example.com",
+            itemId = "film",
+            rawJson = uuidRaw,
+            maxBitrateBps = 8_000_000,
+            authHeaderValue = "",
+            allowPrivateLan = false,
+            preferredMediaSourceId = "11111111-2222-3333-4444-555555555555",
+        )
+        assertEquals("11111111222233334444555555555555", uuidPlan.mediaSourceId)
+        assertEquals(ConversionEvidence.SERVER_DECLARED_COPY, uuidPlan.conversionEvidence)
+
+        // Missing SupportsDirectPlay must not claim SERVER_DECLARED_COPY.
+        val missingFlagRaw = """{"PlaySessionId":"ps-mf","MediaSources":[{"Id":"B","Bitrate":4000000,"Container":"mkv","MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"}]}]}"""
+        val missingFlagPlan = JellyfinClient.parsePlaybackInfoResponse(
+            serverUrl = "https://jf.example.com",
+            itemId = "film",
+            rawJson = missingFlagRaw,
+            maxBitrateBps = 8_000_000,
+            authHeaderValue = "",
+            allowPrivateLan = false,
+            preferredMediaSourceId = "B",
+        )
+        assertEquals(JellyfinPlayMethod.DIRECT_PLAY, missingFlagPlan.playMethod)
+        assertEquals(ConversionEvidence.UNKNOWN, missingFlagPlan.conversionEvidence)
 
         // When DirectPlay is selected, a contradicting TranscodingUrl is stripped rather than leaked.
         val directPlan = JellyfinClient.parsePlaybackInfoResponse(
@@ -391,10 +460,15 @@ class P02JellyfinNegotiationRegressionTest {
         assertEquals(ConversionEvidence.SERVER_DECLARED_COPY, copyPlan.conversionEvidence)
         assertFalse(copyPlan.confirmedVideoTranscode)
         assertTrue(copyPlan.videoCodecCopied)
+
+        assertEquals(
+            ConversionEvidence.SERVER_DECLARED_COPY,
+            JellyfinClient.classifyTranscodeUrlVideoConversion("https://jf.example.com/Videos/movie/master.m3u8?VideoCodec=h264&VideoCodec=copy"),
+        )
     }
 
     @Test
-    fun parseItemsAndDetailNormalizeProviderIdsLowercaseAndTrimBlankValues() {
+    fun parseItemsAndDetailNormalizeProviderIdsLowercaseAndTrimBlankValues(): Unit = runBlocking {
         val raw = """
             {
               "TotalRecordCount": 2,
@@ -406,7 +480,9 @@ class P02JellyfinNegotiationRegressionTest {
                   "ProviderIds": {
                     "Imdb": " tt0133093 ",
                     "Tmdb": "603",
-                    "TVDB": "   "
+                    "TVDB": "   ",
+                    "FakeBool": true,
+                    "FakeNum": 12345
                   }
                 },
                 {
@@ -430,5 +506,41 @@ class P02JellyfinNegotiationRegressionTest {
             """[{"Id":"m-2","Name":"No Providers","Type":"Movie"}]""",
         )
         assertEquals(emptyMap(), arrayItems.single().providerIds)
+
+        // Verify fetchItemDetailAsync parses ProviderIds strictly and fetchPlaybackPlanAsync fails closed on malformed JSON.
+        var playbackReply = "{bad-json"
+        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
+            .newBuilder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val body = when {
+                    req.url.encodedPath.endsWith("/Users/u1/Items/m-1") ->
+                        """{"Id":"m-1","Name":"The Matrix","Type":"Movie","ProviderIds":{"IMDb":" tt0133093 ","Tmdb":"603","Bool":true}}"""
+                    req.url.encodedPath.endsWith("/PlaybackInfo") -> playbackReply
+                    else -> "{}"
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        createdClients += okClient
+        val client = JellyfinClient(IptvHttpClient(okClient))
+        val cfg = JellyfinConfig(
+            enabled = true,
+            serverUrl = "https://jf.example.com",
+            userId = "u1",
+            accessToken = "tok",
+            deviceId = "dev-p02-detail",
+        )
+        val detail = client.fetchItemDetailAsync(cfg, "m-1")
+        assertEquals(mapOf("imdb" to "tt0133093", "tmdb" to "603"), detail.providerIds)
+        assertFailsWith<IOException> {
+            client.fetchPlaybackPlanAsync(cfg, itemId = "m-1", forceTranscode = true)
+        }
     }
 }

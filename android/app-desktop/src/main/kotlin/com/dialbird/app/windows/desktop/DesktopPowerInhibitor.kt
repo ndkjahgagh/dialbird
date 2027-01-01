@@ -53,6 +53,7 @@ class DesktopPowerInhibitor(
 
     interface PowerInhibitorBackend : Closeable {
         fun acquire(): Boolean
+        fun isAlive(): Boolean = true
         fun acquire(level: InhibitionLevel): Boolean = when (level) {
             InhibitionLevel.NONE -> {
                 release()
@@ -144,7 +145,7 @@ class DesktopPowerInhibitor(
 
     private fun applyLevelOnOwnerThread(targetLevel: InhibitionLevel) {
         if (closed.get()) return
-        if (targetLevel == inhibitionLevel) return
+        if (targetLevel == inhibitionLevel && (targetLevel == InhibitionLevel.NONE || backend.isAlive())) return
         if (targetLevel == InhibitionLevel.NONE) {
             runCatching { backend.release() }
             inhibitionLevel = InhibitionLevel.NONE
@@ -277,6 +278,8 @@ class DesktopPowerInhibitor(
         private var activeLevel: InhibitionLevel = InhibitionLevel.NONE
         private var shutdownHook: Thread? = null
 
+        override fun isAlive(): Boolean = synchronized(lock) { process?.isAlive == true }
+
         override fun acquire(): Boolean = acquire(InhibitionLevel.DISPLAY_AND_SYSTEM)
 
         override fun acquire(level: InhibitionLevel): Boolean {
@@ -380,6 +383,8 @@ class DesktopPowerInhibitor(
         private var activeProcesses: MutableList<Process> = mutableListOf()
         private var activeLevel: InhibitionLevel = InhibitionLevel.NONE
         private var shutdownHook: Thread? = null
+
+        override fun isAlive(): Boolean = synchronized(lock) { activeProcesses.isNotEmpty() && activeProcesses.all { it.isAlive } }
 
         override fun acquire(): Boolean = acquire(InhibitionLevel.DISPLAY_AND_SYSTEM)
 
@@ -679,20 +684,10 @@ class DesktopPowerInhibitor(
             windowVisible: Boolean = true,
             savedRecordingKeepAwake: Boolean = false,
         ): Boolean {
-            if (state.cast.isConnected) return false
-            if (savedRecordingKeepAwake && windowVisible) return true
-            val sp = state.singlePlayer
-            if (sp.isSinglePlayerOpen) {
-                if (!windowVisible || sp.isPaused || sp.errorMessage != null) return false
-                return isSlotActivelyPlaying(slots[0])
-            }
-            val inMultiView = (state.activeSection == NavSection.MULTI_VIEW || popOutMultiViewActive) &&
-                state.multiView.tileChannels.isNotEmpty()
-            if (inMultiView) {
-                if (!windowVisible && !popOutMultiViewActive) return false
-                return slots.values.any { isSlotActivelyPlaying(it) }
-            }
-            return false
+            if (!windowVisible && (!popOutMultiViewActive || state.singlePlayer.isSinglePlayerOpen)) return false
+            return shouldInhibitDesktopSystemSleep(
+                state, slots, popOutMultiViewActive, savedRecordingKeepAwake && windowVisible,
+            )
         }
 
         /**

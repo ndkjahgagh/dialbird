@@ -404,10 +404,19 @@ function filteredChannels(){
     return true;
   });
 }
+var indexedChannels,channelIndex;
+function channelById(id){
+  if(indexedChannels!==CAT.channels){
+    indexedChannels=CAT.channels;
+    channelIndex=new Map();
+    indexedChannels.forEach(function(c){channelIndex.set(c.channelId,c);});
+  }
+  return channelIndex.get(id);
+}
 function backupOptions(curId){
   var opts='<option value="">'+esc(T.autoLabel)+'</option>';
   if(curId){
-    var curCh=CAT.channels.find(function(x){return x.channelId===curId;});
+    var curCh=channelById(curId);
     var lbl=curCh?(curCh.customTitle||curCh.title).slice(0,28):curId.slice(0,28);
     opts+='<option value="'+esc(curId)+'" selected>'+esc(lbl)+'</option>';
   }
@@ -423,7 +432,7 @@ function hydrateBackupSelect(sel){
   if(sel.dataset.hydrated==='1')return;
   sel.dataset.hydrated='1';
   var curId=sel.value,rowId=(sel.closest('tr')||{}).dataset&&sel.closest('tr').dataset.id||'';
-  var rowCh=rowId?CAT.channels.find(function(x){return x.channelId===rowId;}):null;
+  var rowCh=rowId?channelById(rowId):null;
   var rowKey=rowCh&&rowCh.canonicalKey||'';
   var frag=document.createDocumentFragment();
   var autoOpt=document.createElement('option');
@@ -458,7 +467,7 @@ function hydrateBackupSelect(sel){
     appendOpt(c);
   }
   if(curId&&!seenCur){
-    var curCh=CAT.channels.find(function(x){return x.channelId===curId;});
+    var curCh=channelById(curId);
     skip=0;appendOpt(curCh||{channelId:curId,title:curId});
   }
   sel.innerHTML='';
@@ -542,7 +551,7 @@ function renderUndo(){
 }
 async function saveChannelRow(btn){
   if(busy)return;
-  var tr=btn.closest('tr'),id=tr.dataset.id,orig=CAT.channels.find(function(x){return x.channelId===id;});
+  var tr=btn.closest('tr'),id=tr.dataset.id,orig=channelById(id);
   if(!orig)return;
   var submitted=readChannelFields(tr);
   var patch={channelId:id,customTitle:tr.querySelector('.ct').value.trim(),customGroup:tr.querySelector('.cg').value.trim(),customTvgId:tr.querySelector('.tvg').value.trim(),backupChannelId:tr.querySelector('.bk').value,favorite:tr.querySelector('.fav').checked,hidden:!tr.querySelector('.vis').checked};
@@ -554,7 +563,12 @@ async function saveChannelRow(btn){
   busy=true;btn.disabled=true;savingChannelId=id;
   try{
     var oldCustomGroup=orig.customGroup||'';
-    await api('/api/editor/channels','POST',{patches:[patch]});
+    var result=await api('/api/editor/channels','POST',{patches:[patch]});
+    if(result&&result.backupUndo){
+      prev.backupUndo=result.backupUndo;
+      prev.backupChannelId=result.backupUndo.previous||'';
+      patch.backupChannelId=result.backupUndo.expected||'';
+    }
     pushUndo(T.editPrefix+(orig.customTitle||orig.title),[prev],[],oldCustomGroup!==patch.customGroup?CAT.groups:null);
     Object.assign(orig,patch);
     if(oldCustomGroup!==patch.customGroup){rebuildGroupsFromChannels();fillFilters();renderGroups();}
@@ -776,7 +790,7 @@ async function quickHide(btn){
   busy=true;btn.disabled=true;
   try{
     await api('/api/editor/channels','POST',{patches:[{channelId:id,hidden:hid}]});
-    var c=CAT.channels.find(function(x){return x.channelId===id;});
+    var c=channelById(id);
     if(c){pushUndo(T.visibilityLabel,[{channelId:id,hidden:c.hidden}],[]);c.hidden=hid;}
     renderChannels();renderDups();
     var label=c?(c.customTitle||c.title):id;
@@ -837,14 +851,13 @@ async function undoLast(){
   var undoBtn=document.getElementById('undoBtn');
   if(undoBtn)undoBtn.disabled=true;
   try{
-    var chById=Object.create(null);CAT.channels.forEach(function(c){chById[c.channelId]=c;});
     var grpByKey=Object.create(null);CAT.groups.forEach(function(g){grpByKey[g.groupKey]=g;});
     var chGroupTouched=false;
     while(u.channelPatches.length){
       var chBatch=u.channelPatches.slice(0,250);
       await api('/api/editor/channels','POST',{patches:chBatch});
       chBatch.forEach(function(p){
-        var c=chById[p.channelId];if(!c)return;
+        var c=channelById(p.channelId);if(!c)return;
         if(p.customTitle!=null)c.customTitle=p.customTitle;
         if(p.customGroup!=null){c.customGroup=p.customGroup;chGroupTouched=true;}
         if(p.customTvgId!=null)c.customTvgId=p.customTvgId;

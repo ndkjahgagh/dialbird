@@ -59,12 +59,7 @@ private struct PlayerSideGuideContent: View {
         let activeChannelId = model.catalogSlice.activeSingleChannelId
         let st = model.currentState
         // A-PERF-2: Bounded 250-channel window around active channel instead of bridging 40k visibleChannels.
-        let channels = AppleModelBuilders.shared.sideGuideChannels(
-            state: st,
-            activeChannelId: activeChannelId,
-            query: "",
-            limit: 250
-        )
+        let channels = model.sideGuideChannels()
 
         VStack(alignment: .leading, spacing: 10) {
             HStack {

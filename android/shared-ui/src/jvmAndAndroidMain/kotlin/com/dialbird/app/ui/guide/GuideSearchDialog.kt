@@ -26,6 +26,12 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.snapshotFlow
+import com.dialbird.app.GuideResultPages
+import com.dialbird.app.player.LatencyMetric
+import com.dialbird.app.player.SessionPerformance
+import com.dialbird.app.player.TuneTimingTracker
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
@@ -115,6 +121,7 @@ internal fun canOpenGuideLibraryHit(
                 !current.plex.homeSessionLocked &&
                 current.plex.sessionRevision == snapshot.plex.sessionRevision &&
                 current.plex.accountScope == snapshot.plex.accountScope &&
+                current.plex.serverMachineId == snapshot.plex.serverMachineId &&
                 current.plex.activeHomeUserUuid.equals(snapshot.plex.activeHomeUserUuid, ignoreCase = true) &&
                 (bound.isEmpty() || current.plex.activeHomeUserUuid.equals(bound, ignoreCase = true))
         }
@@ -123,6 +130,8 @@ internal fun canOpenGuideLibraryHit(
                 current.jellyfin.enabled &&
                 current.jellyfin.isConfigured &&
                 current.jellyfin.sessionRevision == snapshot.jellyfin.sessionRevision &&
+                current.jellyfin.serverId == snapshot.jellyfin.serverId &&
+                current.jellyfin.serverUrl == snapshot.jellyfin.serverUrl &&
                 current.jellyfin.userId == snapshot.jellyfin.userId
         }
         hit.key.startsWith("iptv:") -> {
@@ -130,10 +139,24 @@ internal fun canOpenGuideLibraryHit(
             current.enabledModules.iptvVod &&
                 current.iptvVodEnabled &&
                 sourceId.isNotBlank() &&
+                current.iptvVod.selectedSourceId == sourceId &&
+                current.catalogRevision == snapshot.catalogRevision &&
                 current.vodCapableSources.any { it.id == sourceId }
         }
-        else -> true
+        else -> false
     }
+}
+
+// Structural equality of immutable provider lists can scan the entire catalog on the UI thread.
+internal class SnapshotKey(private val value: Any?) {
+    override fun equals(other: Any?) = other is SnapshotKey && value === other.value
+    override fun hashCode() = System.identityHashCode(value)
+}
+
+private class FocusPress {
+    private var pending: Pair<Long, Long>? = null
+    fun record() { pending = TuneTimingTracker.defaultMonotonicMs() to SessionPerformance.local.revision }
+    fun take() = pending.also { pending = null }
 }
 
 private class SearchBackKeyGuard {
@@ -155,6 +178,9 @@ private fun <T> rememberGuideHits(
     val currentSearch by rememberUpdatedState(search)
     LaunchedEffect(query, scope, resetScope, retrySeq) {
         if (query.isBlank()) return@LaunchedEffect
+        val started = TuneTimingTracker.defaultMonotonicMs()
+        val metrics = SessionPerformance.local
+        val generation = metrics.revision
         val isManualRetry = retrySeq != lastRetrySeq
         if (isManualRetry) {
             lastRetrySeq = retrySeq
@@ -162,7 +188,14 @@ private fun <T> rememberGuideHits(
         } else {
             delay(200L)
         }
-        outcome = guideSearchOutcome { currentSearch(query) }
+        val queryStart = TuneTimingTracker.defaultMonotonicMs()
+        val reply = guideSearchOutcome { currentSearch(query) }
+        if (reply is GuideSearchOutcome.Success) {
+            metrics.record(LatencyMetric.SEARCH, TuneTimingTracker.defaultMonotonicMs() - queryStart, generation)
+            reply.inputTime = started
+            reply.generation = generation
+        }
+        outcome = reply
     }
     return outcome
 }
@@ -244,7 +277,8 @@ internal fun GuideProgramSearchDialog(
     val tv = catalog.isTvDevice
     val libraryEnabled = tv && catalog.showOnDemandTab && !catalog.isProfilePickerVisible
     val scope = remember(
-        catalog.activeProfile, catalog.effectiveParentRules, catalog.visibleChannels, saved, activeTimeZone.id,
+        catalog.activeProfile, catalog.effectiveParentRules, SnapshotKey(catalog.visibleChannels), catalog.catalogRevision,
+        SnapshotKey(catalog.channelPrefs), saved, activeTimeZone.id,
         catalog.recordings.takeIf { saved?.excludeRecorded == true },
         catalog.dispatcharrRecordings.takeIf { saved?.excludeRecorded == true },
     ) { Any() }
@@ -254,7 +288,8 @@ internal fun GuideProgramSearchDialog(
     val navigationScope = remember(catalog.activeProfile, catalog.effectiveParentRules, saved, activeTimeZone.id, enabledSourceIds) { Any() }
     var retrySeq by remember { mutableIntStateOf(0) }
     val channelOutcome = rememberGuideHits(term, scope, resetScope = navigationScope, retrySeq = retrySeq) {
-        onSearchChannels(it).distinctBy { ch -> ch.channelId }
+        val hits = onSearchChannels(it)
+        if (hits is GuideResultPages<*>) hits else hits.distinctBy { ch -> ch.channelId }
     }
     val channelHits = channelOutcome.itemsOrNull
     val combinedSearchOutcome = rememberGuideHits(term, scope to catalog.epgRevision, resetScope = navigationScope, retrySeq = retrySeq) { q ->
@@ -311,30 +346,23 @@ internal fun GuideProgramSearchDialog(
         }
     }
     val libraryScope = remember(
-        scope, catalog.iptvVod, catalog.plex, catalog.jellyfin, catalog.enabledModules,
-        catalog.sources, catalog.iptvVodEnabled, libraryEnabled,
+        scope, SnapshotKey(catalog.iptvVod), SnapshotKey(catalog.plex), SnapshotKey(catalog.jellyfin), catalog.enabledModules,
+        SnapshotKey(catalog.sources), catalog.iptvVodEnabled, libraryEnabled,
     ) { Any() }
     val libraryOutcome = if (libraryEnabled) {
-        rememberGuideHits(term, libraryScope, retrySeq = retrySeq) { searchGuideLibrary(catalog, it).distinctBy { hit -> hit.key } }
+        rememberGuideHits(term, libraryScope, retrySeq = retrySeq) { searchGuideLibrary(catalog, it) }
     } else {
         GuideSearchOutcome.Success(emptyList())
     }
     val libraryHits = libraryOutcome.itemsOrNull
-    var selectedTab by remember(libraryEnabled) { mutableStateOf(GuideSearchTab.CHANNELS) }
-    var userSelectedTabManually by remember(term, navigationScope) { mutableStateOf(false) }
-    LaunchedEffect(tv, term, userSelectedTabManually, selectedTab, channelHits, filteredPrograms) {
-        if (tv &&
-            term.isNotEmpty() &&
-            !userSelectedTabManually &&
-            selectedTab == GuideSearchTab.CHANNELS &&
-            channelHits != null &&
-            channelHits.isEmpty() &&
-            filteredPrograms != null &&
-            !filteredPrograms.isEmpty
-        ) {
-            selectedTab = GuideSearchTab.PROGRAMS
-        }
-    }
+    var manualTab by remember(libraryEnabled, navigationScope) { mutableStateOf<GuideSearchTab?>(null) }
+    // Automatic selection follows each result set. Only an explicit tab choice is sticky.
+    val selectedTab = guideResultTab(
+        manual = manualTab,
+        savedSearch = saved != null,
+        channelsEmpty = tv && term.isNotEmpty() && channelHits?.isEmpty() == true,
+        hasPrograms = filteredPrograms?.isEmpty == false,
+    )
     val liveNowResults = if (!tv || selectedTab == GuideSearchTab.PROGRAMS) {
         filteredPrograms?.liveNowResults.orEmpty()
     } else {
@@ -373,16 +401,67 @@ internal fun GuideProgramSearchDialog(
     val positions = remember(term, navigationScope) { GuideSearchPositions() }
     val lists = remember(term, navigationScope) { GuideSearchTab.entries.associateWith { LazyListState() } }
     val listState = lists.getValue(selectedTab)
-    val keys = remember(liveNowResults, channelResults, results, library) {
+    val pages = when {
+        selectedTab == GuideSearchTab.CHANNELS && (tv || liveNowResults.isEmpty() && results.isEmpty()) -> channelResults as? GuideResultPages<*>
+        tv && selectedTab == GuideSearchTab.LIBRARY -> library as? GuideResultPages<*>
+        else -> null
+    }
+    val keys = pages?.keys ?: remember(liveNowResults, channelResults, results, library) {
+        // Phone focus uses native scrolling. Avoid rebuilding a flat list of focus IDs.
+        if (!tv && channelResults is GuideResultPages<*> && channelResults.isNotEmpty()) {
+            return@remember channelResults.keys
+        }
         liveNowResults.map { "gs_live_${it.channel.channelId}" } +
             channelResults.map { "gs_ch_${it.channelId}" } +
             results.map { "gs_${it.channel.channelId}_${it.program.startEpochSec}" } +
             library.map { it.key }
     }
+    LaunchedEffect(pages?.revision, listState) {
+        if (pages == null) return@LaunchedEffect
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index }.collect { index ->
+            if (index != null) pages.prefetch(index)
+        }
+    }
+    val visibleReply = when (selectedTab) {
+        GuideSearchTab.CHANNELS -> channelOutcome
+        GuideSearchTab.PROGRAMS -> combinedSearchOutcome
+        GuideSearchTab.LIBRARY -> libraryOutcome
+    } as? GuideSearchOutcome.Success<*>
+    // A result loaded on a hidden tab must not include the time spent browsing another tab.
+    androidx.compose.runtime.SideEffect {
+        if (tv) {
+            if (selectedTab != GuideSearchTab.CHANNELS) (channelOutcome as? GuideSearchOutcome.Success)?.inputTime = 0L
+            if (selectedTab != GuideSearchTab.PROGRAMS) (combinedSearchOutcome as? GuideSearchOutcome.Success)?.inputTime = 0L
+            if (selectedTab != GuideSearchTab.LIBRARY) (libraryOutcome as? GuideSearchOutcome.Success)?.inputTime = 0L
+        }
+    }
+    LaunchedEffect(term, selectedTab, visibleReply, keys.isEmpty()) {
+        if (visibleReply == null || keys.isEmpty() || visibleReply.inputTime == 0L) return@LaunchedEffect
+        // Measure only the active tab, once the result list has actually reached layout.
+        val started = visibleReply.inputTime
+        visibleReply.inputTime = 0L
+        repeat(5) {
+            withFrameNanos { }
+            if (listState.layoutInfo.visibleItemsInfo.any { cell -> cell.key in keys }) {
+                SessionPerformance.local.record(
+                    LatencyMetric.RESULTS, TuneTimingTracker.defaultMonotonicMs() - started, visibleReply.generation,
+                )
+                return@LaunchedEffect
+            }
+        }
+    }
     var pending by remember(term, navigationScope) { mutableStateOf<Pair<GuideSearchTab, Int>?>(null) }
     val rowTargets = remember(term, navigationScope) { mutableMapOf<String, FocusRequester>() }
+    var cursorId by remember(term, navigationScope, selectedTab) { mutableStateOf<String?>(null) }
+    val focusPress = remember(term, navigationScope, selectedTab, pages?.revision) { FocusPress() }
+    LaunchedEffect(cursorId, focusPress) {
+        val pressed = focusPress.take() ?: return@LaunchedEffect
+        withFrameNanos { }
+        val elapsed = TuneTimingTracker.defaultMonotonicMs() - pressed.first
+        if (elapsed in 0L..2_000L) SessionPerformance.local.record(LatencyMetric.HIGHLIGHT, elapsed, pressed.second)
+    }
     var resultsFocused by remember(term, navigationScope) { mutableStateOf(false) }
-    LaunchedEffect(scope, libraryScope) {
+    LaunchedEffect(scope, libraryScope, pages?.revision) {
         if (tv && resultsFocused && pending == null) pending = selectedTab to 0
     }
     val tabTargets = remember { GuideSearchTab.entries.associateWith { FocusRequester() } }
@@ -391,8 +470,19 @@ internal fun GuideProgramSearchDialog(
     val requestedIndex = requested?.takeIf { it.first == selectedTab }?.let {
         positions.target(selectedTab, keys, it.second)
     }
-    val targetKey = requestedIndex?.let { keys[it] }
-    fun rowModifier(id: String): Modifier = if (tv) Modifier.focusRequester(rowTargets.getOrPut(id) { FocusRequester() }) else Modifier
+    val targetKey = requestedIndex?.let { index ->
+        pages?.window(index)?.focusId ?: keys[index]
+    }
+    @Composable
+    fun rowModifier(id: String): Modifier {
+        if (!tv) return Modifier
+        val requester = remember(id) { FocusRequester() }
+        DisposableEffect(rowTargets, id, requester) {
+            rowTargets[id] = requester
+            onDispose { if (rowTargets[id] === requester) rowTargets.remove(id) }
+        }
+        return Modifier.onFocusChanged { if (it.hasFocus) cursorId = id }.focusRequester(requester)
+    }
     LaunchedEffect(requested, selectedTab, keys, searching) {
         if (requested == null || requested.first != selectedTab || searching) return@LaunchedEffect
         if (requestedIndex != null && targetKey != null) {
@@ -422,7 +512,7 @@ internal fun GuideProgramSearchDialog(
             onRun = {
                 saved = it
                 query = it.query
-                selectedTab = GuideSearchTab.PROGRAMS
+                manualTab = null
                 showSaved = false
             },
             onRemoved = {
@@ -538,8 +628,7 @@ internal fun GuideProgramSearchDialog(
                             }
                         }
                         val activate = {
-                            userSelectedTabManually = true
-                            selectedTab = tab
+                            manualTab = tab
                             pending = tab to 0
                         }
                         DialbirdActionPill(
@@ -625,7 +714,10 @@ internal fun GuideProgramSearchDialog(
                                 placeable.placeRelative(0, 0)
                             }
                         }
-                            .onFocusChanged { resultsFocused = it.hasFocus }.focusGroup()
+                            .onFocusChanged {
+                                resultsFocused = it.hasFocus
+                                if (!it.hasFocus) focusPress.take()
+                            }.focusGroup()
                             .onPreviewKeyEvent { event ->
                             if (!tv || (event.key == Key.Back && PlatformSystemInfo.sdkInt > 0)) return@onPreviewKeyEvent false
                             if (event.isBackOrEscapeKey()) {
@@ -652,6 +744,9 @@ internal fun GuideProgramSearchDialog(
                                 }
                             }
                             if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            if (event.key == Key.DirectionDown || event.key == Key.DirectionUp ||
+                                event.isPageDownKey() || event.isPageUpKey()
+                            ) focusPress.record()
                             val page = (listState.layoutInfo.visibleItemsInfo.size - 1).coerceAtLeast(1)
                             val delta = when {
                                 event.isPageUpKey() || event.isChannelUpKey() -> -page
@@ -697,7 +792,7 @@ internal fun GuideProgramSearchDialog(
                                     onClick = { onSelectChannel(ch) },
                                     onJump = onJumpToGuideChannel?.let { jump -> { jump(ch) } },
                                 ) {
-                                    ChannelBadgeOrLogo(ch, size = 34.dp)
+                                    ChannelBadgeOrLogo(ch, size = 34.dp, prioritize = cursorId == id)
                                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                             Text(
@@ -739,9 +834,13 @@ internal fun GuideProgramSearchDialog(
                             }
                             items(channelResults, key = { "gs_ch_${it.channelId}" }, contentType = { "gs_channel" }) { ch ->
                                 val pref = channelPrefs[ch.channelId]
+                                val channelPages = channelResults as? GuideResultPages<*>
+                                val suggested = channelPages != null && channelPages.exactCount < channelPages.size &&
+                                    channelPages.keys.indexOf("gs_ch_${ch.channelId}") >= channelPages.exactCount
                                 val dispTitle = pref?.customTitle?.takeIf { it.isNotBlank() }
                                     ?: guideStore.resolveDisplayChannelTitle(ch, catalog)
-                                val numPrefix = ch.channelNumber?.let { "$it · " }.orEmpty()
+                                val numPrefix = (if (suggested) stringResource(Res.string.guide_suggestion) + " · " else "") +
+                                    ch.channelNumber?.let { "$it · " }.orEmpty()
                                 val schedule = epgByChannelId[ch.channelId].orEmpty()
                                 // Selection can change only at an airing boundary. Support clock
                                 // corrections and arbitrary schedule order without rounding to minutes.
@@ -768,7 +867,7 @@ internal fun GuideProgramSearchDialog(
                                     onClick = { onSelectChannel(ch) },
                                     onJump = onJumpToGuideChannel?.let { jump -> { jump(ch) } },
                                 ) {
-                                    ChannelBadgeOrLogo(ch, size = 34.dp)
+                                    ChannelBadgeOrLogo(ch, size = 34.dp, prioritize = cursorId == id)
                                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                             Text(
@@ -861,7 +960,7 @@ internal fun GuideProgramSearchDialog(
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    ChannelBadgeOrLogo(hit.channel, size = 34.dp)
+                                    ChannelBadgeOrLogo(hit.channel, size = 34.dp, prioritize = cursorId == id)
                                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                             Text(

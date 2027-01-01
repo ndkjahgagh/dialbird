@@ -84,6 +84,7 @@ class JellyfinLiveTvTest {
     private val http = IptvHttpClient(okClient)
     private val client = JellyfinClient(http)
     private var pageSize = Int.MAX_VALUE
+    private var stopAt: Int? = null
 
     private fun rows(vararg row: String) = """{"Items":[${row.joinToString()}],"TotalRecordCount":${row.size}}"""
 
@@ -91,6 +92,7 @@ class JellyfinLiveTvTest {
     private fun page(list: String, start: Int): String {
         val root = runCatching { Json.parseToJsonElement(list).jsonObject }.getOrNull() ?: return list
         val items = root["Items"]?.jsonArray ?: return list
+        if (start == stopAt) return """{"Items":[],"TotalRecordCount":${items.size}}"""
         return """{"Items":[${items.drop(start).take(pageSize).joinToString()}],"TotalRecordCount":${items.size}}"""
     }
 
@@ -208,6 +210,37 @@ class JellyfinLiveTvTest {
         val one = db.channelDao().getBySource(source.id).single { it.title == "One" }
         assertEquals("jellyfin:z9", one.streamRef)
         assertEquals(listOf(one.channelId), db.favoriteDao().getAllIdsAcrossProfiles())
+    }
+
+    @Test
+    fun incompleteLivePaginationPreservesTheLastCompleteLineup() = withDb { db ->
+        channels = rows(*(1..800).map { "{\"Id\":\"c$it\",\"Name\":\"Station $it\"}" }.toTypedArray())
+        pageSize = 500
+        val sync = repo(db)
+        assertNull(sync.syncSingleSource(source.id))
+        val before = db.channelDao().getBySource(source.id)
+        assertEquals(800, before.size)
+
+        stopAt = 500
+        assertNotNull(sync.syncSingleSource(source.id))
+        assertEquals(before.size, db.channelDao().getBySource(source.id).size)
+        stopAt = null
+        assertNull(sync.syncSingleSource(source.id))
+        assertEquals(800, db.channelDao().getBySource(source.id).size)
+    }
+
+    @Test
+    fun malformedOrRepeatedChannelRowsCannotReplaceThePreviousLineup() = withDb { db ->
+        val sync = repo(db)
+        assertNull(sync.syncSingleSource(source.id))
+        val before = db.channelDao().getBySource(source.id)
+        val good = """{"Id":"b","Name":"Other"}"""
+        pageSize = 1
+        for (bad in listOf("null", "{}", good)) {
+            channels = rows(good, bad)
+            assertNotNull(sync.syncSingleSource(source.id))
+            assertEquals(before, db.channelDao().getBySource(source.id))
+        }
     }
 
     @Test

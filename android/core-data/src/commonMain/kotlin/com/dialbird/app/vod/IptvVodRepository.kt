@@ -111,6 +111,12 @@ class IptvVodRepository(
         StalkerPortal.invalidateSharedSession(sourceId)
     }
 
+    /** Snapshot already-loaded series for Home. No provider fetch or catalog walk. */
+    fun cachedSeriesForHome(): List<VodDetailInfo> = synchronized(lock) {
+        detailCache.entriesSnapshot().map { it.second }.asReversed()
+            .filter { it.seasons.isNotEmpty() }.take(16)
+    }
+
     /**
      * M77: Looks up a cached [VodCatalogItem] (and optional [VodEpisodeItem]) for [sourceId] so
      * resuming an IPTV VOD download can rebuild the full request (UA, Referer, per-entry headers, Stalker portal).

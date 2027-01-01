@@ -20,6 +20,9 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import kotlinx.coroutines.CompletableDeferred
 import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
@@ -423,6 +426,7 @@ fun ChannelBadgeOrLogo(
     channel: ChannelEntity,
     size: Dp = 44.dp,
     logoBackingOverride: Color? = null,
+    prioritize: Boolean = false,
     onLogoLoadFailed: ((channelId: String, sourceId: String) -> Unit)? = LocalChannelLogoLoadFailureReporter.current,
 ) {
     // A group often covers a whole lineup. Prefer the station's own initials for missing artwork.
@@ -451,50 +455,68 @@ fun ChannelBadgeOrLogo(
             .crossfade(false)
             .build()
     }
-    var loaded by remember(req, loader) {
-        mutableStateOf(loader.memoryCache?.get(MemoryCache.Key(logoUrl)) != null)
-    }
-    var reportedFailure by remember(req, channel.channelId, channel.sourceId) { mutableStateOf(false) }
-    val latestOnLogoLoadFailed by rememberUpdatedState(onLogoLoadFailed)
-    val painter = rememberAsyncImagePainter(
-        model = req,
-        imageLoader = loader,
-        contentScale = ContentScale.Fit,
-        onState = { state ->
-            loaded = state is AsyncImagePainter.State.Success ||
-                (state is AsyncImagePainter.State.Loading && state.painter != null)
-            if (!reportedFailure && shouldReportChannelLogoLoadFailure(logoUrl, state is AsyncImagePainter.State.Error)) {
-                reportedFailure = true
-                latestOnLogoLoadFailed?.invoke(channel.channelId, channel.sourceId)
+    // Rebind the painter too. A callback for an old URL must never mark a recycled row as failed.
+    key(req, loader, channel.channelId, channel.sourceId) {
+        val complete = remember { CompletableDeferred<Unit>() }
+        var admitted by remember { mutableStateOf<Boolean?>(null) }
+        // A cursor change can promote a waiting request without restarting an active image.
+        val priority = admitted ?: prioritize
+        LaunchedEffect(priority) {
+            LogoLoadGate.shared.run(priority) {
+                admitted = priority
+                complete.await()
             }
-        },
-    )
-    Box(
-        modifier = Modifier.size(size),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (!loaded) {
-            LocalVectorBadge(code = code, size = size)
         }
-        Box(
-            modifier = if (loaded) {
-                Modifier
-                    .fillMaxSize()
-                    .clip(DialbirdShapeControl)
-                    .background(plate)
-                    .border(1.dp, border, DialbirdShapeControl)
-            } else {
-                Modifier.fillMaxSize()
-            },
-            contentAlignment = Alignment.Center,
-        ) {
-            Image(
-                painter = painter,
-                contentDescription = null,
+        if (admitted == null) {
+            LocalVectorBadge(code = code, size = size)
+        } else {
+            var loaded by remember(req, loader) {
+                mutableStateOf(loader.memoryCache?.get(MemoryCache.Key(logoUrl)) != null)
+            }
+            var reportedFailure by remember(req, channel.channelId, channel.sourceId) { mutableStateOf(false) }
+            val latestOnLogoLoadFailed by rememberUpdatedState(onLogoLoadFailed)
+            val painter = rememberAsyncImagePainter(
+                model = req,
+                imageLoader = loader,
                 contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize().padding(4.dp)
-                    .then(if (loaded) Modifier.clip(DialbirdShapeBadge).background(backing) else Modifier),
+                onState = { state ->
+                    if (state is AsyncImagePainter.State.Success || state is AsyncImagePainter.State.Error) complete.complete(Unit)
+                    loaded = state is AsyncImagePainter.State.Success ||
+                        (state is AsyncImagePainter.State.Loading && state.painter != null)
+                    if (!reportedFailure && shouldReportChannelLogoLoadFailure(logoUrl, state is AsyncImagePainter.State.Error)) {
+                        reportedFailure = true
+                        latestOnLogoLoadFailed?.invoke(channel.channelId, channel.sourceId)
+                    }
+                },
             )
+            Box(
+                modifier = Modifier.size(size),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (!loaded) {
+                    LocalVectorBadge(code = code, size = size)
+                }
+                Box(
+                    modifier = if (loaded) {
+                        Modifier
+                            .fillMaxSize()
+                            .clip(DialbirdShapeControl)
+                            .background(plate)
+                            .border(1.dp, border, DialbirdShapeControl)
+                    } else {
+                        Modifier.fillMaxSize()
+                    },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        painter = painter,
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize().padding(4.dp)
+                            .then(if (loaded) Modifier.clip(DialbirdShapeBadge).background(backing) else Modifier),
+                    )
+                }
+            }
         }
     }
 }

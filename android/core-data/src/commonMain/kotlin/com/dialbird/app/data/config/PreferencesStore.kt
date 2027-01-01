@@ -390,6 +390,8 @@ object UxPreferenceKeys {
     const val KEY_SPEED_TEST_HISTORY_JSON = "pref_speed_test_history_json"
     /** Monotonic revision incremented atomically on every personalization write (S02). */
     const val KEY_PERSONALIZATION_REVISION = "personalization_revision"
+    /** Separate monotonic revision incremented atomically on tombstone metadata writes (S02). */
+    const val KEY_TOMBSTONE_REVISION = "sync_tombstone_revision"
 }
 
 /** Explicit health state of a persisted household personalization store (S01). */
@@ -402,6 +404,9 @@ enum class PersonalizationStoreHealthState {
 
 /** Returns the monotonic personalization revision for this [PreferencesStore] (S02). */
 fun PreferencesStore.personalizationRevision(): Long = UxPreferencesStore.personalizationRevision(this)
+
+/** Returns the monotonic sync tombstone revision for this [PreferencesStore] (S02). */
+fun PreferencesStore.tombstoneRevision(): Long = UxPreferencesStore.tombstoneRevision(this)
 
 /**
  * Explicit four-state read outcome for persisted household personalization stores
@@ -470,10 +475,13 @@ object UxPreferencesStore {
     private const val MAX_WATCHLIST_TOMBSTONES = MAX_ACTIVE_WATCHLIST_ITEMS
     private const val MAX_FOLLOWED_TOMBSTONES = 500
     const val DEFAULT_MAX_SPEED_TEST_ENTRIES = 50
-    // Bounded recovery copy caps: large enough to round-trip near-limit (500 followed / 5,000 watchlist)
-    // bases without truncating recoverable entries while still bounding malformed blobs (S01).
+    // Bounded recovery copy caps: snapshots exceeding these limits set *_recovery_truncated=true
+    // instead of writing silently cut, unparseable JSON into recovery keys (S01).
     private const val MAX_RECOVERY_BASE_CHARS = 4 * 1024 * 1024
     private const val MAX_RECOVERY_EDITS_CHARS = 512 * 1024
+    private const val MAX_WATCHLIST_TEXT_CHARS = 512
+    private const val MAX_WATCHLIST_URL_CHARS = 2048
+    private const val MAX_FOLLOWED_TEXT_CHARS = 512
 
     private val lock = SynchronizedObject()
 
@@ -484,6 +492,16 @@ object UxPreferencesStore {
     internal fun bumpPersonalizationRevisionLocked(prefs: PreferencesStore, editor: PreferencesEditor): Long {
         val next = prefs.getLong(UxPreferenceKeys.KEY_PERSONALIZATION_REVISION, 0L) + 1L
         editor.putLong(UxPreferenceKeys.KEY_PERSONALIZATION_REVISION, next)
+        return next
+    }
+
+    fun tombstoneRevision(prefs: PreferencesStore): Long = synchronized(lock) {
+        prefs.getLong(UxPreferenceKeys.KEY_TOMBSTONE_REVISION, 0L)
+    }
+
+    internal fun bumpTombstoneRevisionLocked(prefs: PreferencesStore, editor: PreferencesEditor): Long {
+        val next = prefs.getLong(UxPreferenceKeys.KEY_TOMBSTONE_REVISION, 0L) + 1L
+        editor.putLong(UxPreferenceKeys.KEY_TOMBSTONE_REVISION, next)
         return next
     }
 
@@ -555,6 +573,7 @@ object UxPreferencesStore {
         val editsKey = key + "_edits"
         val recoveryBaseKey = key + "_recovery_base"
         val recoveryEditsKey = key + "_recovery_edits"
+        val recoveryTruncatedKey = key + "_recovery_truncated"
         private var base: String? = null
         private var edits = ""
         private var snapshot: List<T>? = null
@@ -565,11 +584,16 @@ object UxPreferencesStore {
             rawEdits: String?,
         ) {
             // Bounded one-time copy preserving the original raw values without mutating key or editsKey (S01).
-            if (prefs.contains(recoveryBaseKey) || prefs.contains(recoveryEditsKey)) return
+            // Never slice JSON mid-object: if a blob exceeds the cap, record *_recovery_truncated=true instead.
+            if (prefs.contains(recoveryBaseKey) || prefs.contains(recoveryEditsKey) || prefs.contains(recoveryTruncatedKey)) return
             if (rawBase == null && rawEdits == null) return
+            val baseFits = rawBase == null || rawBase.length <= MAX_RECOVERY_BASE_CHARS
+            val editsFits = rawEdits == null || rawEdits.length <= MAX_RECOVERY_EDITS_CHARS
+            val truncated = !baseFits || !editsFits
             prefs.edit(commit = true) {
-                if (rawBase != null) putString(recoveryBaseKey, rawBase.take(MAX_RECOVERY_BASE_CHARS))
-                if (rawEdits != null) putString(recoveryEditsKey, rawEdits.take(MAX_RECOVERY_EDITS_CHARS))
+                if (rawBase != null && baseFits) putString(recoveryBaseKey, rawBase)
+                if (rawEdits != null && editsFits) putString(recoveryEditsKey, rawEdits)
+                putBoolean(recoveryTruncatedKey, truncated)
             }
         }
 
@@ -654,12 +678,16 @@ object UxPreferencesStore {
         }
 
         fun clearRecoverySnapshot(prefs: PreferencesStore) {
-            if (!prefs.contains(recoveryBaseKey) && !prefs.contains(recoveryEditsKey)) return
+            if (!prefs.contains(recoveryBaseKey) && !prefs.contains(recoveryEditsKey) && !prefs.contains(recoveryTruncatedKey)) return
             prefs.edit(commit = true) {
                 remove(recoveryBaseKey)
                 remove(recoveryEditsKey)
+                remove(recoveryTruncatedKey)
             }
         }
+
+        fun isRecoveryTruncated(prefs: PreferencesStore): Boolean =
+            prefs.getBoolean(recoveryTruncatedKey, false)
 
         fun write(prefs: PreferencesStore, rows: List<T>, commit: Boolean, change: T?) {
             if (commit || change == null || edits.length >= 256 * 1024) {
@@ -743,11 +771,31 @@ object UxPreferencesStore {
         }.sortedByDescending { it.addedAtEpochMs }
     }
 
+    private fun normalizeWatchlistForStorage(item: VodWatchlistItem): VodWatchlistItem =
+        if (item.title.length <= MAX_WATCHLIST_TEXT_CHARS &&
+            item.posterUrl.length <= MAX_WATCHLIST_URL_CHARS &&
+            item.categoryName.length <= MAX_WATCHLIST_TEXT_CHARS &&
+            item.contentRating.length <= MAX_WATCHLIST_TEXT_CHARS &&
+            item.year.length <= MAX_WATCHLIST_TEXT_CHARS
+        ) {
+            item
+        } else {
+            item.copy(
+                title = item.title.take(MAX_WATCHLIST_TEXT_CHARS),
+                posterUrl = item.posterUrl.take(MAX_WATCHLIST_URL_CHARS),
+                categoryName = item.categoryName.take(MAX_WATCHLIST_TEXT_CHARS),
+                contentRating = item.contentRating.take(MAX_WATCHLIST_TEXT_CHARS),
+                year = item.year.take(MAX_WATCHLIST_TEXT_CHARS),
+            )
+        }
+
     private fun prepareWatchlistForWrite(items: List<VodWatchlistItem>): List<VodWatchlistItem> {
         val active = items.filterNot { it.deleted }
+            .map(::normalizeWatchlistForStorage)
             .sortedByDescending { it.addedAtEpochMs }
         require(active.size <= MAX_ACTIVE_WATCHLIST_ITEMS) { "Household VodWatchlist limit exceeded" }
         val tombstones = items.filter { it.deleted }
+            .map(::normalizeWatchlistForStorage)
             .sortedByDescending { it.updatedAtEpochMs }
             .take(MAX_WATCHLIST_TOMBSTONES)
         return active + tombstones
@@ -869,6 +917,12 @@ object UxPreferencesStore {
         commit: Boolean = true,
     ): List<VodWatchlistItem> = synchronized(lock) {
         val current = watchJournal.readResult(prefs, captureRecoverySnapshot = true)
+        if (keepRecoverableBase && current.isDamaged && !current.canKeepRecoverableBase) {
+            throw CorruptPersonalizationStoreException(
+                storeKey = UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON,
+                message = "VOD watchlist store has no readable base items to keep.",
+            )
+        }
         val restored = when (current) {
             is PersonalizationReadResult.Valid -> current.items
             is PersonalizationReadResult.RecoverableBase -> if (keepRecoverableBase) current.baseItems else emptyList()
@@ -879,6 +933,10 @@ object UxPreferencesStore {
         val prepared = prepareWatchlistForWrite(restored)
         watchJournal.write(prefs, prepared, commit = commit, change = null)
         prepared.filterNot { it.deleted }.sortedByDescending { it.addedAtEpochMs }
+    }
+
+    fun isVodWatchlistRecoveryTruncated(prefs: PreferencesStore): Boolean = synchronized(lock) {
+        watchJournal.isRecoveryTruncated(prefs)
     }
 
     fun clearVodWatchlistRecoverySnapshot(prefs: PreferencesStore) = synchronized(lock) {
@@ -901,11 +959,25 @@ object UxPreferencesStore {
         }.sortedByDescending { it.createdAtEpochMs }
     }
 
+    private fun normalizeFollowedForStorage(rule: FollowedProgrammeRule): FollowedProgrammeRule =
+        if (rule.titleQuery.length <= MAX_FOLLOWED_TEXT_CHARS &&
+            (rule.channelName?.length ?: 0) <= MAX_FOLLOWED_TEXT_CHARS
+        ) {
+            rule
+        } else {
+            rule.copy(
+                titleQuery = rule.titleQuery.take(MAX_FOLLOWED_TEXT_CHARS),
+                channelName = rule.channelName?.take(MAX_FOLLOWED_TEXT_CHARS),
+            )
+        }
+
     private fun prepareFollowedForWrite(rules: List<FollowedProgrammeRule>): List<FollowedProgrammeRule> {
         val active = rules.filterNot { it.deleted }
+            .map(::normalizeFollowedForStorage)
             .sortedByDescending { it.createdAtEpochMs }
         require(active.size <= MAX_ACTIVE_FOLLOWED_RULES) { "Household FollowedProgrammes limit exceeded" }
         val tombstones = rules.filter { it.deleted }
+            .map(::normalizeFollowedForStorage)
             .sortedByDescending { it.updatedAtEpochMs }
             .take(MAX_FOLLOWED_TOMBSTONES)
         return active + tombstones
@@ -1048,6 +1120,12 @@ object UxPreferencesStore {
         commit: Boolean = true,
     ): List<FollowedProgrammeRule> = synchronized(lock) {
         val current = followJournal.readResult(prefs, captureRecoverySnapshot = true)
+        if (keepRecoverableBase && current.isDamaged && !current.canKeepRecoverableBase) {
+            throw CorruptPersonalizationStoreException(
+                storeKey = UxPreferenceKeys.KEY_FOLLOWED_PROGRAMMES_JSON,
+                message = "Followed programmes store has no readable base items to keep.",
+            )
+        }
         val restored = when (current) {
             is PersonalizationReadResult.Valid -> current.items
             is PersonalizationReadResult.RecoverableBase -> if (keepRecoverableBase) current.baseItems else emptyList()
@@ -1058,6 +1136,10 @@ object UxPreferencesStore {
         val prepared = prepareFollowedForWrite(restored)
         followJournal.write(prefs, prepared, commit = commit, change = null)
         prepared.filterNot { it.deleted }.sortedByDescending { it.createdAtEpochMs }
+    }
+
+    fun isFollowedProgrammesRecoveryTruncated(prefs: PreferencesStore): Boolean = synchronized(lock) {
+        followJournal.isRecoveryTruncated(prefs)
     }
 
     fun clearFollowedProgrammesRecoverySnapshot(prefs: PreferencesStore) = synchronized(lock) {

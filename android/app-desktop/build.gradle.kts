@@ -229,7 +229,7 @@ compose.desktop {
 }
 
 // Single source of truth for shared runtime assets: android/app/src/main/assets plus canonical GPL marker JSON.
-val desktopBundledAssetNames = listOf("default_sports_config.json", "lan_editor.html")
+val desktopBundledAssetNames = listOf("default_sports_config.json", "lan_editor.html", "lan_remote.html")
 val desktopBundledAssetFiles = desktopBundledAssetNames.map { rootProject.file("app/src/main/assets/$it") }
 val canonicalGplMarkersFile = rootProject.file("scripts/gpl-prohibited-markers.json")
 
@@ -250,7 +250,7 @@ tasks.named<ProcessResources>("processResources") {
 
 val verifyDesktopBundledAssets = tasks.register("verifyDesktopBundledAssets") {
     group = "verification"
-    description = "Verifies the desktop jar contains dialbird/default_sports_config.json, dialbird/lan_editor.html, and dialbird/gpl-prohibited-markers.json."
+    description = "Verifies the desktop jar contains dialbird/default_sports_config.json, dialbird/lan_editor.html, dialbird/lan_remote.html, and dialbird/gpl-prohibited-markers.json."
     val jarTask = tasks.named<Jar>("jar")
     dependsOn(jarTask)
     inputs.files(jarTask.map { it.archiveFile })

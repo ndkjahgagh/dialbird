@@ -285,7 +285,13 @@ interface PlayerSlotHandle {
     fun markCodecRetryAttempted() {}
     fun markJellyfinTranscodeFallbackAttempted() {}
     fun ownsCapacityLease(): Boolean = false
-    /** Tri-state capacity lease status; defaults to HELD/LOST from [ownsCapacityLease] until overridden (T05). */
+    /**
+     * Tri-state capacity lease status; defaults to HELD/LOST from [ownsCapacityLease] until overridden (T05).
+     * Fails closed (`LOST`) when [ownsCapacityLease] is `false` so quota-bound handles that omit an override
+     * never silently resume a dropped lease (e.g. `SinglePlaybackCoordinator` and `TestStoreHarness`).
+     * Unmetered handles (local media, Plex, Jellyfin VOD, offline/saved recordings) MUST override this
+     * to return [SlotLeaseState.UNMETERED].
+     */
     fun capacityLeaseState(): SlotLeaseState =
         if (ownsCapacityLease()) SlotLeaseState.HELD else SlotLeaseState.LOST
     /** Optional per-stage tune latency breakdown for the current open attempt (Live Dispatcharr). */

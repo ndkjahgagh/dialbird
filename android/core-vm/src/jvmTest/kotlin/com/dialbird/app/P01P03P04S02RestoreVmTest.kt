@@ -525,6 +525,7 @@ class P01P03P04S02RestoreVmTest {
                 serverMachineId = queued.serverMachineId,
                 ratingKey = queued.ratingKey,
                 expectedUpdatedAtEpochMs = queued.updatedAtEpochMs,
+                expectedQueueRevision = queued.queueRevision,
                 remoteWatched = true,
                 remotePositionMs = 2_520_000L,
                 remoteLastPlayedMs = 0L,

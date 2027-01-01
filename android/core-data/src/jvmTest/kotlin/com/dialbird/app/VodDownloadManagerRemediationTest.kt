@@ -1440,21 +1440,30 @@ class VodDownloadManagerRemediationTest {
                 }
             }
             coroutineScope {
-                val c1 = async(Dispatchers.Default) {
+                val release = CompletableDeferred<Unit>()
+                val c1 = async(start = CoroutineStart.UNDISPATCHED) {
                     ConcurrentDownloadCoordinator.withClaim("/p238|child_key") {
                         val c = activeInChildren.incrementAndGet()
                         maxConcurrentChildren.updateAndGet { prev -> maxOf(prev, c) }
-                        delay(40)
+                        try {
+                            release.await()
+                        } finally {
+                            activeInChildren.decrementAndGet()
+                        }
+                    }
+                }
+                val c2 = async(start = CoroutineStart.UNDISPATCHED) {
+                    ConcurrentDownloadCoordinator.withClaim("/p238|child_key") {
+                        val c = activeInChildren.incrementAndGet()
+                        maxConcurrentChildren.updateAndGet { prev -> maxOf(prev, c) }
                         activeInChildren.decrementAndGet()
                     }
                 }
-                val c2 = async(Dispatchers.Default) {
-                    ConcurrentDownloadCoordinator.withClaim("/p238|child_key") {
-                        val c = activeInChildren.incrementAndGet()
-                        maxConcurrentChildren.updateAndGet { prev -> maxOf(prev, c) }
-                        delay(40)
-                        activeInChildren.decrementAndGet()
-                    }
+                try {
+                    assertFalse(c2.isCompleted, "Second sibling must wait for the first sibling's release")
+                    assertEquals(1, activeInChildren.get())
+                } finally {
+                    release.complete(Unit)
                 }
                 awaitAll(c1, c2)
             }

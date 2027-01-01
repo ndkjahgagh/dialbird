@@ -291,8 +291,35 @@ internal suspend fun pickedLocalMediaFileOrNull(
     runSuspendCatching { pick() }
         .onFailure { System.err.println("Local media file picker failed: ${it.javaClass.simpleName}") }
         .getOrNull()
-        ?.takeIf { it.isFile }
+        ?.takeIf { it.isFile && it.canRead() }
         ?.let { registry.authorizeSingleFile(it) }
+
+@Composable
+private fun DesktopPlaybackEffects(
+    powerInhibitor: DesktopPowerInhibitor,
+    displayActive: Boolean,
+    systemActive: Boolean,
+    dispatchMediaKey: (Int) -> Boolean,
+    holdMediaKeys: Boolean,
+) {
+    LaunchedEffect(powerInhibitor, displayActive, systemActive) {
+        powerInhibitor.updatePlaybackActive(displayActive, systemActive)
+        // A platform helper can exit even while playback state stays constant.
+        while (displayActive || systemActive) {
+            delay(15_000)
+            powerInhibitor.updatePlaybackActive(displayActive, systemActive)
+        }
+    }
+    val keys = remember(dispatchMediaKey) {
+        DesktopGlobalMediaKeys.createForCurrentOs { key -> dispatchMediaKey(key) }
+    }
+    DisposableEffect(keys) {
+        onDispose { keys.close() }
+    }
+    LaunchedEffect(keys, holdMediaKeys) {
+        withContext(Dispatchers.IO) { keys.setActive(holdMediaKeys) }
+    }
+}
 
 @Composable
 internal fun ApplicationScope.DesktopApplicationHost(
@@ -643,56 +670,30 @@ internal fun ApplicationScope.DesktopApplicationHost(
     val anyWindowVisible = (isVisible && !windowState.isMinimized) || popOutActive
     val savedKeepAwakeCount by com.dialbird.app.ui.DesktopKeepAwakeRegistry.activeCount.collectAsState()
     val savedRecordingKeepAwake = savedKeepAwakeCount > 0
-    // VP1-DSK-11 / M212: Key sleep-inhibitor evaluation on live window visibility so minimizing releases display wake.
-    val displaySleepInhibit = remember(uiState, playbackSlots, anyWindowVisible, popOutActive, savedRecordingKeepAwake) {
-        DesktopPowerInhibitor.shouldInhibitDesktopSleep(
-            state = uiState,
-            slots = playbackSlots,
-            popOutMultiViewActive = popOutActive,
-            windowVisible = anyWindowVisible,
-            savedRecordingKeepAwake = savedRecordingKeepAwake,
-        )
-    }
-    val systemSleepInhibit = remember(uiState, playbackSlots, popOutActive, savedRecordingKeepAwake) {
+    // Evaluate only the active slots. Comparing the complete UI snapshot here can scan the catalog.
+    val displaySleepInhibit = DesktopPowerInhibitor.shouldInhibitDesktopSleep(
+        uiState, playbackSlots, popOutActive, anyWindowVisible, savedRecordingKeepAwake,
+    )
+    val systemSleepInhibit = if (anyWindowVisible) displaySleepInhibit else {
         DesktopPowerInhibitor.shouldInhibitDesktopSystemSleep(
-            state = uiState,
-            slots = playbackSlots,
-            popOutMultiViewActive = popOutActive,
-            savedRecordingKeepAwake = savedRecordingKeepAwake,
+            uiState, playbackSlots, popOutActive, savedRecordingKeepAwake,
         )
     }
-    val latestSleepState by rememberUpdatedState(displaySleepInhibit to systemSleepInhibit)
-    LaunchedEffect(powerInhibitor) {
-        snapshotFlow { latestSleepState }
-            .distinctUntilChanged()
-            .collect { (displayActive, systemActive) ->
-                powerInhibitor.updatePlaybackActive(displayActive = displayActive, systemActive = systemActive)
-            }
-    }
-
     val slot0ActivelyPlaying = DesktopGlobalMediaKeys.isSlotActivelyPlaying(
         slot = playbackSlots[0],
         isPaused = uiState.singlePlayer.isPaused,
     )
-    val latestSlot0ActivelyPlaying by rememberUpdatedState(slot0ActivelyPlaying)
-    val latestSessionLocked by rememberUpdatedState(sessionLocked)
-    val globalMediaKeys = remember(mediaInput) {
-        DesktopGlobalMediaKeys.createForCurrentOs { vkCode -> dispatchMediaKey(vkCode) }
-    }
-    DisposableEffect(globalMediaKeys) {
-        onDispose { globalMediaKeys.close() }
-    }
-    LaunchedEffect(globalMediaKeys) {
-        snapshotFlow {
-            !latestSessionLocked && mediaInput.acceptsInput(uiState) && DesktopGlobalMediaKeys.shouldHoldMediaKeys(
-                isSinglePlayerOpen = uiState.singlePlayer.isSinglePlayerOpen,
-                isCasting = uiState.cast.isConnected,
-                isActivelyPlaying = latestSlot0ActivelyPlaying,
-            )
-        }
-            .distinctUntilChanged()
-            .collect { hold -> withContext(Dispatchers.IO) { globalMediaKeys.setActive(hold) } }
-    }
+    DesktopPlaybackEffects(
+        powerInhibitor = powerInhibitor,
+        displayActive = displaySleepInhibit,
+        systemActive = systemSleepInhibit,
+        dispatchMediaKey = dispatchMediaKey,
+        holdMediaKeys = !sessionLocked && mediaInput.acceptsInput(uiState) && DesktopGlobalMediaKeys.shouldHoldMediaKeys(
+            isSinglePlayerOpen = uiState.singlePlayer.isSinglePlayerOpen,
+            isCasting = uiState.cast.isConnected,
+            isActivelyPlaying = slot0ActivelyPlaying,
+        ),
+    )
 
     val systemMediaControls = remember {
         WindowsSystemMediaControls(
@@ -1367,13 +1368,9 @@ internal fun ApplicationScope.DesktopApplicationHost(
             { callback ->
                 ioScope.launch {
                     val picked = withContext(Dispatchers.IO) {
-                        val file = uiBridge.pickLocalMediaFile(window)
-                        if (file != null) {
-                            services.localMediaAccessRegistry.authorizeSingleFile(file)
-                            file.absolutePath
-                        } else {
-                            null
-                        }
+                        pickedLocalMediaFileOrNull(services.localMediaAccessRegistry) {
+                            uiBridge.pickLocalMediaFile(window)
+                        }?.absolutePath
                     }
                     callback(picked)
                 }
@@ -1585,11 +1582,6 @@ internal object DesktopReducedMotionProbe {
 
     private val missingExecutables: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val cachedSubprocessResults: ConcurrentHashMap<DesktopOs, CachedProbeResult> = ConcurrentHashMap()
-
-    internal fun clearCacheForTest() {
-        missingExecutables.clear()
-        cachedSubprocessResults.clear()
-    }
 
     private interface Win32MotionUser32 : StdCallLibrary {
         fun SystemParametersInfoW(

@@ -102,7 +102,7 @@ object WorkCopyGroupingService {
         RegexOption.IGNORE_CASE,
     )
     private val TVDB_GUID_RE = Regex(
-        """(?:tvdb://|thetvdb://|agents\.thetvdb://)(?:series/)?(\d+)""",
+        """(?:tvdb://|thetvdb://|agents\.thetvdb://)(?:(series|movie)/)?(\d+)""",
         RegexOption.IGNORE_CASE,
     )
     private val IMDB_VALUE_RE = Regex("""^tt\d+$""", RegexOption.IGNORE_CASE)
@@ -125,7 +125,9 @@ object WorkCopyGroupingService {
             out["tmdb"] = if (kindPrefix.isNotEmpty()) "$kindPrefix:$num" else num
         }
         TVDB_GUID_RE.find(trimmed)?.let { m ->
-            out["tvdb"] = m.groupValues[1]
+            val kindPrefix = m.groupValues[1].lowercase()
+            val num = m.groupValues[2]
+            out["tvdb"] = if (kindPrefix.isNotEmpty()) "$kindPrefix:$num" else num
         }
         return out
     }
@@ -164,7 +166,11 @@ object WorkCopyGroupingService {
                     val matched = if (NUMERIC_OR_TYPED_ID_RE.matches(cleanVal)) {
                         cleanVal
                     } else {
-                        TVDB_GUID_RE.find(cleanVal)?.groupValues?.get(1)
+                        TVDB_GUID_RE.find(cleanVal)?.let { m ->
+                            val kind = m.groupValues[1].lowercase()
+                            val num = m.groupValues[2]
+                            if (kind.isNotEmpty()) "$kind:$num" else num
+                        }
                     }
                     if (!matched.isNullOrEmpty()) out["tvdb"] = matched
                 }
@@ -320,7 +326,8 @@ object WorkCopyGroupingService {
             }
 
             val buckets = autoCandidates.map { copyMediaBucket(it) }
-            val extIdIndex = HashMap<Pair<String, String>, Int>()
+            val inferredKinds = autoCandidates.map { inferExternalMediaKind(it) }
+            val extIdIndex = HashMap<Pair<String, String>, MutableList<Pair<Int, String>>>()
             val offlineRouteIndex = HashMap<Pair<String, String>, MutableList<Int>>()
 
             for (i in autoCandidates.indices) {
@@ -328,14 +335,19 @@ object WorkCopyGroupingService {
                 val bucket = buckets[i]
                 val normExt = normalizeReliableExternalIds(copy.externalIds)
                 for ((ns, idVal) in normExt) {
-                    val matchVal = if (ns == "tmdb" || ns == "tvdb") idVal.substringAfter(':') else idVal
+                    val isTypedNs = ns == "tmdb" || ns == "tvdb"
+                    val matchVal = if (isTypedNs) idVal.substringAfter(':') else idVal
+                    val explicitKind = if (isTypedNs && ':' in idVal) normalizeMediaKindToken(idVal.substringBefore(':')) else ""
+                    val effKind = if (isTypedNs) explicitKind.ifEmpty { inferredKinds[i] } else ""
                     val key = bucket to "$ns:$matchVal"
-                    val existing = extIdIndex[key]
-                    if (existing == null) {
-                        extIdIndex[key] = i
-                    } else {
-                        union(existing, i)
+                    val existingList = extIdIndex.getOrPut(key) { ArrayList(2) }
+                    for ((prevIdx, prevKind) in existingList) {
+                        val compatible = !isTypedNs || prevKind.isEmpty() || effKind.isEmpty() || prevKind == effKind
+                        if (compatible) {
+                            union(prevIdx, i)
+                        }
                     }
+                    existingList.add(i to effKind)
                 }
                 // A verified offline download for the exact same (accountScope, itemId) is a second route
                 // to the same known provider version even when external IDs are absent.
@@ -492,6 +504,32 @@ object WorkCopyGroupingService {
         )
     }
 
+    private fun normalizeMediaKindToken(raw: String): String = when (raw.trim().lowercase()) {
+        "movie" -> "movie"
+        "tv", "series", "show", "season", "episode" -> "tv"
+        else -> ""
+    }
+
+    private fun inferExternalMediaKind(copy: WorkCopyOption): String {
+        copy.underlyingItem?.plexItem?.let { px ->
+            val kind = normalizeMediaKindToken(px.type)
+            if (kind.isNotEmpty()) return kind
+        }
+        copy.underlyingItem?.jellyfinItem?.let { jf ->
+            val kind = normalizeMediaKindToken(jf.type)
+            if (kind.isNotEmpty()) return kind
+        }
+        val normExt = normalizeReliableExternalIds(copy.externalIds)
+        for (ns in listOf("tmdb", "tvdb")) {
+            val v = normExt[ns] ?: continue
+            if (':' in v) {
+                val kind = normalizeMediaKindToken(v.substringBefore(':'))
+                if (kind.isNotEmpty()) return kind
+            }
+        }
+        return ""
+    }
+
     private fun copyMediaBucket(copy: WorkCopyOption): String {
         val px = copy.underlyingItem?.plexItem
         if (px != null) {
@@ -511,7 +549,11 @@ object WorkCopyGroupingService {
                 else -> "work"
             }
         }
-        return "work"
+        // Keep typed TV local editions separated from movie/work buckets (C-H6).
+        val normExt = normalizeReliableExternalIds(copy.externalIds)
+        val tmdbKind = normExt["tmdb"]?.takeIf { ':' in it }?.substringBefore(':')?.let(::normalizeMediaKindToken).orEmpty()
+        val tvdbKind = normExt["tvdb"]?.takeIf { ':' in it }?.substringBefore(':')?.let(::normalizeMediaKindToken).orEmpty()
+        return if (tmdbKind == "tv" || tvdbKind == "tv") "series:local" else "work"
     }
 
     private fun canonicalAutoGroupKey(members: List<WorkCopyOption>): String {
@@ -721,6 +763,9 @@ data class WorkCopyProjectionOwner(
     val jellyfinServerId: String,
     val jellyfinServerUrl: String,
     val jellyfinUserId: String,
+    val isProfileSelectionRequired: Boolean = false,
+    val plexServerMachineId: String = "",
+    val plexActiveBaseUrl: String = "",
 )
 
 /**
@@ -743,6 +788,9 @@ internal class UnifiedContinueWatchingProjector(
             jellyfinServerId = state.jellyfin.serverId,
             jellyfinServerUrl = state.jellyfin.serverUrl,
             jellyfinUserId = state.jellyfin.userId,
+            isProfileSelectionRequired = state.isProfileSelectionRequired,
+            plexServerMachineId = state.plex.serverMachineId,
+            plexActiveBaseUrl = state.plex.activeBaseUrl,
         )
     fun computeUnifiedContinueWatching(state: MainUiState = ctx.ui.value): List<UnifiedContinueWatchingItem> {
         val threshold = state.watchedThresholdPercent.coerceIn(75, 98)
@@ -1012,7 +1060,11 @@ internal class UnifiedContinueWatchingProjector(
                     val dl = downloadsById[dlId] ?: continue
                     val accountScope = when (dl.sourceId) {
                         "plex" -> "plex:${dl.plexServerMachineId}:${dl.plexUserUuid}"
-                        "jellyfin" -> "jellyfin:${state.jellyfin.serverId.ifBlank { state.jellyfin.serverUrl }}:${state.jellyfin.userId}"
+                        "jellyfin" -> {
+                            val meta = com.dialbird.app.vod.OfflineDownloadMetadataCodec.decode(dl.markersJson)
+                            val srv = meta.jellyfinServerId.ifBlank { meta.serverIdentity }
+                            "jellyfin:$srv:${meta.userIdentity}"
+                        }
                         else -> "${dl.sourceId}:${dl.profileId}"
                     }
                     out.add(
@@ -1087,11 +1139,12 @@ internal class UnifiedContinueWatchingProjector(
 
         // G02: Project ALL available Local Media editions (including zero-progress signed-out local files)
         // while strictly isolating per-profile resume positions and pre-projection parental rules.
-        if (!replaysLocked && (state.enabledModules.localMedia || effectiveLocalEditions.isNotEmpty())) {
+        if (!replaysLocked && state.enabledModules.localMedia && effectiveLocalEditions.isNotEmpty()) {
             val threshold = state.watchedThresholdPercent.coerceIn(75, 98)
             for (ed in effectiveLocalEditions) {
                 if (state.effectiveParentRules.restricted &&
-                    !ParentalGate.allowsVodCategory(ed.edition.title, state.effectiveParentRules)
+                    (!ParentalGate.allowsVodCategory(ed.edition.title, state.effectiveParentRules) ||
+                        !ParentalGate.allowsRating("", state.effectiveParentRules))
                 ) {
                     continue
                 }

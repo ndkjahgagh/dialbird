@@ -435,7 +435,7 @@ internal fun DvrSettingsCard(
             title = stringResource(Res.string.settings_dvr_pre_padding_title),
             subtitle = stringResource(Res.string.settings_dvr_pre_padding_sub),
         ) {
-            DvrPaddingPolicy.PRE_OPTIONS_MIN.forEach { mins ->
+            DvrPaddingPolicy.preChoices(state.dvrPrePaddingMin).forEach { mins ->
                 val lbl = stringResource(Res.string.common_minutes_short, mins)
                 DialbirdActionPill(lbl, selected = state.dvrPrePaddingMin == mins, accentTint = DialbirdGold, selectable = true) {
                     viewModel.dvr.setDvrPadding(mins, state.dvrPostPaddingMin)
@@ -448,7 +448,7 @@ internal fun DvrSettingsCard(
             title = stringResource(Res.string.settings_dvr_post_padding_title),
             subtitle = stringResource(Res.string.settings_dvr_post_padding_sub),
         ) {
-            DvrPaddingPolicy.POST_OPTIONS_MIN.forEach { mins ->
+            DvrPaddingPolicy.postChoices(state.dvrPostPaddingMin).forEach { mins ->
                 val lbl = if (mins == 0) stringResource(Res.string.common_minutes_short, 0) else stringResource(Res.string.common_minutes_plus_short, mins)
                 DialbirdActionPill(lbl, selected = state.dvrPostPaddingMin == mins, accentTint = DialbirdGold, selectable = true) {
                     viewModel.dvr.setDvrPadding(state.dvrPrePaddingMin, mins)

@@ -10,6 +10,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 from urllib.parse import parse_qs, urlparse
 
+from release_media import find_forbidden_markers, verify_archive
+
 
 CRED_PATTERNS = [
     (
@@ -60,22 +62,6 @@ TEST_ALLOWED_TOKENS = {
     "TOP_SECRET",
     "url-secret-888",
 }
-
-_GPL_MARKERS_CONFIG = pathlib.Path(__file__).resolve().with_name("gpl-prohibited-markers.json")
-
-
-def _load_forbidden_native_markers() -> tuple[bytes, ...]:
-    data = json.loads(_GPL_MARKERS_CONFIG.read_text(encoding="utf-8"))
-    markers = tuple(item.encode("ascii") for item in data["forbidden_gpl_markers"])
-    if not markers:
-        raise ValueError(f"Empty forbidden_gpl_markers in {_GPL_MARKERS_CONFIG}")
-    return markers
-
-
-FORBIDDEN_NATIVE_MARKERS = _load_forbidden_native_markers()
-FORBIDDEN_NATIVE_MARKERS_LOWER = tuple(m.lower() for m in FORBIDDEN_NATIVE_MARKERS)
-ENABLED_FEATURES_RE = re.compile(rb"List of enabled features:\s*([^\x00\r\n]+)")
-MPV_CONFIGURATION_RE = re.compile(rb"Configuration:\s*([^\x00\r\n]+)")
 
 REQUIRED_LICENSE_FILES = (
     "Apache-2.0.txt",
@@ -233,24 +219,6 @@ def cmd_credentials(include_untracked: bool = False, root: pathlib.Path | None =
     scope_desc = "tracked + untracked" if include_untracked else "tracked repo-wide"
     print(f"Credential guard clean ({scope_desc}, {len(seen_paths)} files evaluated).")
     return 0
-
-
-def find_forbidden_markers(data: bytes, filename: str = "") -> list[str]:
-    lower = data.lower()
-    hits = [
-        marker.decode("ascii")
-        for marker, needle in zip(FORBIDDEN_NATIVE_MARKERS, FORBIDDEN_NATIVE_MARKERS_LOWER)
-        if needle in lower
-    ]
-    for feat_match in ENABLED_FEATURES_RE.finditer(data):
-        tokens = feat_match.group(1).decode("latin1", "ignore").split()
-        if "gpl" in tokens:
-            hits.append("mpv-feature:gpl")
-            break
-    if filename.lower().startswith("libmpv"):
-        if not any(b"-Dgpl=false" in cfg_match.group(1) for cfg_match in MPV_CONFIGURATION_RE.finditer(data)):
-            hits.append("missing:-Dgpl=false")
-    return hits
 
 
 def element_text(el: ET.Element) -> str:
@@ -531,20 +499,62 @@ def cmd_static(root: pathlib.Path | None = None) -> int:
 
     # G04: Enforce repo-relative links in release verification matrix and strict 7-env/5-demo schema completeness.
     matrix_doc = root / "docs/RELEASE_VERIFICATION_MATRIX.md"
-    if matrix_doc.is_file():
-        matrix_text = matrix_doc.read_text(encoding="utf-8")
-        if "file:///" in matrix_text:
-            print(f"{matrix_doc}: contains machine-local file:/// link; use repository-relative paths")
-            return 1
     scorecard_script = root / "android/scripts/verify_release_scorecard.py"
-    if scorecard_script.is_file():
-        rc = subprocess.run([sys.executable, str(scorecard_script), "--self-test"], check=False).returncode
-        if rc != 0:
-            print("Release verification scorecard schema self-test failed.")
-            return 1
+    schema_file = root / "docs/verification/release-verification-schema.json"
+    matrix_err = check_release_verification_matrix_links(root, matrix_doc)
+    if matrix_err:
+        print(matrix_err)
+        return 1
+    if not scorecard_script.is_file():
+        print(f"Missing required G04 verifier script: {scorecard_script}")
+        return 1
+    if not schema_file.is_file():
+        print(f"Missing required G04 scorecard schema: {schema_file}")
+        return 1
+    rc = subprocess.run(
+        [sys.executable, "-B", str(scorecard_script), "--self-test", "--schema", str(schema_file)],
+        check=False,
+    ).returncode
+    if rc != 0:
+        print("Release verification scorecard schema self-test failed.")
+        return 1
 
     print("Static LGPL compliance & 7-locale parity guard passed.")
     return 0
+
+
+def check_release_verification_matrix_links(root: pathlib.Path, matrix_doc: pathlib.Path) -> str | None:
+    """Fail closed if RELEASE_VERIFICATION_MATRIX.md is missing or uses non-repo-relative / broken links."""
+    if not matrix_doc.is_file():
+        return f"Missing required G04 release verification matrix: {matrix_doc}"
+    matrix_text = matrix_doc.read_text(encoding="utf-8")
+    lower = matrix_text.casefold()
+    if "file://" in lower:
+        return f"{matrix_doc}: contains machine-local file:// link; use repository-relative paths"
+    if re.search(r"\]\([a-zA-Z]:[\\/]", matrix_text):
+        return f"{matrix_doc}: contains Windows drive-letter link; use repository-relative paths"
+    repo_root = root.resolve()
+    doc_dir = matrix_doc.resolve().parent
+    # Ignore fenced code blocks when validating Markdown links.
+    in_fence = False
+    for line_no, line in enumerate(matrix_text.splitlines(), start=1):
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        for match in re.finditer(r"\[[^\]]+\]\(([^)\s]+)\)", line):
+            target = match.group(1).split("#", 1)[0]
+            if not target or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
+                continue
+            if target.startswith("/") or target.startswith("\\") or re.match(r"^[a-zA-Z]:", target):
+                return f"{matrix_doc}:{line_no}: non-relative link {target!r}"
+            resolved = (doc_dir / target).resolve(strict=False)
+            if not resolved.is_relative_to(repo_root):
+                return f"{matrix_doc}:{line_no}: link escapes repository root: {target!r}"
+            if not resolved.exists():
+                return f"{matrix_doc}:{line_no}: broken relative link {target!r}"
+    return None
 
 
 def find_unawaited_test_db_closes(android_root: pathlib.Path) -> list[str]:
@@ -570,16 +580,17 @@ def find_unawaited_test_db_closes(android_root: pathlib.Path) -> list[str]:
     return hits
 
 
-def cmd_post_build(apk_dir_str: str, required_abis: tuple[str, ...], forbid_x86_64: bool) -> int:
-    root = pathlib.Path(".")
-    scanned_so_count = 0
+def cmd_post_build(
+    apk_dir_str: str, required_abis: tuple[str, ...], forbid_x86_64: bool,
+    verify_media: bool = False, *, root: pathlib.Path | None = None,
+) -> int:
+    root = root or pathlib.Path(".")
 
     jnilibs_so = sorted((root / "android/app/src/main/jniLibs").rglob("*.so"))
     if not jnilibs_so:
         print("::error::Expected staged jniLibs .so binaries, found 0")
         return 1
     for so in jnilibs_so:
-        scanned_so_count += 1
         hits = find_forbidden_markers(so.read_bytes())
         if hits:
             print(f"::error::Forbidden GPL/nonfree marker(s) {hits} in {so}")
@@ -591,11 +602,12 @@ def cmd_post_build(apk_dir_str: str, required_abis: tuple[str, ...], forbid_x86_
         return 1
     aar_so_count = 0
     with zipfile.ZipFile(aar) as zf:
+        if verify_media:
+            verify_archive(zf, aar)
         for name in sorted(zf.namelist()):
             if name.startswith("jni/") and name.endswith(".so"):
                 aar_so_count += 1
-                scanned_so_count += 1
-                hits = find_forbidden_markers(zf.read(name), filename=pathlib.Path(name).name)
+                hits = [] if verify_media else find_forbidden_markers(zf.read(name), filename=pathlib.Path(name).name)
                 if hits:
                     print(f"::error::Forbidden GPL/nonfree marker(s) {hits} in {aar}:{name}")
                     return 1
@@ -612,6 +624,8 @@ def cmd_post_build(apk_dir_str: str, required_abis: tuple[str, ...], forbid_x86_
     apk_so_count = 0
     for apk in apks:
         with zipfile.ZipFile(apk) as zf:
+            if verify_media:
+                verify_archive(zf, apk)
             packaged_lics = set()
             packaged_abis: dict[str, set[str]] = {}
             for info in sorted(zf.infolist(), key=lambda e: e.filename):
@@ -633,11 +647,10 @@ def cmd_post_build(apk_dir_str: str, required_abis: tuple[str, ...], forbid_x86_
                     return 1
                 if name.startswith("lib/") and name.endswith(".so"):
                     apk_so_count += 1
-                    scanned_so_count += 1
                     parts = name.split("/")
                     if len(parts) == 3:
                         packaged_abis.setdefault(parts[1], set()).add(parts[2])
-                    hits = find_forbidden_markers(zf.read(name), filename=pathlib.Path(name).name)
+                    hits = [] if verify_media else find_forbidden_markers(zf.read(name), filename=pathlib.Path(name).name)
                     if hits:
                         print(f"::error::Forbidden GPL/nonfree marker(s) {hits} in {apk}:{name}")
                         return 1
@@ -652,7 +665,8 @@ def cmd_post_build(apk_dir_str: str, required_abis: tuple[str, ...], forbid_x86_
                         print(f"::error::Missing {req_so} for ABI {abi} in {apk}")
                         return 1
 
-    if apk_so_count == 0 or scanned_so_count == 0:
+    scanned_so_count = len(jnilibs_so) + aar_so_count + apk_so_count
+    if apk_so_count == 0:
         print(f"::error::Fail-closed native scan failed: apk_so_count={apk_so_count}, scanned_so_count={scanned_so_count}")
         return 1
 
@@ -721,6 +735,7 @@ def main() -> int:
     pb.add_argument("--apk-dir", default="android/app/build/outputs/apk/debug")
     pb.add_argument("--abis", default="arm64-v8a,armeabi-v7a,x86_64")
     pb.add_argument("--forbid-x86-64", action="store_true")
+    pb.add_argument("--verify-media", action="store_true", help="Also validate resources, locales and release metadata")
     at = sub.add_parser("android-test-results")
     at.add_argument("--results-dir", default="android/app/build/outputs/androidTest-results/connected")
 
@@ -731,7 +746,11 @@ def main() -> int:
         return cmd_static()
     if args.cmd == "post-build":
         abis = tuple(a.strip() for a in args.abis.split(",") if a.strip())
-        return cmd_post_build(args.apk_dir, abis, args.forbid_x86_64)
+        try:
+            return cmd_post_build(args.apk_dir, abis, args.forbid_x86_64, args.verify_media)
+        except (OSError, ValueError, zipfile.BadZipFile) as exc:
+            print(f"::error::{exc}")
+            return 1
     if args.cmd == "android-test-results":
         return cmd_android_test_results(args.results_dir)
     return 2

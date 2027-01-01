@@ -587,32 +587,49 @@ class PlexController(
     @Throws(Exception::class)
     suspend fun flushOfflineProgressOutbox(): Int = timelineDelegate.flushOfflineProgressOutbox()
 
-    suspend fun refreshOutboxSyncStatus(jellyfinConfig: JellyfinConfig? = null): OutboxSyncStatus =
-        timelineDelegate.refreshOutboxSyncStatus(jellyfinConfig)
+    suspend fun refreshOutboxSyncStatus(
+        jellyfinConfig: JellyfinConfig? = null,
+        allowJellyfinUiFallback: Boolean = true,
+    ): OutboxSyncStatus = timelineDelegate.refreshOutboxSyncStatus(jellyfinConfig, allowJellyfinUiFallback)
 
-    suspend fun getOutboxConflicts(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
-        timelineDelegate.getOutboxConflicts(serverMachineId)
+    suspend fun getOutboxConflicts(
+        serverMachineId: String? = null,
+        jellyfinConfig: JellyfinConfig? = null,
+        allowJellyfinUiFallback: Boolean = true,
+    ): List<PlexOfflineProgressOutboxEntity> =
+        timelineDelegate.getOutboxConflicts(serverMachineId, jellyfinConfig, allowJellyfinUiFallback)
 
-    suspend fun getOutboxBlocked(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
-        timelineDelegate.getOutboxBlocked(serverMachineId)
+    suspend fun getOutboxBlocked(
+        serverMachineId: String? = null,
+        jellyfinConfig: JellyfinConfig? = null,
+        allowJellyfinUiFallback: Boolean = true,
+    ): List<PlexOfflineProgressOutboxEntity> =
+        timelineDelegate.getOutboxBlocked(serverMachineId, jellyfinConfig, allowJellyfinUiFallback)
 
-    suspend fun getOutboxActionable(serverMachineId: String? = null): List<PlexOfflineProgressOutboxEntity> =
-        timelineDelegate.getOutboxActionable(serverMachineId)
+    suspend fun getOutboxActionable(
+        serverMachineId: String? = null,
+        jellyfinConfig: JellyfinConfig? = null,
+        allowJellyfinUiFallback: Boolean = true,
+    ): List<PlexOfflineProgressOutboxEntity> =
+        timelineDelegate.getOutboxActionable(serverMachineId, jellyfinConfig, allowJellyfinUiFallback)
 
     suspend fun resolveOutboxConflictUseLocal(
         entry: PlexOfflineProgressOutboxEntity,
         jellyfinConfig: JellyfinConfig? = null,
-    ): Boolean = timelineDelegate.resolveOutboxConflictUseLocal(entry, jellyfinConfig)
+        allowJellyfinUiFallback: Boolean = true,
+    ): Boolean = timelineDelegate.resolveOutboxConflictUseLocal(entry, jellyfinConfig, allowJellyfinUiFallback)
 
     suspend fun resolveOutboxConflictUseServer(
         entry: PlexOfflineProgressOutboxEntity,
         jellyfinConfig: JellyfinConfig? = null,
-    ): Boolean = timelineDelegate.resolveOutboxConflictUseServer(entry, jellyfinConfig)
+        allowJellyfinUiFallback: Boolean = true,
+    ): Boolean = timelineDelegate.resolveOutboxConflictUseServer(entry, jellyfinConfig, allowJellyfinUiFallback)
 
     suspend fun retryBlockedOutboxEntry(
         entry: PlexOfflineProgressOutboxEntity,
         jellyfinConfig: JellyfinConfig? = null,
-    ): Boolean = timelineDelegate.retryBlockedOutboxEntry(entry, jellyfinConfig)
+        allowJellyfinUiFallback: Boolean = true,
+    ): Boolean = timelineDelegate.retryBlockedOutboxEntry(entry, jellyfinConfig, allowJellyfinUiFallback)
 
     fun bumpHomeRevision() {
         ctx.homeRevision.incrementAndGet()

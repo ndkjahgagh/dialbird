@@ -1383,9 +1383,42 @@ class DialbirdMigrationTest {
                 )
                 db.execSQL(
                     """
+                    INSERT INTO epg_programs_staging (
+                        sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description,
+                        category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey,
+                        catchupId, contentRating, isPreviouslyShown, isPremiere, originalAirDate
+                    ) VALUES ('s23__staging', 'ch181', 1000, 4600, 'Staged Show', '', '', '', 0, 0, '', '', 0, 1, '', '', 0, 0, '')
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO plex_offline_progress_outbox (
+                        profileId, plexUserUuid, serverMachineId, ratingKey, positionMs, durationMs,
+                        markedWatched, updatedAtEpochMs, syncedAtEpochMs, retryCount, lastError
+                    ) VALUES ('default', 'u1', 'srv1', 'item1', 60000, 3600000, 0, 10000, NULL, 1, 'err')
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO dispatcharr_pending_bookings (
+                        requestId, sourceId, channelId, programTitle, rawStartEpochSec, rawEndEpochSec,
+                        paddedStartEpochSec, paddedEndEpochSec, submittedAtEpochMs, status, matchedRecordingId, lastError
+                    ) VALUES ('req-23', 'disp-1', 42, 'Match', 1000, 4600, 900, 5200, 5000, 'CHECKING', NULL, '')
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
                     INSERT INTO recordings (
                         id, channelId, sourceId, channelTitle, groupKey, feedKey, title, startMs, endMs, status, detail
                     ) VALUES ('r23', 'ch1', 's23', 'Ch1', 'News', 'f1', 'News', 1000, 2000, 'Scheduled', '')
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO local_media_editions (
+                        editionId, rootId, workGroupKey, title, cutLabel, year, durationMs,
+                        orderedPartAssetIdsJson, matchConfidence, availabilityStatus, updatedAtEpochMs
+                    ) VALUES ('ed-23', 'root-1', 'wg1', 'Film', '', 2024, 5400000, '[]', 'EXACT', 'AVAILABLE', 1000)
                     """.trimIndent(),
                 )
             }
@@ -1400,10 +1433,27 @@ class DialbirdMigrationTest {
                     assertTrue(c.moveToFirst())
                     assertEquals(0, c.getInt(0))
                 }
+                dbV24.query("SELECT isEndTimeInferred FROM epg_programs_staging WHERE tvgIdLower = 'ch181'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals(0, c.getInt(0))
+                }
+                dbV24.query("SELECT lastAttemptEpochMs, queueRevision FROM plex_offline_progress_outbox WHERE ratingKey = 'item1'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals(0L, c.getLong(0))
+                    assertEquals(0L, c.getLong(1))
+                }
+                dbV24.query("SELECT destinationBindingKey FROM dispatcharr_pending_bookings WHERE requestId = 'req-23'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("", c.getString(0))
+                }
                 dbV24.query("SELECT alarmRevision, appliedAlarmRevision FROM recordings WHERE id = 'r23'").use { c ->
                     assertTrue(c.moveToFirst())
                     assertEquals(0L, c.getLong(0))
                     assertEquals(0L, c.getLong(1))
+                }
+                dbV24.query("SELECT externalIdsJson FROM local_media_editions WHERE editionId = 'ed-23'").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("", c.getString(0))
                 }
             }
         }

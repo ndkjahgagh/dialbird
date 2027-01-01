@@ -329,12 +329,13 @@ extension SettingsView {
                 }
             }
 
-            // S01: Personalization store damage recovery
+            // S01 / C-H8: Per-store personalization damage recovery so an unreadable store can never
+            // be wiped by tapping Keep when the other damaged store still has a recoverable base.
             let pHealth = model.settingsSlice.personalizationHealth
-            let canKeepRecoverable = model.settingsSlice.canKeepRecoverableBase
+            let repairPolicy = Self.personalizationRepairPolicy(health: pHealth)
             if pHealth.hasDamage {
                 Divider().overlay(theme.cardDivider)
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
                     Text(model.loc("settings_personalization_health_title"))
                         .font(DialbirdTheme.font(13, weight: .bold))
                         .foregroundStyle(theme.warning)
@@ -343,30 +344,21 @@ extension SettingsView {
                             .font(DialbirdTheme.font(12))
                             .foregroundStyle(theme.textMuted)
                     }
-                    if !canKeepRecoverable {
-                        Text(model.loc("settings_personalization_no_recoverable_hint"))
-                            .font(DialbirdTheme.font(11))
-                            .foregroundStyle(theme.textSubtle)
+                    if repairPolicy.watchlistDamaged {
+                        personalizationStoreRecoveryRow(
+                            labelKey: "settings_personalization_watchlist_label",
+                            canKeep: repairPolicy.canKeepWatchlist,
+                            isRecoveryTruncated: repairPolicy.watchlistRecoveryTruncated,
+                            isWatchlist: true
+                        )
                     }
-                    HStack(spacing: 8) {
-                        Button(model.loc("settings_personalization_repair_keep_btn")) {
-                            _ = model.repairPersonalizationStore(
-                                watchlist: pHealth.watchlistDamaged,
-                                followed: pHealth.followedDamaged,
-                                keepRecoverableBase: true
-                            )
-                        }
-                        .buttonStyle(.dialbirdPrimary)
-                        .tint(theme.accent)
-                        .disabled(!canKeepRecoverable)
-                        Button(model.loc("settings_personalization_reset_btn"), role: .destructive) {
-                            _ = model.repairPersonalizationStore(
-                                watchlist: pHealth.watchlistDamaged,
-                                followed: pHealth.followedDamaged,
-                                keepRecoverableBase: false
-                            )
-                        }
-                        .buttonStyle(.bordered)
+                    if repairPolicy.followedDamaged {
+                        personalizationStoreRecoveryRow(
+                            labelKey: "settings_personalization_followed_label",
+                            canKeep: repairPolicy.canKeepFollowed,
+                            isRecoveryTruncated: repairPolicy.followedRecoveryTruncated,
+                            isWatchlist: false
+                        )
                     }
                 }
             }
@@ -379,7 +371,7 @@ extension SettingsView {
                     Text(model.loc("settings_outbox_unresolved_title", Int64(outbox.conflictCount), Int64(outbox.blockedCount)))
                         .font(DialbirdTheme.font(13, weight: .bold))
                         .foregroundStyle(theme.warning)
-                    ForEach(Array(outbox.conflicts.prefix(6).enumerated()), id: \.offset) { _, entry in
+                    ForEach(Array(outbox.conflicts.prefix(6)), id: \.stableOutboxRowId) { entry in
                         let providerName = model.loc(Self.outboxProviderKey(for: entry))
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
@@ -409,7 +401,7 @@ extension SettingsView {
                             }
                         }
                     }
-                    ForEach(Array(outbox.blocked.prefix(6).enumerated()), id: \.offset) { _, entry in
+                    ForEach(Array(outbox.blocked.prefix(6)), id: \.stableOutboxRowId) { entry in
                         let providerName = model.loc(Self.outboxProviderKey(for: entry))
                         HStack(spacing: 8) {
                             Text(providerName)
@@ -433,6 +425,44 @@ extension SettingsView {
             }
         }
         .disabled(st.isMutationRestricted)
+    }
+
+    struct PersonalizationRepairPolicy: Equatable, Sendable {
+        let watchlistDamaged: Bool
+        let followedDamaged: Bool
+        let canKeepWatchlist: Bool
+        let canKeepFollowed: Bool
+        let watchlistRecoveryTruncated: Bool
+        let followedRecoveryTruncated: Bool
+        var anyDamagedWithoutRecoverableBase: Bool {
+            (watchlistDamaged && !canKeepWatchlist) || (followedDamaged && !canKeepFollowed)
+        }
+    }
+
+    static func personalizationRepairPolicy(health: PersonalizationHealthState) -> PersonalizationRepairPolicy {
+        PersonalizationRepairPolicy(
+            watchlistDamaged: health.watchlistDamaged,
+            followedDamaged: health.followedDamaged,
+            canKeepWatchlist: health.watchlistDamaged && health.canKeepRecoverableWatchlist,
+            canKeepFollowed: health.followedDamaged && health.canKeepRecoverableFollowed,
+            watchlistRecoveryTruncated: health.watchlistDamaged && health.watchlistRecoveryTruncated,
+            followedRecoveryTruncated: health.followedDamaged && health.followedRecoveryTruncated
+        )
+    }
+
+    @ViewBuilder
+    private func personalizationStoreRecoveryRow(
+        labelKey: String,
+        canKeep: Bool,
+        isRecoveryTruncated: Bool,
+        isWatchlist: Bool
+    ) -> some View {
+        PersonalizationStoreRecoveryRowView(
+            labelKey: labelKey,
+            canKeep: canKeep,
+            isRecoveryTruncated: isRecoveryTruncated,
+            isWatchlist: isWatchlist
+        )
     }
 
     static func outboxProviderKey(for entry: PlexOfflineProgressOutboxEntity) -> String {
@@ -580,5 +610,74 @@ extension SettingsView {
             #endif
         }
         .disabled(st.isMutationRestricted)
+    }
+}
+
+private extension PlexOfflineProgressOutboxEntity {
+    var stableOutboxRowId: String {
+        "\(profileId)|\(plexUserUuid)|\(serverMachineId)|\(ratingKey)"
+    }
+}
+
+/// Per-store personalization recovery control with destructive reset confirmation (S01 / C-H8).
+private struct PersonalizationStoreRecoveryRowView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+
+    let labelKey: String
+    let canKeep: Bool
+    let isRecoveryTruncated: Bool
+    let isWatchlist: Bool
+    @State private var confirmReset = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(model.loc(labelKey))
+                .font(DialbirdTheme.font(12, weight: .semibold))
+                .foregroundStyle(theme.textPrimary)
+            if isRecoveryTruncated {
+                Label(model.loc("settings_personalization_recovery_truncated_warning"), systemImage: "exclamationmark.triangle.fill")
+                    .font(DialbirdTheme.font(11, weight: .semibold))
+                    .foregroundStyle(theme.warning)
+            }
+            if !canKeep {
+                Text(model.loc("settings_personalization_no_recoverable_hint"))
+                    .font(DialbirdTheme.font(11))
+                    .foregroundStyle(theme.textSubtle)
+            }
+            HStack(spacing: 8) {
+                Button(model.loc("settings_personalization_repair_keep_btn")) {
+                    _ = model.repairPersonalizationPerStore(
+                        repairWatchlist: isWatchlist,
+                        keepWatchlistBase: isWatchlist && canKeep,
+                        repairFollowed: !isWatchlist,
+                        keepFollowedBase: !isWatchlist && canKeep
+                    )
+                }
+                .buttonStyle(.dialbirdPrimary)
+                .tint(theme.accent)
+                .disabled(!canKeep)
+                Button(model.loc("settings_personalization_reset_btn"), role: .destructive) {
+                    confirmReset = true
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .alert(
+            model.loc("settings_personalization_reset_confirm_title", model.loc(labelKey)),
+            isPresented: $confirmReset
+        ) {
+            Button(model.loc("settings_personalization_reset_confirm_btn"), role: .destructive) {
+                _ = model.repairPersonalizationPerStore(
+                    repairWatchlist: isWatchlist,
+                    keepWatchlistBase: false,
+                    repairFollowed: !isWatchlist,
+                    keepFollowedBase: false
+                )
+            }
+            Button(model.loc("common_cancel"), role: .cancel) {}
+        } message: {
+            Text(model.loc("settings_personalization_reset_confirm_body", model.loc(labelKey)))
+        }
     }
 }

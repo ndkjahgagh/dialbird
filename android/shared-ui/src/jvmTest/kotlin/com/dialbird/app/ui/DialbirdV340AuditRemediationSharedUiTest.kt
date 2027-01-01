@@ -6,6 +6,7 @@ import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.plex.PlexHomeUser
+import com.dialbird.app.ui.browse.DirectoryFilterKey
 import com.dialbird.app.ui.browse.filterDirectoryChannels
 import com.dialbird.app.ui.settings.formatXtreamMirrorInputs
 import com.dialbird.app.ui.settings.parseXtreamMirrorInputs
@@ -128,7 +129,7 @@ class DialbirdV340AuditRemediationSharedUiTest {
     }
 
     @Test
-    fun filterDirectoryChannels_preDebounceMatchesNormBlobMultiTokenTvgNameAndChannelNumber() {
+    fun directoryWaitsForStoreUnionThenAppliesFavorites() {
         val chSports = ChannelEntity(
             channelId = "ch-sports",
             sourceId = "src-1",
@@ -153,35 +154,15 @@ class DialbirdV340AuditRemediationSharedUiTest {
         )
         val channels = listOf(chSports, chNews)
 
-        // Multi-token pre-debounce query spanning rawGroup + title / normBlob
-        val multiTokenHits = filterDirectoryChannels(
-            baseChannels = channels,
-            query = "uk premier",
-            ftsSearchChannelIds = null,
-            favoriteIds = emptySet(),
-            favoritesOnly = false,
+        val positions = mapOf("ch-sports" to 0, "ch-news" to 1)
+        fun filter(hits: Set<String>?) = filterDirectoryChannels(
+            DirectoryFilterKey(channels, "news", hits, setOf("ch-news"), favoritesOnly = true),
+            positions,
         )
-        assertEquals(listOf("ch-sports"), multiTokenHits.map { it.channelId })
-
-        // Pre-debounce channel number exact match
-        val numberHits = filterDirectoryChannels(
-            baseChannels = channels,
-            query = "402",
-            ftsSearchChannelIds = null,
-            favoriteIds = emptySet(),
-            favoritesOnly = false,
-        )
-        assertEquals(listOf("ch-sports"), numberHits.map { it.channelId })
-
-        // FTS result set intersected with favoritesOnly
-        val ftsFavHits = filterDirectoryChannels(
-            baseChannels = channels,
-            query = "news",
-            ftsSearchChannelIds = setOf("ch-sports", "ch-news"),
-            favoriteIds = setOf("ch-news"),
-            favoritesOnly = true,
-        )
-        assertEquals(listOf("ch-news"), ftsFavHits.map { it.channelId })
+        assertEquals(null, filter(null))
+        val result = checkNotNull(filter(setOf("ch-sports", "ch-news")))
+        assertEquals(listOf("ch-news"), result.channels.map { it.channelId })
+        assertEquals(mapOf("ch-news" to 0), result.positions)
     }
 
     @Test

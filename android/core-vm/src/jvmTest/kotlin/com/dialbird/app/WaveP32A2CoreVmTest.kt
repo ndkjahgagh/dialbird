@@ -9,7 +9,6 @@ import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.LanOnboardingEndpoint
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
-import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.WebSmbSubmission
 import com.dialbird.app.data.db.ChannelEntity
@@ -31,15 +30,6 @@ import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinLibraryView
-import com.dialbird.app.player.BroadcastLoudnessMode
-import com.dialbird.app.player.StreamDiagnosticsSnapshot
-import com.dialbird.app.player.TrackType
-import com.dialbird.app.player.VideoDecoderMode
-import com.dialbird.app.player.api.PlaybackEngine
-import com.dialbird.app.player.api.PlaybackEngineListener
-import com.dialbird.app.player.api.PlayerSlotHandle
-import com.dialbird.app.player.api.PlayerSlotState
-import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
@@ -83,7 +73,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -124,33 +113,6 @@ class WaveP32A2CoreVmTest {
         val flow = MutableStateFlow(initial)
         override val value: MainUiState get() = flow.value
         override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
-
-    private class StubEngine : PlaybackEngine {
-        override val slots: StateFlow<Map<Int, PlayerSlotState>> = MutableStateFlow(emptyMap())
-        override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
-            override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) = Unit
-            override fun play() = Unit
-            override fun pause() = Unit
-            override fun stop() = Unit
-            override fun seekTo(positionMs: Long) = Unit
-            override fun setVolume(volume: Float) = Unit
-            override fun setPlaybackSpeed(speed: Float) = Unit
-            override fun setAudioDelayMs(delayMs: Long) = Unit
-            override fun setLoudnessMode(mode: BroadcastLoudnessMode) = Unit
-            override fun selectTrack(type: TrackType, trackId: String?) = Unit
-            override fun setVideoDecoderOverride(mode: VideoDecoderMode?) = Unit
-            override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
-            override fun currentPositionMs(): Long? = null
-            override fun durationMs(): Long? = null
-        }
-        override fun releaseSlot(slotId: Int) = Unit
-        override fun releaseAll() = Unit
-        override fun setFocusedAudioSlot(slotId: Int) = Unit
-        override fun supportsSoftwareVideoDecoder(): Boolean = false
-        override fun recommendedMaxMultiViewSlots(): Int = 4
-        override fun addListener(listener: PlaybackEngineListener) = Unit
-        override fun removeListener(listener: PlaybackEngineListener) = Unit
     }
 
     private object FakeStrings : Strings {
@@ -199,7 +161,7 @@ class WaveP32A2CoreVmTest {
         jellyfinSecretStore = secrets,
         plexSecretStore = secrets,
         dbProvider = { db },
-        playbackEngine = StubEngine(),
+        playbackEngine = NoOpPlaybackEngine(),
         storePlatform = storePlatform,
         tvHomeHook = noOpTvHomeHook(),
         vodDownloadPlatform = vodDownloadPlatform,

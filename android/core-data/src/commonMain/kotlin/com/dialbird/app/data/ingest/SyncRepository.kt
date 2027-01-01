@@ -73,6 +73,7 @@ enum class SyncStringKey {
     ERR_PLAYLIST_CATALOG_LIMIT,
     ERR_PLAYLIST_PARTIAL,
     ERR_PLAYLIST_SHRANK,
+    ERR_LINEUP_IMPACT,
     ERR_GUIDE_SHRANK,
     ERR_SELECT_DOC_AGAIN,
     PLURAL_INSECURE_LIVE_ENTRIES,
@@ -198,6 +199,13 @@ class SyncRepository(
 
     fun readGuideHealthSnapshot(): Map<String, SourceGuideHealthEntry> =
         effectiveGuideHealthStore.snapshot()
+
+    /** Read only for an explicit single-source retry. Background refreshes must not accept a hold. */
+    fun pendingLineupReview(sourceId: String, displayedError: String? = null): String? {
+        val held = userPrefs.getString("lineup_review_v1_$sourceId") ?: return null
+        if (displayedError != null && held.substringAfter('\n', "") != displayedError) return null
+        return held.substringBefore('\n').takeIf { it.isNotBlank() }
+    }
 
     private fun msg(key: SyncStringKey, fallback: String, vararg args: Any): String =
         messageResolver?.resolveString(key, fallback, *args) ?: fallback
@@ -383,6 +391,7 @@ class SyncRepository(
         onGuideFinished: (String) -> Unit = {},
         onSourceProgress: (sourceId: String, stage: String) -> Unit = { _, _ -> },
         runWalMaintenance: Boolean = true,
+        reviewedLineup: String? = null,
     ): SyncSummary = globalSyncMutex.withLock {
         SyncRequests.run {
             try {
@@ -465,6 +474,7 @@ class SyncRepository(
                         globalDefaultUserAgent,
                         marketPrefs,
                         previousSourceCount = prevSourceCount,
+                        reviewedLineup = reviewedLineup?.takeIf { onlySourceIds?.singleOrNull() == source.id },
                         pruneCandidates = pruneCandidates,
                         onBeforeCatalogReplace = {
                             catalogReplaced = true
@@ -486,12 +496,6 @@ class SyncRepository(
                             // Unchanged / 304 / rawLineupDigest short-circuit: stored rows for this source were not modified.
                             afterCount = prevSourceCount
                             retainedCount = prevSourceCount
-                            if (!pruneCandidates.isNullOrEmpty()) {
-                                val existing = db.channelDao().getByIds(pruneCandidates.toList())
-                                for (ch in existing) {
-                                    if (ch.sourceId == source.id) pruneCandidates.remove(ch.channelId)
-                                }
-                            }
                         } else if (capturedPrevIds != null) {
                             val afterIds = db.channelDao().getChannelIdsForSource(source.id)
                             if (!pruneCandidates.isNullOrEmpty()) afterIds.forEach { pruneCandidates.remove(it) }
@@ -501,12 +505,6 @@ class SyncRepository(
                         } else {
                             afterCount = db.channelDao().countForSource(source.id)
                             retainedCount = 0
-                            if (!pruneCandidates.isNullOrEmpty()) {
-                                val existing = db.channelDao().getByIds(pruneCandidates.toList())
-                                for (ch in existing) {
-                                    if (ch.sourceId == source.id) pruneCandidates.remove(ch.channelId)
-                                }
-                            }
                         }
                         val persistedHealthy = effectiveGuideHealthStore.getLastHealthyChannelCount(source.id)
                         val durableBaseline = maxOf(prevSourceCount, persistedHealthy)
@@ -576,10 +574,15 @@ class SyncRepository(
                             it.enabled && it.id in pendingMetaUpdates && it.includedGroupsJson.isNullOrBlank()
                         }
                     ) {
+                        // Resolve remaining IDs once across all sources. Unchanged providers need no
+                        // per-source reads of saved channels or their encrypted playback metadata.
                         for (batch in pruneCandidates.chunked(450)) {
-                            db.favoriteDao().deleteOrphans(batch)
-                            db.recentChannelDao().deleteOrphans(batch)
-                            db.channelPrefDao().deleteOrphans(batch)
+                            val installed = db.channelDao().installedIdsInBatch(batch)
+                            if (installed.size == batch.size) continue
+                            val missing = batch - installed.toSet()
+                            db.favoriteDao().deleteOrphans(missing)
+                            db.recentChannelDao().deleteOrphans(missing)
+                            db.channelPrefDao().deleteOrphans(missing)
                         }
                     }
                 }
@@ -976,7 +979,11 @@ class SyncRepository(
         )
         val depthNowMs = clockNowMs()
         val depthNowSec = depthNowMs / 1000L
-        if (epgOutcome.committedNewPrograms || prevHealth == null || !prevHealth.depthMetrics.hasAnyMetrics) {
+        val depthStale = prevHealth == null ||
+            !prevHealth.depthMetrics.hasAnyMetrics ||
+            depthNowMs < prevHealth.updatedAtMs ||
+            (depthNowMs - prevHealth.updatedAtMs) >= DEPTH_REFRESH_INTERVAL_MS
+        if (epgOutcome.committedNewPrograms || depthStale) {
             val depthRows = db.epgProgramDao().listLiveDepthRowsForSource(
                 sourceId = source.id,
                 windowStartSec = depthNowSec,
@@ -1192,6 +1199,7 @@ class SyncRepository(
         sourceId: String,
         globalDefaultUserAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         marketPrefs: UserMarketPrefs = UserMarketPrefs(),
+        reviewedLineup: String? = null,
     ): String? = globalSyncMutex.withLock {
         SyncRequests.run {
             val source = db.playlistSourceDao().getById(sourceId)
@@ -1202,7 +1210,7 @@ class SyncRepository(
                 if (e is CancellationException) throw e
                 return@run msg(SyncStringKey.ERR_CREDS_UNAVAILABLE, "Credential storage unavailable. Unlock the device and retry.")
             }
-            val outcome = syncSingleSourceLocked(source, globalDefaultUserAgent, marketPrefs, prefetched = null)
+            val outcome = syncSingleSourceLocked(source, globalDefaultUserAgent, marketPrefs, prefetched = null, reviewedLineup = reviewedLineup)
             if (outcome.playlistError == null) {
                 DialbirdDatabase.runWalMaintenance(db, truncate = true)
             }
@@ -1218,6 +1226,7 @@ class SyncRepository(
         globalDefaultUserAgent: String,
         marketPrefs: UserMarketPrefs,
         prefetched: ByteArray?,
+        reviewedLineup: String? = null,
     ): SingleSourceOutcome {
         val ua = source.userAgent.ifBlank { globalDefaultUserAgent }
         var catalogReplaced = false
@@ -1226,6 +1235,7 @@ class SyncRepository(
             globalDefaultUserAgent,
             marketPrefs,
             prefetchedDispatcharrPlaylist = prefetched,
+            reviewedLineup = reviewedLineup,
             onBeforeCatalogReplace = { catalogReplaced = true },
         )
         if (plRes.playlistError != null) {
@@ -1283,6 +1293,7 @@ class SyncRepository(
     ) = globalSyncMutex.withLock {
         effectiveGuideHealthStore.removeSource(sourceId)
         withContext(platformIoDispatcher) {
+            userPrefs.edit { remove("lineup_review_v1_$sourceId") }
             // The durable marker makes a crash between Room commit and vault removal recoverable.
             secretProvider.markPendingDeletion(sourceId)
             val cancelledBookings = mutableListOf<String>()
@@ -1559,6 +1570,7 @@ class SyncRepository(
         previousSourceCount: Int? = null,
         pruneCandidates: MutableSet<String>? = null,
         prefetchedDispatcharrPlaylist: ByteArray? = null,
+        reviewedLineup: String? = null,
         onBeforeCatalogReplace: suspend () -> Unit = {},
     ): PlaylistSyncInternalResult {
         val secrets = try {
@@ -1576,6 +1588,7 @@ class SyncRepository(
         val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
         val stagingId = "${source.id}__staging"
         var heldReadCount = 0
+        val reviewKey = "lineup_review_v1_${source.id}"
 
         return runCatching {
             val sType = SourceType.fromString(source.sourceType)
@@ -1636,6 +1649,9 @@ class SyncRepository(
                     emptySet()
                 },
                 confirmedReadCount = effectiveGuideHealthStore.snapshot()[source.id]?.heldReadCount ?: 0,
+                impactGuard = PlaylistImpactGuard(
+                    db, source.id, reviewedLineup?.takeIf { it == pendingLineupReview(source.id) },
+                ),
                 onHeld = { heldReadCount = it },
                 protectedIds = protectedIds,
                 source = source,
@@ -1668,9 +1684,12 @@ class SyncRepository(
                 SourceType.M3U_PLAYLIST -> playlistIngest.syncM3u(ingestCtx)
                 SourceType.DISPATCHARR -> playlistIngest.syncDispatcharr(ingestCtx)
                 SourceType.HDHOMERUN -> playlistIngest.syncHdHomeRun(ingestCtx)
-                SourceType.JELLYFIN_LIVE -> playlistIngest.syncJellyfinLive(ingestCtx, fetchJellyfinChannels())
+                SourceType.JELLYFIN_LIVE -> playlistIngest.syncJellyfinLive(
+                    ingestCtx, fetchJellyfinChannels(replacingLineup = resolvedPrevSourceCount > 0),
+                )
             }
             // Preferences and alarm services are external to Room. Never publish an uncommitted remap.
+            if (userPrefs.contains(reviewKey)) userPrefs.edit(commit = true) { remove(reviewKey) }
             val effects = ingestCtx.remapped
             if (effects.mapping.isNotEmpty()) {
                 ChannelIdRemapper.remapPreferences(userPrefs, profileIds, effects.mapping, Clock.System.now().toEpochMilliseconds())
@@ -1751,6 +1770,11 @@ class SyncRepository(
             // Saved only now, so that a backup address tried in the same refresh cannot confirm the short list.
             if (heldReadCount > 0) effectiveGuideHealthStore.recordHeldReadCount(source.id, heldReadCount)
             val safeErr = providerError(exc, secrets)
+            if (exc is LineupReviewRequired) {
+                userPrefs.edit(commit = true) { putString(reviewKey, exc.token + "\n" + safeErr) }
+            } else if (userPrefs.contains(reviewKey)) {
+                userPrefs.edit(commit = true) { remove(reviewKey) }
+            }
             PlaylistSyncInternalResult(updatedSource = source, playlistError = safeErr)
         }
     }
@@ -1832,8 +1856,8 @@ class SyncRepository(
     private fun jellyfinSignInMessage(): String =
         msg(SyncStringKey.ERR_JELLYFIN_SIGN_IN, "Sign in to Jellyfin with a user who can watch live TV.")
 
-    private suspend fun fetchJellyfinChannels(): List<MappedChannelCandidate> =
-        jellyfinClient.fetchLiveChannelsAsync(requireJellyfinConfig())
+    private suspend fun fetchJellyfinChannels(replacingLineup: Boolean = false): List<MappedChannelCandidate> =
+        jellyfinClient.fetchLiveChannelsAsync(requireJellyfinConfig(), replacingLineup = replacingLineup)
 
     private suspend fun syncJellyfinGuideLocked(
         source: PlaylistSourceEntity,
@@ -2056,6 +2080,7 @@ class SyncRepository(
                                             reason = coverageDecision.reason,
                                             candidateStationDigest = incomingMetrics.stationDigest,
                                             candidateStationIds = incomingMetrics.stationIds,
+                                            candidateStationSketch = incomingMetrics.stationSketch,
                                             nowMs = nowEpochMs,
                                         )
                                         ExtraEpgResult(
@@ -2068,7 +2093,13 @@ class SyncRepository(
                                             ),
                                         )
                                     } else if (stats.programsKept > 0) {
-                                        anyPublished = db.commitStagedGuide(stagingId, src.id, unchanged, winStart) {
+                                        val extraNarrowIds = EpgSyncCoordinator.collectNarrowChangedTvgIds(
+                                            db = db,
+                                            stagingSourceId = stagingId,
+                                            existingCount = existingCount,
+                                            unchangedCount = unchanged.values.sumOf { it.count },
+                                        )
+                                        val extraCommitted = db.commitStagedGuide(stagingId, src.id, unchanged, winStart) {
                                             if (existingCount > 0) {
                                                 db.epgProgramDao().commitStagingProgramsPreservingUnrefreshed(
                                                     stagingSourceId = stagingId,
@@ -2083,7 +2114,9 @@ class SyncRepository(
                                             } else {
                                                 db.epgProgramDao().commitStagingPrograms(stagingId, src.id)
                                             }
-                                        } || anyPublished
+                                        }
+                                        if (extraCommitted) EpgSyncCoordinator.emitGuideTvgIdsChanged(extraNarrowIds)
+                                        anyPublished = extraCommitted || anyPublished
                                         effectiveGuideHealthStore.recordFeedBaselineAccepted(
                                             sourceId = extraHealthKey,
                                             sourceName = src.name,
@@ -2094,7 +2127,6 @@ class SyncRepository(
                                             fingerprint = incomingMetrics.fingerprint,
                                             mappingSignature = extraMappingSignature,
                                             windowHours = futureHours,
-                                            stationDigest = incomingMetrics.stationDigest,
                                             nowMs = nowEpochMs,
                                         )
                                         val extraDepthRows = db.epgProgramDao().listLiveDepthRowsForSource(
@@ -2295,6 +2327,12 @@ class SyncRepository(
     }
 
     private fun providerError(error: Throwable, secrets: SourceSecrets): String = when (error) {
+        is LineupReviewRequired -> with(error.impact) {
+            msg(SyncStringKey.ERR_LINEUP_IMPACT,
+                "Kept your lineup. Missing favorites $favorites, recordings $recordings, sports channels $sports, " +
+                    "followed teams $teams, guide IDs $guide. Sync this source again to accept.",
+                favorites, recordings, sports, teams, guide)
+        }
         is EpgSyncCoordinator.GuideFeedHeldErrorException -> error.message.orEmpty().ifBlank {
             msg(
                 SyncStringKey.ERR_GUIDE_SHRANK,
@@ -2356,12 +2394,21 @@ class SyncRepository(
         const val CHANNEL_KEY_FORMULA_VERSION = "3.8.1-a8"
         /** A guide wanted for at most this many ids is kept for a week, so its size stays bounded. */
         internal const val MAX_WEEK_GUIDE_IDS = 750
+        private const val DEPTH_REFRESH_INTERVAL_MS = 15L * 60_000L
         private val WHITESPACE_RE = Regex("""\s+""")
         private val extraEpgScopesFallback = SynchronizedHashMap<String, String>()
         val globalSyncMutex = Mutex()
         // All publications, including WorkManager, run under globalSyncMutex in the app process.
         private val guidePublications = MutableStateFlow(0L)
         val epgRevision = guidePublications.asStateFlow()
+
+        /** Hot stream of changed `tvgIdLower` sets emitted on guide commits (empty set = full refresh, Sec 8). */
+        val guideTvgIdsInvalidations = EpgSyncCoordinator.guideTvgIdsInvalidations
+
+        /** Registers the narrow guide-invalidation callback invoked after guide commits (Sec 8). */
+        fun setGuideTvgIdsChangedListener(listener: ((Set<String>) -> Unit)?) {
+            EpgSyncCoordinator.setGuideTvgIdsChangedListener(listener)
+        }
 
         /** Call under globalSyncMutex after changing guide availability outside a normal publication. */
         fun invalidateGuideProjection() {

@@ -18,8 +18,6 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
-import com.dialbird.app.data.mapping.SmartChannelMapper
-import com.dialbird.app.sports.ChannelDirectoryPolicy
 import com.dialbird.app.ui.LocalCastChannel
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.requestFocusSafely
@@ -32,7 +30,6 @@ internal fun browsePreviewBudget(fontScale: Float): Dp =
 
 internal val BrowseDialogRowShape = RoundedCornerShape(8.dp)
 internal val BrowseSwitchRingShape = RoundedCornerShape(18.dp)
-private val DIRECTORY_TOKEN_SPLIT_RE = Regex("[\\s_./:-]+")
 
 /**
  * Tracks an in-flight reorder mutation until the ordered key list actually reflects the new index,
@@ -123,10 +120,15 @@ internal fun BrowseChannelContextMenuHost(
         }),
         backupCandidates = if (restricted) emptyList() else state.allEnabledChannels,
         backupSources = if (restricted) emptyList() else state.sources,
+        backupPrefs = state.channelPrefs,
+        lookupBackup = remember(viewModel) { viewModel::lookupEnabledChannelById },
         grouping = state.channelGrouping,
         onEditGrouping = if (restricted || state.channelGroupingProfileId != state.activeProfile.id) null
             else ({ edit -> viewModel.editChannelGrouping(state.activeProfile.id, edit) }),
         onSetBackupChannelId = if (restricted) null else ({ backupId -> viewModel.setChannelBackupChannelId(channel.channelId, backupId) }),
+        onSetBackupSlot = if (restricted) null else ({ index, backupId ->
+            viewModel.catalog.setChannelBackupSlot(channel.channelId, index, backupId)
+        }),
         onCastChannel = if (state.allowsHandoff(channel.sourceId) && !state.isTvDevice && state.cast.isSupported && castChannel != null) ({
             castChannel(channel)
         }) else null,
@@ -170,105 +172,11 @@ internal class DirectoryFilterKey(
     val ftsSearchChannelIds: Set<String>?,
     val favoriteIds: Set<String>,
     val favoritesOnly: Boolean,
-    val channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
     val unhealthyChannelIds: Set<String> = emptySet(),
     val showUnhealthyFeeds: Boolean = true,
-) {
-    override fun equals(other: Any?): Boolean =
-        other is DirectoryFilterKey &&
-            baseChannels === other.baseChannels &&
-            query == other.query &&
-            ftsSearchChannelIds == other.ftsSearchChannelIds &&
-            favoriteIds == other.favoriteIds &&
-            favoritesOnly == other.favoritesOnly &&
-            channelPrefs === other.channelPrefs &&
-            unhealthyChannelIds == other.unhealthyChannelIds &&
-            showUnhealthyFeeds == other.showUnhealthyFeeds
-
-    override fun hashCode(): Int {
-        var result = System.identityHashCode(baseChannels)
-        result = 31 * result + query.hashCode()
-        result = 31 * result + (ftsSearchChannelIds?.hashCode() ?: 0)
-        result = 31 * result + favoriteIds.hashCode()
-        result = 31 * result + favoritesOnly.hashCode()
-        result = 31 * result + System.identityHashCode(channelPrefs)
-        result = 31 * result + unhealthyChannelIds.hashCode()
-        result = 31 * result + showUnhealthyFeeds.hashCode()
-        return result
-    }
-}
+)
 
 internal fun effectiveChannelGroup(
     channel: ChannelEntity,
     channelPrefs: Map<String, ChannelPrefEntity>,
 ): String = channelPrefs[channel.channelId]?.customGroup?.trim()?.takeIf { it.isNotEmpty() } ?: channel.bucket
-
-internal fun filterDirectoryChannels(
-    baseChannels: List<ChannelEntity>,
-    query: String,
-    ftsSearchChannelIds: Set<String>?,
-    favoriteIds: Set<String>,
-    favoritesOnly: Boolean,
-    channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
-    unhealthyChannelIds: Set<String> = emptySet(),
-    showUnhealthyFeeds: Boolean = true,
-): List<ChannelEntity> {
-    val q = query.trim()
-    val hideUnhealthy = !showUnhealthyFeeds && unhealthyChannelIds.isNotEmpty()
-    return when {
-        q.isNotEmpty() && ftsSearchChannelIds != null -> {
-            baseChannels.filter { ch ->
-                if (hideUnhealthy && ch.channelId in unhealthyChannelIds) return@filter false
-                if (favoritesOnly && ch.channelId !in favoriteIds) return@filter false
-                if (ch.channelId in ftsSearchChannelIds) return@filter true
-                val pref = channelPrefs[ch.channelId] ?: return@filter false
-                pref.customTitle?.contains(q, ignoreCase = true) == true ||
-                    pref.customGroup?.contains(q, ignoreCase = true) == true
-            }
-        }
-        q.isNotEmpty() -> {
-            val rawTokens = q.split(DIRECTORY_TOKEN_SPLIT_RE).map { it.trim() }.filter { it.isNotEmpty() }
-            val normTokens = rawTokens.map {
-                SmartChannelMapper.normalizeProviderText(it).uppercase()
-            }
-            baseChannels.filter { ch ->
-                if (hideUnhealthy && ch.channelId in unhealthyChannelIds) return@filter false
-                if (favoritesOnly && ch.channelId !in favoriteIds) return@filter false
-                if (ch.channelNumber?.toString() == q) return@filter true
-                val pref = channelPrefs[ch.channelId]
-                val customTitle = pref?.customTitle.orEmpty()
-                val customGroup = pref?.customGroup.orEmpty()
-                rawTokens.indices.all { idx ->
-                    val rawTok = rawTokens[idx]
-                    val normTok = normTokens.getOrElse(idx) { "" }
-                    ch.title.contains(rawTok, ignoreCase = true) ||
-                        customTitle.contains(rawTok, ignoreCase = true) ||
-                        ch.tvgName.contains(rawTok, ignoreCase = true) ||
-                        ch.callSign.contains(rawTok, ignoreCase = true) ||
-                        ch.network.contains(rawTok, ignoreCase = true) ||
-                        ch.bucket.contains(rawTok, ignoreCase = true) ||
-                        customGroup.contains(rawTok, ignoreCase = true) ||
-                        ch.rawGroup.contains(rawTok, ignoreCase = true) ||
-                        ch.channelNumber?.toString()?.contains(rawTok, ignoreCase = true) == true ||
-                        (normTok.isNotEmpty() && ch.normBlob.ifEmpty { ch.paddedBlob }.contains(normTok, ignoreCase = true))
-                }
-            }
-        }
-        else -> {
-            if (!hideUnhealthy) {
-                ChannelDirectoryPolicy.filterChannels(
-                    channels = baseChannels,
-                    query = query,
-                    favoriteIds = favoriteIds,
-                    favoritesOnly = favoritesOnly,
-                )
-            } else if (!favoritesOnly) {
-                baseChannels.filterNot { it.channelId in unhealthyChannelIds }
-            } else {
-                baseChannels.filter { ch ->
-                    ch.channelId !in unhealthyChannelIds && ch.channelId in favoriteIds
-                }
-            }
-        }
-    }
-}

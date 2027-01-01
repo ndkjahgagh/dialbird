@@ -44,7 +44,6 @@ import com.dialbird.app.player.PlaybackRouteTier
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.OfflineSidecarCodec
 import com.dialbird.app.vod.VodCatalogItem
-import com.dialbird.app.vod.VodDownloadManager
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
@@ -1749,6 +1748,8 @@ internal class SinglePlaybackMediaPipelines(
                             resumePlayback = resumePlayback ?: !(handoff?.paused == true),
                             castPartFailure = null,
                             allowPartSpanRetry = false,
+                            allowAlternateOfflineDownloadId = allowAlternateOfflineDownloadId,
+                            acceptedOfflineAlternate = acceptedOfflineAlternate,
                         )
                     } else {
                         reportPlanningFailure(item.ratingKey, store.str(VmStringKey.PLEX_ERR_PLAYBACK_FAILED))
@@ -2032,12 +2033,19 @@ internal class SinglePlaybackMediaPipelines(
         }
         val offlineSubWarning = if (target.plan.isOffline) {
             val activeDlId = playback.activePlexOfflineDownloadId
-            val matchingDl = store.uiStateHolder.value.vodDownloads.firstOrNull { dl ->
+            val candidates = store.uiStateHolder.value.vodDownloads.ifEmpty {
+                store.catalogProjection.rawVodDownloads
+            }
+            val matchingDl = candidates.firstOrNull { dl ->
+                val rebased = store.vodDownloadController.rebaseDownloadForCurrentDir(dl)
                 (activeDlId != null && dl.downloadId == activeDlId) ||
                     (dl.sourceId == "plex" && dl.itemId == target.item.ratingKey &&
-                        (dl.localPath == target.plan.primaryUrl || localPathToFileUri(dl.localPath) == req.url))
+                        (dl.localPath == target.plan.primaryUrl ||
+                            rebased.localPath == target.plan.primaryUrl ||
+                            localPathToFileUri(dl.localPath) == req.url ||
+                            localPathToFileUri(rebased.localPath) == req.url))
             }
-            matchingDl?.let { VodDownloadManager.missingMandatorySubtitleWarning(it) }.orEmpty()
+            matchingDl?.let { store.vodDownloadController.missingMandatorySubtitleWarning(it) }.orEmpty()
         } else {
             ""
         }
@@ -2247,7 +2255,7 @@ internal class SinglePlaybackMediaPipelines(
             emptyList()
         }
         // P04: Surface missing mandatory (forced or selected) external subtitle diagnostics when opened offline.
-        val unavailableSubtitleNote = VodDownloadManager.missingMandatorySubtitleWarning(effectiveDownload).orEmpty()
+        val unavailableSubtitleNote = store.vodDownloadController.missingMandatorySubtitleWarning(effectiveDownload).orEmpty()
         if (unavailableSubtitleNote.isNotBlank()) {
             store.showToast(unavailableSubtitleNote)
         }
@@ -2533,9 +2541,15 @@ fun localPathToFileUri(rawPath: String): String {
                     pathPart = pathPart.substring(1)
                 }
             } else if (pathPart.startsWith("file:/", ignoreCase = true)) {
+                val hasIllegalUriChar = pathPart.any { ch ->
+                    ch.code <= 0x20 || ch.code >= 0x7F || ch == '#' || ch == '?' || ch == '\\' || ch == '[' || ch == ']'
+                }
                 pathPart = pathPart.substring(5)
                 if (pathPart.length >= 3 && pathPart[0] == '/' && pathPart[1].isLetter() && pathPart[2] == ':') {
                     pathPart = pathPart.substring(1)
+                }
+                if (!hasIllegalUriChar) {
+                    return if (pathPart.startsWith("/")) "file://$pathPart" else "file:///$pathPart"
                 }
             }
             val normalized = pathPart.replace('\\', '/')

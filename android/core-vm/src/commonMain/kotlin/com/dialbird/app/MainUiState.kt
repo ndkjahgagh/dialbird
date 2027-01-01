@@ -243,6 +243,8 @@ data class PersonalizationHealthState(
     val message: String = "",
     val canKeepRecoverableWatchlist: Boolean = watchlistDamaged && watchlistRecoverableCount > 0,
     val canKeepRecoverableFollowed: Boolean = followedDamaged && followedRecoverableCount > 0,
+    val watchlistRecoveryTruncated: Boolean = false,
+    val followedRecoveryTruncated: Boolean = false,
 ) {
     val hasDamage: Boolean get() = watchlistDamaged || followedDamaged
     val canKeepRecoverableBase: Boolean get() = canKeepRecoverableWatchlist || canKeepRecoverableFollowed
@@ -605,6 +607,8 @@ data class LanSetupUiState(
     val certificateFingerprint: String = "",
     val isCloneShareMode: Boolean = false,
     val cloneIncludesCredentials: Boolean = false,
+    /** isActive is the pairing dialog. A paired phone keeps only this flag, never its PIN. */
+    val isCompanionMode: Boolean = false,
 )
 
 data class SmbDvrUiState(

@@ -632,7 +632,9 @@ class WindowsSavedRecordingPlayer(
         currentPartIdx = partIndex
         pendingSeekMs = startPosMs.takeIf { it > 0L }
         wantPlay = autoPlay
-        _state.update { it.copy(playWhenReady = autoPlay) }
+        _state.update {
+            it.copy(playWhenReady = autoPlay, durationMs = 0L, hasError = false, isEnded = false)
+        }
         openJob = scope.launch {
             // Wait for any cancelled prior openPart to unwind so rapid seeks/appends never overlap slot.open().
             previousOpenJob?.join()
@@ -644,10 +646,20 @@ class WindowsSavedRecordingPlayer(
                 return@launch
             }
             val resolved = resolveUriForMpv(rawUri, mySeq)
-            if (!isActive || released.get() || openSeq != mySeq || resolved.url.isBlank()) {
+            if (!isActive || released.get() || openSeq != mySeq) {
                 if (released.get()) {
                     closeSmbProxy()
                     engine.shutdown()
+                }
+                return@launch
+            }
+            if (resolved.url.isBlank()) {
+                synchronized(jobLock) {
+                    if (isActive && !released.get() && openSeq == mySeq) {
+                        partEnded = true
+                        wantPlay = false
+                        _state.update { it.copy(isPlaying = false, playWhenReady = false, isBuffering = false, hasError = true) }
+                    }
                 }
                 return@launch
             }

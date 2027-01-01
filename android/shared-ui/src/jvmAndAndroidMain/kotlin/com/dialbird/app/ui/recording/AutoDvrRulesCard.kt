@@ -710,7 +710,7 @@ internal fun AddAutoDvrRuleDialog(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        DvrPaddingPolicy.PRE_OPTIONS_MIN.forEach { mins ->
+                        DvrPaddingPolicy.preChoices(initialRule?.prePaddingMinutes ?: defaultPrePad).forEach { mins ->
                             val lbl = stringResource(Res.string.common_minutes_label, mins)
                             DialbirdActionPill(
                                 label = lbl,
@@ -730,7 +730,7 @@ internal fun AddAutoDvrRuleDialog(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        DvrPaddingPolicy.POST_OPTIONS_MIN.forEach { mins ->
+                        DvrPaddingPolicy.postChoices(initialRule?.postPaddingMinutes ?: defaultPostPad).forEach { mins ->
                             val lbl = stringResource(Res.string.common_minutes_plus_label, mins)
                             DialbirdActionPill(
                                 label = lbl,

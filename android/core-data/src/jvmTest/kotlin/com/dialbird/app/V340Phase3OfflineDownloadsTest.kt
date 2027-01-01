@@ -654,7 +654,15 @@ class V340Phase3OfflineDownloadsTest {
             assertNotNull(db.vodDownloadDao().getById(ep2.downloadId))
 
             // Mark outbox row synced -> auto-prune deletes Ep 2 file and DB row cleanly, leaves Ep 3!
-            db.plexOfflineProgressOutboxDao().markSyncedIfRevisionMatches("default", "u-admin", "mach-smart", "511", 1_000L, 2_000L)
+            db.plexOfflineProgressOutboxDao().markSyncedIfRevisionMatches(
+                profileId = "default",
+                plexUserUuid = "u-admin",
+                serverMachineId = "mach-smart",
+                ratingKey = "511",
+                expectedUpdatedAtEpochMs = 1_000L,
+                expectedQueueRevision = 0L,
+                syncedAtEpochMs = 2_000L,
+            )
             assertEquals(1, fullMgr.pruneWatchedAndSynced(profileId = "default", watchedRatingKeys = setOf("511")))
             assertFalse(File(ep2.localPath).exists())
             assertNull(db.vodDownloadDao().getById(ep2.downloadId))

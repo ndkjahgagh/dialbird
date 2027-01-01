@@ -61,6 +61,7 @@ internal class StoreNavigationCoordinator(
         }
         store.storePlatform.savedStateSetString(DialbirdStoreKeys.KEY_NAV_SECTION, effectiveSection.name)
         val prev = store.uiStateHolder.value.activeSection
+        // Setup, cloning and an unclaimed QR code end here. Only a paired phone may outlive Settings.
         if (effectiveSection != NavSection.SETTINGS && store.uiStateHolder.value.lanSetup.isActive) {
             store.lan.stopLanOnboarding()
         }

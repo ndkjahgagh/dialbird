@@ -246,6 +246,7 @@ Version needs section '.gnu.version_r':
         self.assertIn("libc6 (>= 2.34)", deps)
         self.assertIn("libstdc++6 (>= 12)", deps)
         rpm = closure.rpm_requires_list("x86_64", versions)
+        self.assertEqual(rpm, closure.rpm_requires_value("x86_64", versions).split(","))
         self.assertIn("libc.so.6(GLIBC_2.34)(64bit)", rpm)
         self.assertIn("libstdc++.so.6(GLIBCXX_3.4.30)(64bit)", rpm)
 

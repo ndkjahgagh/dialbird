@@ -339,9 +339,9 @@ def rpm_requires_list(arch=None, versions=None) -> list[str]:
     return sorted(requires) + sorted(ADDITIONAL_RPM_PACKAGES)
 
 
-def rpm_requires_value(arch=None) -> str:
+def rpm_requires_value(arch=None, versions=None) -> str:
     # No spaces, for the same jpackage @argfile reason as deb_depends_value().
-    return ",".join(rpm_requires_list(arch))
+    return ",".join(rpm_requires_list(arch, versions))
 
 
 def _rpm_query(rpm_path: Path, query_format: str) -> str:
@@ -520,7 +520,7 @@ def main():
             if args.payload is not None and not args.payload.is_dir():
                 raise ValueError(f"Payload directory not found: {args.payload}")
             versions = required_abi_versions(args.payload) if args.payload is not None else {}
-            print(",".join(rpm_requires_list(versions=versions)))
+            print(rpm_requires_value(versions=versions))
         elif args.normalize_deb is not None:
             normalize_deb_dependencies(args.normalize_deb)
         elif args.normalize_rpm is not None:

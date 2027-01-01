@@ -403,6 +403,7 @@ class Wave2DRemediationTest {
                 assertEquals(null, store.uiStateHolder.value.activeReminderBanner)
                 assertEquals(null, alarms.handler)
                 assertFalse(before(due))
+                db.reminderDao().upsert(due)
                 store.uiStateHolder.update { it.copy(reminders = listOf(due)) }
                 store.setEnabledAppModules(enabled)
                 assertNotNull(alarms.handler)

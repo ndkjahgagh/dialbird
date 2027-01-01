@@ -401,6 +401,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             val trimmedPath = effectiveParsed.encodedPath
                 .trimEnd('/')
                 .let { if (it == "/") "" else it }
+                .lowercase()
             val normAccount = accountIdentity.trim().lowercase()
             val normProfile = profileId.trim()
                 .ifEmpty { normalizedInput?.profileFromPath.orEmpty().trim() }
@@ -941,7 +942,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
 
     /** Evicts cached Dispatcharr JWT logins associated with [baseUrl] (e.g. on source edit/delete). */
     fun evictCachedLogins(baseUrl: String) {
-        val normalizedBase = baseUrl.trim().trimEnd('/').lowercase()
+        val normalizedBase = normalizeLoginBaseKey(baseUrl)
         if (normalizedBase.isEmpty()) return
         kotlinx.atomicfu.locks.synchronized(loginCacheLock) {
             for ((key, entry) in logins.entriesSnapshot()) {
@@ -950,6 +951,30 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
                 }
             }
         }
+    }
+
+    private fun normalizeLoginBaseKey(baseUrl: String): String {
+        val trimmed = baseUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        val candidate = if (SCHEME_PREFIX_RE.containsMatchIn(trimmed)) trimmed else "http://$trimmed"
+        val rawParsed = candidate.toParsedHttpUrlOrNull()
+            ?: return trimmed.trimEnd('/').lowercase()
+        val stripped = ParsedHttpUrl.Builder()
+            .scheme(rawParsed.scheme)
+            .host(rawParsed.host)
+            .port(rawParsed.port)
+            .apply {
+                for (seg in rawParsed.pathSegments) {
+                    if (seg.isNotEmpty()) addPathSegment(seg)
+                }
+            }
+            .build()
+        val normalized = DispatcharrUrls.normalizeBaseUrl(stripped.toString())
+        val effective = normalized?.baseUrl?.toParsedHttpUrlOrNull() ?: stripped
+        val path = effective.encodedPath.trimEnd('/').let { if (it == "/") "" else it }.lowercase()
+        val defaultPort = if (effective.scheme.equals("https", ignoreCase = true)) 443 else 80
+        val portSuffix = if (effective.port == defaultPort) "" else ":${effective.port}"
+        return "${effective.scheme.lowercase()}://${effective.host.lowercase()}$portSuffix$path"
     }
 
     private fun loginCacheKey(normalizedBase: String, username: String, password: String): String {
@@ -973,7 +998,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
     ): Pair<String, Boolean> {
         val username = secrets.dispatcharrApiUsername.trim()
         val password = secrets.dispatcharrApiPassword.trim()
-        val normalizedBase = cfg.baseUrl.trim().trimEnd('/').lowercase()
+        val normalizedBase = normalizeLoginBaseKey(cfg.baseUrl)
         val cacheKey = loginCacheKey(normalizedBase, username, password)
         val nowMs = platformElapsedRealtimeMs()
         val login = kotlinx.atomicfu.locks.synchronized(loginCacheLock) {

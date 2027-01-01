@@ -180,11 +180,7 @@ internal class AndroidMpvLifecycleDelegate(
         sessionAdapter.release(session, sessionPlayer, holder.slotId)
     }
 
-    fun disposeHolder(holder: AndroidMpvSlotHolder) {
-        if (holder.released) return
-        holder.released = true
-        seekAndRangeTracker.remove(holder)
-        holder.stoppingIntentionally = true
+    private fun cancelHolderJobs(holder: AndroidMpvSlotHolder) {
         holder.openJob?.cancel()
         holder.openJob = null
         holder.swFallbackJob?.cancel()
@@ -193,6 +189,13 @@ internal class AndroidMpvLifecycleDelegate(
         holder.telemetryJob = null
         holder.audioRoutingUpdateJob?.cancel()
         holder.audioRoutingUpdateJob = null
+    }
+
+    private fun prepareRetirement(holder: AndroidMpvSlotHolder): MpvDohRouter.Session? {
+        holder.released = true
+        seekAndRangeTracker.remove(holder)
+        holder.stoppingIntentionally = true
+        cancelHolderJobs(holder)
         // M191: Register ViewerTransport drain BEFORE releasing StreamCapacity lease so Media3 awaits mpv teardown.
         holder.providerDrain.begin()
         StreamCapacity.device.release(holder)
@@ -204,6 +207,12 @@ internal class AndroidMpvLifecycleDelegate(
             revokeSmbLoopbackRoute(proxyUrl)
         }
         releaseHolderMediaSession(holder)
+        return routedSession
+    }
+
+    fun disposeHolder(holder: AndroidMpvSlotHolder) {
+        if (holder.released) return
+        val routedSession = prepareRetirement(holder)
         val eventObs = holder.eventObserver
         holder.eventObserver = null
         val logObs = holder.logObserver
@@ -233,27 +242,7 @@ internal class AndroidMpvLifecycleDelegate(
 
     fun retireHolderForReuse(holder: AndroidMpvSlotHolder) {
         if (holder.released) return
-        holder.released = true
-        seekAndRangeTracker.remove(holder)
-        holder.stoppingIntentionally = true
-        holder.openJob?.cancel()
-        holder.openJob = null
-        holder.swFallbackJob?.cancel()
-        holder.swFallbackJob = null
-        holder.telemetryJob?.cancel()
-        holder.telemetryJob = null
-        holder.audioRoutingUpdateJob?.cancel()
-        holder.audioRoutingUpdateJob = null
-        holder.providerDrain.begin()
-        StreamCapacity.device.release(holder)
-        val routedSession = releaseDohSession(holder)
-        holder.pendingSmbFallbackRequest = null
-        holder.pendingSmbFallbackConfig = null
-        holder.activeSmbProxyUrl?.let { proxyUrl ->
-            holder.activeSmbProxyUrl = null
-            revokeSmbLoopbackRoute(proxyUrl)
-        }
-        releaseHolderMediaSession(holder)
+        val routedSession = prepareRetirement(holder)
         val eventObs = holder.eventObserver
         holder.eventObserver = null
         val logObs = holder.logObserver
@@ -316,14 +305,7 @@ internal class AndroidMpvLifecycleDelegate(
         message: String,
         retryable: Boolean = false,
     ) {
-        holder.openJob?.cancel()
-        holder.openJob = null
-        holder.swFallbackJob?.cancel()
-        holder.swFallbackJob = null
-        holder.telemetryJob?.cancel()
-        holder.telemetryJob = null
-        holder.audioRoutingUpdateJob?.cancel()
-        holder.audioRoutingUpdateJob = null
+        cancelHolderJobs(holder)
         audioDelegate.clearTransientPause(holder.slotId)
         StreamCapacity.device.release(holder)
         releaseDohSession(holder)
@@ -365,14 +347,7 @@ internal class AndroidMpvLifecycleDelegate(
             seekAndRangeTracker.clearPendingAndRange(holder)
             holder.stoppingIntentionally = true
             holder.desiredPlayWhenReady = false
-            holder.openJob?.cancel()
-            holder.openJob = null
-            holder.swFallbackJob?.cancel()
-            holder.swFallbackJob = null
-            holder.telemetryJob?.cancel()
-            holder.telemetryJob = null
-            holder.audioRoutingUpdateJob?.cancel()
-            holder.audioRoutingUpdateJob = null
+            cancelHolderJobs(holder)
             audioDelegate.clearTransientPause(slotId)
             holder.providerDrain.begin()
             StreamCapacity.device.release(holder)

@@ -100,6 +100,8 @@ class P03JellyfinOutboxRegressionTest {
             assertEquals(2, explicitMoved)
             assertEquals("S", dao.getByKey("p", "u", targetS, "v22")?.providerServerId)
             assertEquals("S", dao.getByKey("p", "u", targetS, "pinned")?.providerServerId)
+            assertEquals(1L, dao.getByKey("p", "u", targetS, "v22")?.queueRevision)
+            assertEquals(1L, dao.getByKey("p", "u", targetS, "pinned")?.queueRevision)
             assertNull(dao.getByKey("p", "u", legacy, "v22"))
             assertNull(dao.getByKey("p", "u", legacy, "pinned"))
         } finally {
@@ -191,6 +193,53 @@ class P03JellyfinOutboxRegressionTest {
             assertEquals(4L, newerCurrent.queueRevision)
             assertNull(dao.getByKey("p", "u", legacy, "newer"))
         } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun p03_caseChangedUserMigratesSameTimestampWatchedWinsAndBlankCanonicalPinRefusedOnFlush() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        val requestUrls = mutableListOf<String>()
+        val okClient = OkHttpClient.Builder().addInterceptor { chain ->
+            requestUrls += chain.request().url.toString()
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body("{}".toResponseBody()).build()
+        }.build()
+        val jf = JellyfinClient(IptvHttpClient(okClient))
+        try {
+            val dao = db.plexOfflineProgressOutboxDao()
+            val target = PlexOfflineOutboxSyncer.jellyfinServerId(url, "S")
+
+            // Case-changed Jellyfin user ID ("USER-1" stored, "user-1" requested) + equal-ts markedWatched upgrade.
+            dao.upsert(legacyRow("watch-eq", updatedAtMs = 40_000L, positionMs = 4_900_000L).copy(plexUserUuid = "USER-1", providerServerId = "S", markedWatched = true))
+            dao.upsert(legacyRow("watch-eq", updatedAtMs = 40_000L, positionMs = 300_000L).copy(plexUserUuid = "USER-1", serverMachineId = target, providerServerId = "S", markedWatched = false))
+            assertEquals(1, PlexOfflineOutboxSyncer.migrateJellyfinOutboxScope(db, url, "S", "user-1"))
+            val upgraded = assertNotNull(dao.getByKey("p", "USER-1", target, "watch-eq"))
+            assertTrue(upgraded.markedWatched)
+            assertEquals(4_900_000L, upgraded.positionMs)
+            assertNull(dao.getByKey("p", "USER-1", legacy, "watch-eq"))
+
+            // Unpinned row sitting directly under canonical jellyfin:id: scope must NOT flush with active token.
+            dao.upsert(
+                PlexOfflineProgressOutboxEntity(
+                    profileId = "p",
+                    plexUserUuid = "user-1",
+                    serverMachineId = target,
+                    ratingKey = "unpinned-canonical",
+                    positionMs = 120_000L,
+                    durationMs = 1_000_000L,
+                    updatedAtEpochMs = 50_000L,
+                    providerServerId = "",
+                ),
+            )
+            val cfg = JellyfinConfig(enabled = true, serverUrl = url, serverId = "S", userId = "user-1", accessToken = "tok", deviceId = "d")
+            dao.deleteByKey("p", "USER-1", target, "watch-eq")
+            assertEquals(0, PlexOfflineOutboxSyncer.flushJellyfin(db, { jf }, cfg, "Test TV", { 60_000L }))
+            assertTrue(requestUrls.isEmpty())
+            assertNull(dao.getByKey("p", "user-1", target, "unpinned-canonical")?.syncedAtEpochMs)
+        } finally {
+            okClient.closeForTest()
             db.close()
         }
     }

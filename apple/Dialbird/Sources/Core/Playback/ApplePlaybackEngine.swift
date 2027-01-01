@@ -521,6 +521,13 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         telemetryLock.unlock()
     }
 
+    func tuneTimingBreakdown(slotId: Int32 = 0) -> TuneTimingBreakdown? {
+        handlesLock.lock()
+        let handle = handles[slotId]
+        handlesLock.unlock()
+        return handle?.tuneTimingBreakdown()
+    }
+
     func recordSlotHttpError(slotId: Int32, statusCode: Int32?) {
         telemetryLock.lock()
         if let statusCode {
@@ -733,121 +740,6 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
     }
 }
 
-/// Generation- and sequence-scoped tracker separating backend-confirmed presentation position from
-/// in-flight seek targets so optimistic seeks never leak into persistence or remote progress (P06).
-struct AppleSeekPositionTracker: Equatable, Sendable {
-    struct PendingSeek: Equatable, Sendable {
-        let generation: UInt64
-        let sequence: UInt64
-        let targetMs: Int64
-    }
-
-    private static let maxSequenceValue: UInt64 = (UInt64.max >> 1)
-
-    private(set) var generation: UInt64 = 0
-    private(set) var nextSequence: UInt64 = 0
-    private(set) var confirmedMs: Int64? = nil
-    private(set) var pendingSeek: PendingSeek? = nil
-    private(set) var lastCompletedSequence: UInt64 = 0
-    private(set) var restartObservedSequence: UInt64 = 0
-
-    mutating func reset(generation newGeneration: UInt64) {
-        generation = newGeneration
-        confirmedMs = nil
-        pendingSeek = nil
-        lastCompletedSequence = 0
-        restartObservedSequence = 0
-    }
-
-    @discardableResult
-    mutating func beginSeek(generation gen: UInt64, targetMs: Int64) -> UInt64? {
-        guard gen == generation else { return nil }
-        if nextSequence >= Self.maxSequenceValue {
-            nextSequence = 1
-        } else {
-            nextSequence &+= 1
-            if nextSequence == 0 { nextSequence = 1 }
-        }
-        pendingSeek = PendingSeek(generation: gen, sequence: nextSequence, targetMs: max(0, targetMs))
-        return nextSequence
-    }
-
-    mutating func markSeekCommandCompleted(generation gen: UInt64, sequence: UInt64, succeeded: Bool) {
-        guard gen == generation, sequence > 0 else { return }
-        if sequence > lastCompletedSequence {
-            lastCompletedSequence = sequence
-        }
-        if !succeeded, let active = pendingSeek, active.sequence == sequence {
-            // Rejected/aborted seek clears pending without promoting targetMs into confirmedMs.
-            pendingSeek = nil
-        }
-    }
-
-    mutating func markPlaybackRestartObserved(generation gen: UInt64) {
-        guard gen == generation else { return }
-        if lastCompletedSequence > restartObservedSequence {
-            restartObservedSequence = lastCompletedSequence
-        }
-    }
-
-    func canConfirmPendingSeekFromTimePos(generation gen: UInt64) -> Bool {
-        guard gen == generation, let active = pendingSeek, active.generation == gen else { return false }
-        return lastCompletedSequence >= active.sequence && restartObservedSequence >= active.sequence
-    }
-
-    @discardableResult
-    mutating func confirmSeek(
-        generation gen: UInt64,
-        sequence: UInt64?,
-        confirmedPositionMs: Int64?,
-        requireCompletedCommand: Bool = false
-    ) -> Int64? {
-        guard gen == generation else { return nil }
-        if let sequence, let active = pendingSeek, active.sequence != sequence {
-            return nil
-        }
-        if requireCompletedCommand {
-            guard let active = pendingSeek, active.generation == gen else { return nil }
-            guard lastCompletedSequence >= active.sequence else { return nil }
-        }
-        // P06: Never promote pendingSeek.targetMs into confirmedMs when confirmedPositionMs is nil or invalid.
-        guard let confirmedPositionMs, confirmedPositionMs >= 0 else {
-            return nil
-        }
-        pendingSeek = nil
-        confirmedMs = confirmedPositionMs
-        return confirmedPositionMs
-    }
-
-    mutating func cancelSeek(generation gen: UInt64, sequence: UInt64? = nil) {
-        guard gen == generation else { return }
-        if let sequence, let active = pendingSeek, active.sequence != sequence {
-            return
-        }
-        pendingSeek = nil
-    }
-
-    mutating func observeConfirmedTime(_ ms: Int64, generation gen: UInt64) {
-        guard gen == generation, ms >= 0 else { return }
-        // Ignore pre-seek stale clock ticks while a seek is awaiting backend confirmation.
-        guard pendingSeek == nil else { return }
-        confirmedMs = ms
-    }
-
-    func confirmedPositionMs(for gen: UInt64) -> Int64? {
-        generation == gen ? confirmedMs : nil
-    }
-
-    func pendingSeekPositionMs(for gen: UInt64) -> Int64? {
-        guard generation == gen, let pending = pendingSeek, pending.generation == gen else { return nil }
-        return pending.targetMs
-    }
-
-    func effectivePositionMs(for gen: UInt64) -> Int64? {
-        pendingSeekPositionMs(for: gen) ?? confirmedPositionMs(for: gen)
-    }
-}
-
 /// Semantic track descriptor captured before AVPlayer -> libmpv handoff (U04).
 struct PendingMpvTrackDescriptor: Equatable, Sendable {
     let languageTag: String
@@ -948,11 +840,17 @@ struct PendingMpvTrackHandoff: Equatable, Sendable {
         var resolvedAny = false
 
         // Resolve audio handoff independently once audio tracks appear (never drops pendingSubtitle).
+        // libmpv enumerates embedded audio tracks atomically when tracks publish; keep waiting on
+        // non-match only until timeout if incremental audio tracks appear late.
         if let audioDesc = pendingAudio, !userSelectedAudioDuringHandoff {
             if !audioTracks.isEmpty {
-                resolvedAudioId = matchTrack(audioDesc, audioTracks)
-                pendingAudio = nil
-                resolvedAny = true
+                if let matched = matchTrack(audioDesc, audioTracks) {
+                    resolvedAudioId = matched
+                    pendingAudio = nil
+                    resolvedAny = true
+                } else if expired {
+                    pendingAudio = nil
+                }
             } else if expired {
                 pendingAudio = nil
             }
@@ -993,65 +891,6 @@ struct PendingMpvTrackHandoff: Equatable, Sendable {
             matchedSubtitleTrackId: resolvedSubtitleId,
             shouldApplyPaused: applyPaused,
             didResolveAny: resolvedAny
-        )
-    }
-}
-
-/// Per-open stage latency tracker bridged to `TuneTimingBreakdown` (Live Dispatcharr).
-enum AppleTuneTimingStage: Sendable {
-    case responseHeaders
-    case firstPacket
-    case firstKeyframe
-    case firstDecodedFrame
-    case firstRenderedFrame
-}
-
-struct AppleTuneTimingState: Equatable, Sendable {
-    let requestStartMs: Int64
-    var responseHeadersMs: Int64? = nil
-    var firstPacketMs: Int64? = nil
-    var firstKeyframeMs: Int64? = nil
-    var firstDecodedFrameMs: Int64? = nil
-    var firstRenderedFrameMs: Int64? = nil
-
-    static func nowEpochMs() -> Int64 {
-        Int64(Date().timeIntervalSince1970 * 1000.0)
-    }
-
-    mutating func mark(_ stage: AppleTuneTimingStage, nowMs: Int64 = nowEpochMs()) {
-        let ts = max(requestStartMs, nowMs)
-        switch stage {
-        case .responseHeaders:
-            if responseHeadersMs == nil { responseHeadersMs = ts }
-        case .firstPacket:
-            if responseHeadersMs == nil { responseHeadersMs = ts }
-            if firstPacketMs == nil { firstPacketMs = ts }
-        case .firstKeyframe:
-            if responseHeadersMs == nil { responseHeadersMs = ts }
-            if firstPacketMs == nil { firstPacketMs = ts }
-            if firstKeyframeMs == nil { firstKeyframeMs = ts }
-        case .firstDecodedFrame:
-            if responseHeadersMs == nil { responseHeadersMs = ts }
-            if firstPacketMs == nil { firstPacketMs = ts }
-            if firstKeyframeMs == nil { firstKeyframeMs = ts }
-            if firstDecodedFrameMs == nil { firstDecodedFrameMs = ts }
-        case .firstRenderedFrame:
-            if responseHeadersMs == nil { responseHeadersMs = ts }
-            if firstPacketMs == nil { firstPacketMs = ts }
-            if firstKeyframeMs == nil { firstKeyframeMs = ts }
-            if firstDecodedFrameMs == nil { firstDecodedFrameMs = ts }
-            if firstRenderedFrameMs == nil { firstRenderedFrameMs = ts }
-        }
-    }
-
-    func toKotlin() -> TuneTimingBreakdown {
-        TuneTimingBreakdown(
-            requestStartMs: requestStartMs,
-            responseHeadersMs: responseHeadersMs.map { KotlinLong(value: $0) },
-            firstPacketMs: firstPacketMs.map { KotlinLong(value: $0) },
-            firstKeyframeMs: firstKeyframeMs.map { KotlinLong(value: $0) },
-            firstDecodedFrameMs: firstDecodedFrameMs.map { KotlinLong(value: $0) },
-            firstRenderedFrameMs: firstRenderedFrameMs.map { KotlinLong(value: $0) }
         )
     }
 }
@@ -1880,17 +1719,29 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     func updateMpv(
         _ lifecycle: AppleMpvLifecycleCoordinator?,
         generation: UInt64? = nil,
+        onDropped: (() -> Void)? = nil,
         _ update: @escaping (OpaquePointer) -> Void
     ) {
-        guard let lifecycle else { return }
+        guard let lifecycle else {
+            onDropped?()
+            return
+        }
         let expected = generation ?? currentOpenGeneration()
         let apply = { [weak self] in
-            guard let self else { return }
+            guard let self else {
+                onDropped?()
+                return
+            }
             self.stateLock.lock()
             let current = self.openGeneration == expected && self.mpvLifecycle === lifecycle && self.backend == .mpv
             self.stateLock.unlock()
-            guard current else { return }
-            _ = lifecycle.withActiveHandle(update)
+            guard current else {
+                onDropped?()
+                return
+            }
+            if lifecycle.withActiveHandle(update) == nil {
+                onDropped?()
+            }
         }
         if Thread.isMainThread {
             mpvSessionQueue.async(execute: apply)
@@ -2105,7 +1956,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             return
         }
         seekTracker.markPlaybackRestartObserved(generation: generation)
-        guard seekTracker.pendingSeekPositionMs(for: generation) != nil else {
+        guard seekTracker.canConfirmPendingSeekFromTimePos(generation: generation) else {
             stateLock.unlock()
             return
         }
@@ -2223,7 +2074,14 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             #if canImport(Libmpv) || canImport(MPVKit)
             let seekMode = isLive ? "absolute" : "absolute+exact"
             let replyData = mpvSeekSeq.map { Self.encodeMpvSeekReplyUserdata($0) } ?? 0
-            updateMpv(lifecycle, generation: generation) { [weak self] mpv in
+            updateMpv(
+                lifecycle,
+                generation: generation,
+                onDropped: { [weak self] in
+                    guard let self, let mpvSeekSeq else { return }
+                    self.cancelAvSeek(generation: generation, sequence: mpvSeekSeq)
+                }
+            ) { [weak self] mpv in
                 guard let self else { return }
                 let secStr = String(format: "%.3f", sec)
                 let rc = self.mpvCommand(mpv, args: ["seek", secStr, seekMode], replyUserdata: replyData)
@@ -3205,6 +3063,11 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             pipControllerToClear = nil
             pipDelegateToClear = nil
             pipAvailabilityToClear = nil
+            // C-M19: Never carry a stale owner token across a reused AVPlayer once PiP is inactive.
+            if !pipActiveFlag && !pipStarting {
+                pipSessionOwnerToken = nil
+                pipSessionHasCapturedToken = false
+            }
         } else {
             pipAvailabilityToClear = pipAvailabilityObserver
             pipAvailabilityObserver = nil

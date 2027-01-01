@@ -1411,11 +1411,6 @@ class IdleCursorController(
         return shouldHide
     }
 
-    fun remainingUntilHideMs(timestampMs: Long = nowMs()): Long {
-        if (!isFullscreen || !isPlaybackActive) return idleTimeoutMs
-        return (idleTimeoutMs - (timestampMs - lastActivityMs)).coerceAtLeast(0L)
-    }
-
     companion object {
         const val DEFAULT_IDLE_HIDE_DELAY_MS = 3_000L
 

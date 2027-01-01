@@ -912,6 +912,7 @@ internal fun PlexLibraryBody(
             showLocalDownloads -> {
                 VodDownloadsBody(
                     directoryUsage = viewModel.vodDownloadController::directoryUsageBytes,
+                    subtitleWarning = viewModel.vodDownloadController::missingMandatorySubtitleWarning,
                     downloads = plexDownloads,
                     imageLoader = imageLoader,
                     state = state,

@@ -13,6 +13,7 @@ import com.dialbird.app.data.db.GroupPrefEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.config.EditorApplyResult
+import com.dialbird.app.data.config.EditorBackupUndo
 import com.dialbird.app.data.config.EditorCatalogPayload
 import com.dialbird.app.data.config.EditorChannelItem
 import com.dialbird.app.data.config.EditorExtraEpgItem
@@ -39,7 +40,22 @@ import kotlinx.coroutines.withContext
 internal class LanEditorCoordinator(
     private val store: DialbirdStore,
 ) {
-    fun buildHandler(): LanPlaylistEditorHandler = LanPlaylistEditorHandler(
+    private class BackupChange(
+        val profileId: String,
+        val channelId: String,
+        val previous: List<String>,
+        val expected: List<String>,
+    ) {
+        val receipt = EditorBackupUndo(
+            PlatformCrypto.generateUuid(), previous.firstOrNull().orEmpty(), expected.firstOrNull().orEmpty(),
+        )
+    }
+
+    // One history per paired editor session, guarded by channelPrefMutex. The browser receives
+    // only the primary IDs and a one-use receipt. Secondary slots never come from a request.
+    fun buildHandler(): LanPlaylistEditorHandler = buildHandler(LinkedHashMap())
+
+    private fun buildHandler(history: LinkedHashMap<String, BackupChange>): LanPlaylistEditorHandler = LanPlaylistEditorHandler(
         isParentalRestricted = { store.uiStateHolder.value.isMutationRestricted },
         loadCatalogSnapshot = {
             withContext(store.ioDispatcher) {
@@ -118,12 +134,17 @@ internal class LanEditorCoordinator(
                 check(!store.uiStateHolder.value.isMutationRestricted) { store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
                 val activeProfileId = store.uiStateHolder.value.activeProfile.id.ifBlank { UserProfileEntity.DEFAULT_ID }
                 var epgTouched = false
+                var backupChange: BackupChange? = null
+                require(patches.size == 1 || patches.none { it.backupUndo != null }) { "Undo one channel at a time" }
                 val updatedPrefChannelIds = LinkedHashSet<String>(patches.size)
                 val addedFavIds = LinkedHashSet<String>()
                 val removedFavIds = LinkedHashSet<String>()
                 store.channelPrefMutex.withLock {
                     store.db.runInWriteTransaction {
                         check(!store.uiStateHolder.value.isMutationRestricted) { store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
+                        require(store.uiStateHolder.value.activeProfile.id.ifBlank { UserProfileEntity.DEFAULT_ID } == activeProfileId) {
+                            "Profile changed. Reload the catalog."
+                        }
                         val prefDao = store.db.channelPrefDao()
                         val favDao = store.db.favoriteDao()
                         // P44: Batch-prefetch existing channel prefs in 900-ID chunks instead of N per-row getById queries.
@@ -143,8 +164,24 @@ internal class LanEditorCoordinator(
                                 ?: ChannelPrefEntity(channelId = p.channelId)
                             val updatedTvg = p.customTvgId?.trim()?.take(160) ?: existing.customEpgTvgId
                             if (updatedTvg != existing.customEpgTvgId) epgTouched = true
-                            val withBackup = p.backupChannelId?.let { existing.withPrimaryBackup(it.trim().take(128)) }
-                                ?: existing
+                            val undo = p.backupUndo
+                            val withBackup = if (undo != null) {
+                                val change = history[undo.token]
+                                require(
+                                    change != null && change.receipt == undo && change.profileId == activeProfileId &&
+                                        change.channelId == p.channelId && p.backupChannelId == undo.previous &&
+                                        existing.effectiveBackupChannelIds() == change.expected,
+                                ) { "Backup selection changed. Reload the catalog." }
+                                existing.withBackupChain(change.previous)
+                            } else {
+                                p.backupChannelId?.let { existing.withPrimaryBackup(it.trim().take(128)) } ?: existing
+                            }
+                            if (patches.size == 1 && p.backupChannelId != null && undo == null) {
+                                backupChange = BackupChange(
+                                    activeProfileId, p.channelId,
+                                    existing.effectiveBackupChannelIds(), withBackup.effectiveBackupChannelIds(),
+                                )
+                            }
                             accumulatedPrefs[p.channelId] = withBackup.copy(
                                 hidden = p.hidden ?: existing.hidden,
                                 customTitle = p.customTitle?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_TITLE_LENGTH)?.takeIf { it.isNotEmpty() }
@@ -176,6 +213,12 @@ internal class LanEditorCoordinator(
                         if (accumulatedPrefs.isNotEmpty()) {
                             prefDao.upsertAll(accumulatedPrefs.values.toList())
                         }
+                    }
+                    // Publish or consume a receipt only after the Room transaction committed.
+                    patches.singleOrNull()?.backupUndo?.let { history.remove(it.token) }
+                    backupChange?.let { change ->
+                        history[change.receipt.token] = change
+                        if (history.size > 25) history.remove(history.keys.first())
                     }
                 }
                 if (updatedPrefChannelIds.isNotEmpty()) store.userSync.recordChannelPrefsUpdated(updatedPrefChannelIds)
@@ -225,7 +268,11 @@ internal class LanEditorCoordinator(
                 if (epgTouched) {
                     withContext(store.mainImmediate) { store.epgGuide.rebuildEpgAndSportsIndex() }
                 }
-                EditorApplyResult(ok = true, updated = patches.size, message = store.str(VmStringKey.COMMON_DONE))
+                EditorApplyResult(
+                    updated = patches.size,
+                    message = store.str(VmStringKey.COMMON_DONE),
+                    backupUndo = backupChange?.receipt,
+                )
             }
         },
         applyGroupEdits = { patches ->

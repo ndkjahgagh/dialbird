@@ -21,6 +21,7 @@ import androidx.media3.extractor.text.CuesWithTiming
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -556,7 +557,24 @@ class PlayerUtilitiesRemediationTest {
         val orphanTmp = File(vodDir, "partial.tmp").apply { writeText("stale") }
         val keepExo = File(vodDir, "valid.exo").apply { writeText("valid") }
 
-        LiveTimeshiftCache.sweepOrphanSessionFilesAsync(cacheRoot).join()
+        val calls = AtomicInteger()
+        val caller = Thread.currentThread()
+        var worker: Thread? = null
+        val context = object : android.content.ContextWrapper(null) {
+            override fun getApplicationContext(): android.content.Context = this
+            override fun getCacheDir(): File {
+                calls.incrementAndGet()
+                worker = Thread.currentThread()
+                return cacheRoot
+            }
+        }
+        val cleanup = LiveTimeshiftCache.Cleanup()
+        val first = checkNotNull(cleanup.schedule(context))
+        assertNull(cleanup.schedule(context))
+        first.join()
+        assertFalse(first.isCancelled)
+        assertEquals(1, calls.get())
+        assertTrue(worker !== caller)
         VodReplayCache.sweepOrphanCacheFilesAsync(cacheRoot).join()
 
         assertFalse(orphanBin.exists())

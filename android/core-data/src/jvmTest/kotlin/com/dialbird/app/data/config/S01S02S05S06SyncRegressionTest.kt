@@ -8,6 +8,7 @@ import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.ingest.HttpRawResponse
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
+import okio.ByteString.Companion.encodeUtf8
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -278,10 +279,12 @@ class S01S02S05S06SyncRegressionTest {
                 repoBeforeCrash.applyMergedPayload(merged, preSyncLocal = before, snapshotTimestampMs = now)
             }
 
-            // Room checkpoint survives with expectedPrefsRevision bound before the concurrent follow.
+            // Room checkpoint survives as a small v2 manifest with expectedPrefsRevision bound before the concurrent follow.
             val checkpoint = assertNotNull(db.syncApplyCheckpointDao().getById(UserSyncRepository.CHECKPOINT_ID))
             assertEquals(SyncApplyCheckpointEntity.PHASE_ROOM_COMMITTED, checkpoint.phase)
-            assertTrue(checkpoint.payloadJson.contains("\"expectedPrefsRevision\":0"))
+            val manifestJson = UserSyncRepository.syncPayloadJson.parseToJsonElement(checkpoint.payloadJson) as kotlinx.serialization.json.JsonObject
+            assertEquals("0", manifestJson["expectedPrefsRevision"]?.toString())
+            assertEquals("2", manifestJson["version"]?.toString())
             assertEquals(listOf("late-before-crash"), UxPreferencesStore.readFollowedProgrammes(backingPrefs).map { it.id })
 
             // Simulate another local edit arriving before restart recovery (even with a skewed earlier timestamp).
@@ -641,6 +644,351 @@ class S01S02S05S06SyncRegressionTest {
             assertEquals(listOf("vod:kid1"), db.playbackProgressDao().getAll("child").map { it.itemKey })
             assertEquals(listOf("fp-kid"), UxPreferencesStore.readFollowedProgrammes(prefs, "child").map { it.id })
             assertTrue(db.favoriteDao().getAll("gone").isEmpty())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun s01_oversizedRecoveryBlobSetsTruncatedFlagAndRepairKeepFailsClosedWithoutReadableBase() {
+        val prefs = InMemoryPreferencesStore()
+        val wlKey = UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON
+        val fpKey = UxPreferenceKeys.KEY_FOLLOWED_PROGRAMMES_JSON
+
+        // 1) Oversized corrupt base (> 4 MiB chars) sets *_recovery_truncated=true and does NOT store half-cut JSON.
+        val oversizedCorruptBase = "{" + "x".repeat(4 * 1024 * 1024 + 128)
+        prefs.edit(commit = true) { putString(wlKey, oversizedCorruptBase) }
+        val unreadable = assertIs<PersonalizationReadResult.UnreadableBase>(
+            UxPreferencesStore.readVodWatchlistResult(prefs),
+        )
+        assertFalse(unreadable.canKeepRecoverableBase)
+        assertTrue(UxPreferencesStore.isVodWatchlistRecoveryTruncated(prefs))
+        assertNull(prefs.getString("${wlKey}_recovery_base"))
+
+        // 2) repair*Store(keepRecoverableBase = true) fails closed on UnreadableBase without wiping raw data.
+        assertFailsWith<CorruptPersonalizationStoreException> {
+            UxPreferencesStore.repairVodWatchlistStore(prefs, keepRecoverableBase = true)
+        }
+        assertEquals(oversizedCorruptBase, prefs.getString(wlKey))
+
+        // 3) repair*Store(keepRecoverableBase = true) also fails closed on empty RecoverableBase ("[]" + corrupt edits).
+        val emptyFpPrefs = InMemoryPreferencesStore()
+        UxPreferencesStore.replaceFollowedProgrammesAll(emptyFpPrefs, emptyList())
+        emptyFpPrefs.edit(commit = true) { putString("${fpKey}_edits", "{broken") }
+        assertFailsWith<CorruptPersonalizationStoreException> {
+            UxPreferencesStore.repairFollowedProgrammesStore(emptyFpPrefs, keepRecoverableBase = true)
+        }
+        assertEquals("{broken", emptyFpPrefs.getString("${fpKey}_edits"))
+    }
+
+    @Test
+    fun s02_chunkedCheckpointExceeding2MbRoundTripsAndPreservesPostCrashModulesUxTombstonesAndProfileDeletes() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        val backingPrefs = InMemoryPreferencesStore()
+        val faultyPrefs = FaultInjectingPreferencesStore(backingPrefs)
+        try {
+            val now = 1_800_000_000_000L
+            db.userProfileDao().upsert(UserProfileEntity(id = "post-crash-del", name = "Temp", createdAtEpochMs = now - 5_000L))
+            ModuleGatingPolicy.persistModules(backingPrefs, EnabledAppModules(iptvLive = true, plex = false, jellyfin = false), commit = true)
+            UxPreferencesStore.writeUxSettings(backingPrefs, SyncedUxSettings(simpleTvMode = false, rewindOnResumeSec = 5, updatedAtEpochMs = now - 2_000L), updatedAtMs = now - 2_000L, commit = true)
+            val preCrashRepo = UserSyncRepository(db, faultyPrefs, InMemorySecretStore(), nowMs = { now })
+            preCrashRepo.setSyncConfiguredHint(true)
+            preCrashRepo.recordFavoriteChange(UserProfileEntity.DEFAULT_ID, "fav-old", deleted = false, timestampMs = now - 2_000L)
+            val pRevBeforeTomb = backingPrefs.personalizationRevision()
+            val tRevBeforeTomb = backingPrefs.tombstoneRevision()
+            preCrashRepo.recordFavoriteChange(UserProfileEntity.DEFAULT_ID, "fav-sep", deleted = true, timestampMs = now - 1_500L)
+            assertEquals(pRevBeforeTomb, backingPrefs.personalizationRevision(), "Unrelated tombstone write must not bump personalizationRevision")
+            assertTrue(backingPrefs.tombstoneRevision() > tRevBeforeTomb)
+
+            // Build >2 MB combined payload + baseline by populating 3,800 rich watchlist items (~350 chars each -> >2.6 MB duplicated).
+            val bigWatchlist = (1..3_800).map { i ->
+                VodWatchlistItem(
+                    profileId = UserProfileEntity.DEFAULT_ID,
+                    itemKey = "iptv_movie:src-1:big-$i",
+                    itemKind = "iptv_movie",
+                    itemId = "big-$i",
+                    sourceId = "src-1",
+                    title = "Feature Film Extended Title Entry Number $i ".repeat(2).trim(),
+                    posterUrl = "https://cdn.example.invalid/posters/large/item-$i.jpg",
+                    categoryName = "Action & Documentary Collection",
+                    addedAtEpochMs = now - 10_000L + i,
+                    updatedAtEpochMs = now - 10_000L + i,
+                )
+            }
+            val delProfileWl = bigWatchlist.first().copy(profileId = "post-crash-del", itemKey = "iptv_movie:src-1:temp-only")
+            UxPreferencesStore.replaceVodWatchlistAll(backingPrefs, bigWatchlist)
+
+            val merged = UserSyncPayload(
+                exportedAtEpochMs = now,
+                deviceId = "peer",
+                profiles = listOf(SyncedProfile(id = "post-crash-del", name = "Temp", updatedAtEpochMs = now - 5_000L)),
+                vodWatchlist = bigWatchlist + delProfileWl,
+                enabledAppModules = EnabledAppModules(iptvLive = true, plex = false, jellyfin = true),
+                enabledAppModulesUpdatedAtEpochMs = now - 1_000L,
+                uxSettings = SyncedUxSettings(simpleTvMode = true, rewindOnResumeSec = 25, updatedAtEpochMs = now - 1_000L),
+                favorites = listOf(
+                    SyncedFavorite(profileId = UserProfileEntity.DEFAULT_ID, channelId = "fav-old", updatedAtEpochMs = now - 2_000L),
+                ),
+            )
+            faultyPrefs.failNextCommit.set(true)
+            assertFailsWith<IllegalStateException> {
+                preCrashRepo.applyMergedPayload(merged, snapshotTimestampMs = now)
+            }
+
+            // Manifest row must stay small (< 16 KiB) and split body across multiple <= 128 KiB chunk rows.
+            val manifest = assertNotNull(db.syncApplyCheckpointDao().getById(UserSyncRepository.CHECKPOINT_ID))
+            assertTrue(manifest.payloadJson.length < 16 * 1024, "Manifest must stay well under CursorWindow limits")
+            val manifestObj = UserSyncRepository.syncPayloadJson.parseToJsonElement(manifest.payloadJson) as kotlinx.serialization.json.JsonObject
+            val chunkCount = assertNotNull(manifestObj["chunkCount"]?.toString()?.toIntOrNull())
+            assertTrue(chunkCount >= 16, "Expected >2 MB body to span >=16 128 KiB chunks, got $chunkCount")
+            for (i in 0 until chunkCount) {
+                val chunk = assertNotNull(db.syncApplyCheckpointDao().getById(SyncApplyCheckpointStore.chunkId(UserSyncRepository.CHECKPOINT_ID, i)))
+                assertTrue(chunk.payloadJson.length <= SyncApplyCheckpointStore.MAX_CHUNK_CHARS)
+            }
+
+            // Post-crash mutations: modules change, skewed-clock UX change, skewed-clock favorite tombstone, and profile delete.
+            ModuleGatingPolicy.persistModules(backingPrefs, EnabledAppModules(iptvLive = true, plex = true, jellyfin = false), commit = true)
+            UxPreferencesStore.writeUxSettings(
+                backingPrefs,
+                SyncedUxSettings(simpleTvMode = false, rewindOnResumeSec = 12, updatedAtEpochMs = now - 9_000L),
+                updatedAtMs = now - 9_000L,
+                commit = true,
+            )
+            preCrashRepo.recordFavoriteChange(UserProfileEntity.DEFAULT_ID, "fav-old", deleted = true, timestampMs = now - 9_000L)
+            db.userProfileDao().deleteById("post-crash-del")
+
+            val restarted = UserSyncRepository(db, backingPrefs, InMemorySecretStore(), nowMs = { now + 5_000L })
+            assertTrue(restarted.recoverPendingApplyCheckpointIfNeeded())
+            assertNull(db.syncApplyCheckpointDao().getById(UserSyncRepository.CHECKPOINT_ID))
+            assertNull(db.syncApplyCheckpointDao().getById(SyncApplyCheckpointStore.chunkId(UserSyncRepository.CHECKPOINT_ID, 0)))
+            // Post-crash edits must survive recovery!
+            assertEquals(true, ModuleGatingPolicy.readPersistedModulesOrNull(backingPrefs)?.plex)
+            assertEquals(false, ModuleGatingPolicy.readPersistedModulesOrNull(backingPrefs)?.jellyfin)
+            assertEquals(12, UxPreferencesStore.readUxSettings(backingPrefs).rewindOnResumeSec)
+            assertTrue(restarted.loadTombstones().favoriteTombstones.containsKey("${UserProfileEntity.DEFAULT_ID}\u0000fav-old"))
+            assertTrue(UxPreferencesStore.readVodWatchlist(backingPrefs, "post-crash-del").isEmpty())
+            assertEquals(3_800, UxPreferencesStore.readVodWatchlist(backingPrefs, UserProfileEntity.DEFAULT_ID).size)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun s05_preS05AlreadyPublishedTombstoneNotRestampedAndNonEmptyZeroTimestampRemoteNotTreatedAsFreshEmpty() {
+        val now = 1_800_000_000_000L
+        val day = 86_400_000L
+        val deletedAt = now - 95L * day
+        val lastUpload = now - 90L * day
+
+        val local = UserSyncPayload(
+            exportedAtEpochMs = now,
+            deviceId = "dev-a",
+            favorites = listOf(SyncedFavorite(channelId = "ch-pre-s05", updatedAtEpochMs = deletedAt, deleted = true, deletionPublishedAtEpochMs = 0L)),
+        )
+        // Pre-S05 tombstone already uploaded (deletedAt <= lastUpload) must NOT be re-stamped and must compact.
+        val compacted = UserSyncRepository.mergeSyncPayloads(
+            local = local,
+            remote = UserSyncPayload(exportedAtEpochMs = now, deviceId = "remote"),
+            preserveUnpublishedLocalDeletions = true,
+            localLastSuccessfulUploadEpochMs = lastUpload,
+        )
+        assertTrue(compacted.favorites.isEmpty(), "Already-published pre-S05 tombstone must compact instead of re-stamping")
+
+        // Non-empty remote with corrupt/legacy exportedAtEpochMs == 0 must NOT be treated as fresh empty.
+        val corruptZeroTsRemote = UserSyncPayload(
+            exportedAtEpochMs = 0L,
+            deviceId = "legacy",
+            favorites = listOf(SyncedFavorite(channelId = "other-ch", updatedAtEpochMs = now - day)),
+        )
+        val mergedLegacy = UserSyncRepository.mergeSyncPayloads(local = local, remote = corruptZeroTsRemote)
+        assertTrue(mergedLegacy.favorites.none { it.channelId == "ch-pre-s05" })
+        assertTrue(mergedLegacy.favorites.any { it.channelId == "other-ch" })
+    }
+
+    @Test
+    fun s06_exportAndApplyQuarantineOrphanChildrenAcrossAllFourCollections() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        val prefs = InMemoryPreferencesStore()
+        try {
+            val now = 1_800_000_000_000L
+            val repo = UserSyncRepository(db, prefs, InMemorySecretStore(), nowMs = { now })
+            // Seed orphan rows for unknown profile "gone" across all 4 collections locally.
+            db.favoriteDao().upsert(FavoriteChannelEntity(channelId = "f-gone", addedEpochSec = now / 1000L, profileId = "gone"))
+            db.playbackProgressDao().upsert(PlaybackProgressEntity(itemKey = "vod:g", itemType = "vod", itemId = "g", title = "G", positionMs = 10L, durationMs = 100L, updatedAtEpochMs = now, profileId = "gone"))
+            UxPreferencesStore.replaceVodWatchlistAll(
+                prefs,
+                listOf(VodWatchlistItem(profileId = "gone", itemKey = "iptv_movie:s:g", itemKind = "iptv_movie", itemId = "g", sourceId = "s", title = "G", updatedAtEpochMs = now)),
+            )
+            UxPreferencesStore.replaceFollowedProgrammesAll(
+                prefs,
+                listOf(FollowedProgrammeRule(id = "fp-gone", profileId = "gone", titleQuery = "G", updatedAtEpochMs = now)),
+            )
+
+            val exported = repo.exportLocalPayload("dev-a", now)
+            assertTrue(exported.favorites.none { it.profileId == "gone" })
+            assertTrue(exported.watchProgress.none { it.profileId == "gone" })
+            assertTrue(exported.vodWatchlist.none { it.profileId == "gone" })
+            assertTrue(exported.followedProgrammes.none { it.profileId == "gone" })
+
+            val incoming = UserSyncPayload(
+                exportedAtEpochMs = now,
+                deviceId = "peer",
+                favorites = listOf(SyncedFavorite(profileId = "gone", channelId = "f-in", addedEpochSec = now / 1000L, updatedAtEpochMs = now)),
+                watchProgress = listOf(SyncedWatchProgress(profileId = "gone", itemKey = "vod:in", itemType = "vod", itemId = "in", title = "In", positionMs = 10L, durationMs = 100L, updatedAtEpochMs = now)),
+                vodWatchlist = listOf(VodWatchlistItem(profileId = "gone", itemKey = "iptv_movie:s:in", itemKind = "iptv_movie", itemId = "in", sourceId = "s", title = "In", updatedAtEpochMs = now)),
+                followedProgrammes = listOf(FollowedProgrammeRule(id = "fp-in", profileId = "gone", titleQuery = "In", updatedAtEpochMs = now)),
+            )
+            repo.applyMergedPayload(incoming)
+            assertTrue(db.favoriteDao().getAll("gone").isEmpty())
+            assertTrue(db.playbackProgressDao().getAll("gone").isEmpty())
+            assertTrue(UxPreferencesStore.readVodWatchlist(prefs, "gone").isEmpty())
+            assertTrue(UxPreferencesStore.readFollowedProgrammes(prefs, "gone").isEmpty())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun s02_syncNowRecordsPublishedUploadTimestampEvenWhenPostUploadApplyHitsHouseholdLimit() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        val prefs = InMemoryPreferencesStore()
+        try {
+            val now = 1_800_000_000_000L
+            val all500 = (1..500).map { i ->
+                FollowedProgrammeRule(id = "r$i", titleQuery = "Rule $i", createdAtEpochMs = now - i, updatedAtEpochMs = now - i)
+            }
+            UxPreferencesStore.replaceFollowedProgrammesAll(prefs, all500.take(250))
+            val remotePayload = UserSyncPayload(
+                exportedAtEpochMs = now - 1_000L,
+                deviceId = "peer",
+                followedProgrammes = all500.drop(250),
+            )
+            val syncPass = "b-m6-pass"
+            var remoteBlob = ConfigBackupCodec.encryptCompressedBackupJson(
+                UserSyncRepository.syncPayloadJson.encodeToString(remotePayload),
+                syncPass,
+            )
+            var putDone = false
+            val transport = WebDavSyncTransport(
+                rawExecutor = { spec ->
+                    when (spec.method) {
+                        "GET" -> HttpRawResponse(200, spec.url, remoteBlob.encodeToByteArray(), remoteBlob, headers = mapOf("ETag" to listOf("\"v1\"")))
+                        "PUT" -> {
+                            remoteBlob = spec.rawBody!!.decodeToString()
+                            putDone = true
+                            // Inject a 501st local rule right after remote PUT succeeds, before applyMergedPayload runs.
+                            UxPreferencesStore.toggleFollowedProgramme(
+                                prefs = prefs,
+                                profileId = UserProfileEntity.DEFAULT_ID,
+                                titleQuery = "Late 501",
+                                channelId = null,
+                                createRule = { FollowedProgrammeRule(id = "late501", titleQuery = "Late 501", createdAtEpochMs = now + 10L, updatedAtEpochMs = now + 10L) },
+                                nowMs = now + 10L,
+                                commit = true,
+                            )
+                            HttpRawResponse(200, spec.url, ByteArray(0), "", headers = mapOf("ETag" to listOf("\"v2\"")))
+                        }
+                        else -> HttpRawResponse(200, spec.url, ByteArray(0), "")
+                    }
+                },
+            )
+            val cfg = UserSyncConfig(
+                enabled = true,
+                backend = UserSyncBackend.WEBDAV,
+                webDavBaseUrl = "https://dav.example.invalid/sync",
+                webDavUsername = "user",
+                webDavPassword = "secret",
+                syncPassphrase = syncPass,
+            )
+            val repo = UserSyncRepository(db, prefs, InMemorySecretStore(), webDavTransport = transport, nowMs = { now })
+            repo.setSyncConfiguredHint(true)
+            repo.recordFavoriteChange(UserProfileEntity.DEFAULT_ID, "ch-pub", deleted = true, timestampMs = now - 500L)
+            val res = assertIs<UserSyncResult.Failed>(repo.syncNow(configOverride = cfg, deviceId = "dev-a"))
+            assertTrue(putDone)
+            assertTrue(res.reason.contains("limit", ignoreCase = true))
+            val state = repo.loadTombstones()
+            assertEquals(now, state.lastSuccessfulUploadEpochMs)
+            assertTrue(state.favoriteDeletionPublishedAt.containsKey("${UserProfileEntity.DEFAULT_ID}\u0000ch-pub"))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun s02_checkpointChunkerNeverSplitsUtf16SurrogatePairsAcrossSqliteBoundary() = runBlocking {
+        val emoji = "\uD83C\uDFAC" // Supplementary code point (high + low UTF-16 surrogate pair)
+        val boundaryInput = "A".repeat(SyncApplyCheckpointStore.MAX_CHUNK_CHARS - 1) + emoji + "B"
+        val directChunks = SyncApplyCheckpointStore.chunkSurrogateSafe(boundaryInput).toList()
+        assertEquals(2, directChunks.size)
+        assertEquals(SyncApplyCheckpointStore.MAX_CHUNK_CHARS - 1, directChunks[0].length)
+        assertFalse(directChunks[0].last().isHighSurrogate())
+        assertFalse(directChunks[1].first().isLowSurrogate())
+        assertEquals(boundaryInput, directChunks.joinToString(""))
+
+        // Round-trip through SQLite with both even and odd prefixes so one pass strictly straddles MAX_CHUNK_CHARS.
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val baseEmojiRun = emoji.repeat(SyncApplyCheckpointStore.MAX_CHUNK_CHARS / 2 + 16)
+            for (prefix in listOf("", "x")) {
+                val title = prefix + baseEmojiRun
+                val item = VodWatchlistItem(
+                    profileId = UserProfileEntity.DEFAULT_ID,
+                    itemKey = "iptv_movie:s:emoji-$prefix",
+                    itemKind = "iptv_movie",
+                    itemId = "emoji-$prefix",
+                    sourceId = "s",
+                    title = title,
+                    updatedAtEpochMs = 1_000L,
+                )
+                val payload = UserSyncPayload(exportedAtEpochMs = 1_000L, deviceId = "dev", vodWatchlist = listOf(item))
+                SyncApplyCheckpointStore.writeCheckpoint(
+                    db = db,
+                    checkpointId = UserSyncRepository.CHECKPOINT_ID,
+                    operationId = "emoji-op-$prefix",
+                    snapshotTimestampMs = 1_000L,
+                    updatedAtEpochMs = 1_000L,
+                    json = UserSyncRepository.syncPayloadJson,
+                    payload = payload,
+                    expectedPrefsRevision = 0L,
+                    hasWatchlistUpdate = true,
+                    hasFollowedUpdate = false,
+                    baseWatchlistAtValidation = emptyList(),
+                    baseFollowedAtValidation = emptyList(),
+                    baseEnabledModulesAtValidation = null,
+                    baseUxSettingsAtValidation = null,
+                    baseTombstonesAtValidation = UserSyncTombstoneState(),
+                    validProfileIds = listOf(UserProfileEntity.DEFAULT_ID),
+                    deletedProfileIds = emptyList(),
+                    blockedDeleteIds = emptyList(),
+                )
+                val chunk0 = assertNotNull(db.syncApplyCheckpointDao().getById(SyncApplyCheckpointStore.chunkId(UserSyncRepository.CHECKPOINT_ID, 0)))
+                val chunk1 = assertNotNull(db.syncApplyCheckpointDao().getById(SyncApplyCheckpointStore.chunkId(UserSyncRepository.CHECKPOINT_ID, 1)))
+                assertFalse(chunk0.payloadJson.last().isHighSurrogate(), "Chunk 0 must not end with a lone high surrogate")
+                assertFalse(chunk1.payloadJson.first().isLowSurrogate(), "Chunk 1 must not start with a lone low surrogate")
+
+                val decoded = assertNotNull(
+                    SyncApplyCheckpointStore.readCheckpoint(db, UserSyncRepository.CHECKPOINT_ID, UserSyncRepository.syncPayloadJson),
+                    "Surrogate-straddling checkpoint must round-trip cleanly with matching SHA-256",
+                )
+                assertEquals(title, decoded.payload.vodWatchlist.single().title)
+                val dao = db.syncApplyCheckpointDao()
+                val id = UserSyncRepository.CHECKPOINT_ID
+                val json = UserSyncRepository.syncPayloadJson
+                val manifest = assertNotNull(dao.getById(id))
+                val headers = json.parseToJsonElement(manifest.payloadJson) as kotlinx.serialization.json.JsonObject
+                val count = headers.getValue("chunkCount").toString().toInt()
+                val fullBody = buildString {
+                    for (i in 0 until count) append(assertNotNull(dao.getById(SyncApplyCheckpointStore.chunkId(id, i))).payloadJson)
+                }
+                assertEquals(fullBody.encodeUtf8().sha256().hex(), headers.getValue("sha256").toString().trim('"'))
+                // Old v2 manifests included a revision. Recovery uses the full baseline instead.
+                dao.upsert(manifest.copy(payloadJson = manifest.payloadJson.replaceFirst("{", "{\"expectedTombstoneRevision\":42,")))
+                assertEquals(payload, assertNotNull(SyncApplyCheckpointStore.readCheckpoint(db, id, json)).payload)
+                dao.upsert(chunk1.copy(payloadJson = chunk1.payloadJson.replaceFirst(emoji, "aa")))
+                assertNull(SyncApplyCheckpointStore.readCheckpoint(db, id, json))
+                dao.deleteById(chunk1.id)
+                assertNull(SyncApplyCheckpointStore.readCheckpoint(db, id, json))
+            }
         } finally {
             db.close()
         }

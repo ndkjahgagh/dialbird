@@ -180,6 +180,10 @@ internal class AndroidMpvSlotHolder(
     @Volatile var loadfileElapsedMs: Long = -1L,
     @Volatile var zapPhaseLogged: Boolean = false,
 ) : MpvSurfaceTarget, MpvCacheTarget {
+    // Accessed only on Main. Property changes during a read require one trailing update.
+    var metricsPending = false
+    var metricsDirty = false
+
     override fun isDisposedOrDestroying(): Boolean = released || nativeExecutor.isDisposedOrDestroying
 
     override fun applyCacheLimits(limits: MpvCacheLimits) {

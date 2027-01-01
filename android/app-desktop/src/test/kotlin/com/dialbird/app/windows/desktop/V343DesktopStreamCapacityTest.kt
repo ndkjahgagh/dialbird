@@ -527,6 +527,43 @@ class V343DesktopStreamCapacityTest {
     }
 
     @Test
+    fun quotaIsResolvedOncePerCandidateAcrossLeadGraceAndSharedAccountPreemption() {
+        val capacity = StreamCapacity()
+        val mirror = DesktopRecordingCapacityMirror(
+            capacity = capacity, startLeadMs = 5_000L, scheduledGraceMs = 20_000L, activeGraceMs = 8_000L,
+        )
+        val start = 5_000_000L
+        val active = rec("active", Recording.ACTIVE, start - 2_000L, start + 90_000L)
+        val scheduled = rec("booked", Recording.SCHEDULED, start + 10_000L, start + 70_000L, "src-b")
+        val managed = active.copy(id = "server", originDevice = "Dispatcharr")
+        val shared = active.copy(id = "nas", sourceId = Recording.NAS_SHARED_SOURCE_ID)
+        val exempt = active.copy(id = "opt-out", endMs = start + 1L)
+        val quota = ProviderQuota("shared-account", 2)
+        var preemptions = 0
+        assertTrue(capacity.watch(Any(), quota) { preemptions++ })
+        fun reconcile(at: Long): Long? {
+            val calls = mutableListOf<String>()
+            val next = mirror.syncRecordings(listOf(active, scheduled, managed, shared, exempt), at) { recording ->
+                calls += recording.id
+                if (recording.id == exempt.id) null else quota
+            }
+            assertEquals(listOf(active.id, scheduled.id, exempt.id), calls)
+            return next
+        }
+        assertEquals(start + 5_000L, reconcile(start))
+        assertEquals(setOf("active"), mirror.heldRecordingIds())
+        assertEquals(0, preemptions)
+        assertEquals(start + 30_000L, reconcile(start + 5_000L))
+        assertEquals(setOf("active", "booked"), mirror.heldRecordingIds())
+        assertEquals(1, preemptions)
+        assertEquals(start + 98_000L, reconcile(start + 30_000L))
+        assertEquals(setOf("active"), mirror.heldRecordingIds())
+        assertNull(reconcile(start + 98_000L))
+        assertTrue(mirror.heldRecordingIds().isEmpty())
+        assertEquals(1, preemptions)
+    }
+
+    @Test
     fun recordingCapacityMirrorExemptsDispatcharrServerManagedAndNullQuotaCaptures() {
         val capacity = StreamCapacity()
         val mirror = DesktopRecordingCapacityMirror(capacity = capacity)

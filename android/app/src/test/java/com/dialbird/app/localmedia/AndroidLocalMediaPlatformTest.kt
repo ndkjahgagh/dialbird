@@ -44,8 +44,11 @@ class AndroidLocalMediaPlatformTest {
 
         assertFalse("MainViewModel must never wire NoOpLocalMediaPlatform", platform is NoOpLocalMediaPlatform)
         assertTrue(platform is AndroidLocalMediaPlatform)
-        assertTrue(platform.supportsFolderPicker)
-        assertTrue(platform.supportsSingleFilePicker)
+        // MainViewModel leaves launcher lambdas null (Compose UI uses MainActivity CompositionLocals).
+        assertFalse("supportsFolderPicker must be false when launcher lambda is null", platform.supportsFolderPicker)
+        assertFalse("supportsSingleFilePicker must be false when launcher lambda is null", platform.supportsSingleFilePicker)
+        assertNull(runBlocking { platform.pickFolder() })
+        assertNull(runBlocking { platform.pickSingleFile() })
         assertNotEquals("noop", platform.platformFs.deviceId)
         assertTrue(platform.platformFs.deviceId.startsWith("android-"))
 
@@ -236,7 +239,7 @@ class AndroidLocalMediaPlatformTest {
                 return AndroidLocalMediaPlatform.SafMetaResult.Disconnected
             }
 
-            override fun listChildren(treeUriString: String, parentDocumentId: String): AndroidLocalMediaPlatform.SafChildrenResult =
+            override suspend fun listChildren(treeUriString: String, parentDocumentId: String, remaining: Int): AndroidLocalMediaPlatform.SafChildrenResult =
                 if (parentDocumentId == rootDocIdOverride) {
                     AndroidLocalMediaPlatform.SafChildrenResult.Entries(
                         listOf(
@@ -339,5 +342,48 @@ class AndroidLocalMediaPlatformTest {
         grantedUris.remove(treeUri)
         assertEquals(LocalPermissionStatus.REVOKED, fs.probeRoot(treeUri, LocalRootScope.DIRECTORY).permissionStatus)
         assertNull(fs.resolvePlayableUri(treeUri, childAsset))
+
+        // 4. Case-insensitive CONTENT:// scheme, literal '+' preservation, displayName traversal sanitization, and MpvStreamSecurity B-H9 / LOW-18.
+        val upperTreeUri = "CONTENT://com.android.externalstorage.documents/tree/1234-5678%3ACinema"
+        assertTrue(AndroidLocalMediaPlatform.isSafTreeUri(upperTreeUri))
+        assertEquals(
+            "saf-vol:com.android.externalstorage.documents:1234-5678",
+            AndroidLocalMediaPlatform.extractSafVolumeId(upperTreeUri, ""),
+        )
+        assertEquals("1234-5678:Cinema", AndroidLocalMediaPlatform.extractDocumentIdFromUri(upperTreeUri))
+
+        val plusDocUri = "content://com.android.externalstorage.documents/document/primary%3AMovies%2FC++_Guide.mp4"
+        assertEquals("primary:Movies/C++_Guide.mp4", AndroidLocalMediaPlatform.extractDocumentIdFromUri(plusDocUri))
+
+        val grants = listOf(MpvStreamSecurity.PersistedUriGrant(treeUri, isReadPermission = true))
+        assertFalse(
+            "Colon-less childDocId must not bypass colon-prefixed tree grant confinement (B-H9)",
+            MpvStreamSecurity.isContentUriCoveredByPersistedGrants(
+                "content://com.android.externalstorage.documents/tree/1234-5678%3ACinema/document/arbitrary",
+                grants,
+            ),
+        )
+        assertFalse(
+            "Double-encoded traversal (%252e%252e) must be rejected (LOW-18)",
+            MpvStreamSecurity.isContentUriCoveredByPersistedGrants(
+                "content://com.android.externalstorage.documents/tree/1234-5678%3ACinema/document/1234-5678%3ACinema%2F%252e%252e%2FPrivate%2FSecret.mkv",
+                grants,
+            ),
+        )
+        assertFalse(
+            "Whitespace in SAF authority must be rejected instead of trimmed (LOW-18)",
+            MpvStreamSecurity.isContentUriCoveredByPersistedGrants(
+                "content://com.android.externalstorage.documents /tree/1234-5678%3ACinema/document/1234-5678%3ACinema%2FBladeRunner.mkv",
+                grants,
+            ),
+        )
+        assertNull(
+            "NTFS ADS ':' in relativePath must be rejected",
+            AndroidLocalMediaPlatform.resolveContainedLocalFile("/tmp", "movie.mkv:hidden"),
+        )
+        assertNull(
+            "Control characters in relativePath must be rejected",
+            AndroidLocalMediaPlatform.resolveContainedLocalFile("/tmp", "movie\u0000.mkv"),
+        )
     }
 }

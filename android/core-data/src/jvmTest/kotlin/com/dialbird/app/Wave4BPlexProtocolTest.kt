@@ -589,10 +589,11 @@ class Wave4BPlexProtocolTest {
             )
             assertEquals(300_000L, dao.getByKey("default", "u-admin", "srv-A", "101")?.positionMs)
 
-            // markSyncedIfRevisionMatches with outdated expectedUpdatedAtEpochMs leaves newer row pending!
-            assertEquals(0, dao.markSyncedIfRevisionMatches("default", "u-admin", "srv-A", "101", 999L, 20_000L))
+            // markSyncedIfRevisionMatches with outdated expectedUpdatedAtEpochMs or expectedQueueRevision leaves newer row pending!
+            assertEquals(0, dao.markSyncedIfRevisionMatches("default", "u-admin", "srv-A", "101", 999L, 0L, 20_000L))
+            assertEquals(0, dao.markSyncedIfRevisionMatches("default", "u-admin", "srv-A", "101", 1_000L, 99L, 20_000L))
             assertNotNull(dao.getPending().filter { it.serverMachineId == "srv-A" }.singleOrNull())
-            assertEquals(1, dao.markSyncedIfRevisionMatches("default", "u-admin", "srv-A", "101", 1_000L, 20_000L))
+            assertEquals(1, dao.markSyncedIfRevisionMatches("default", "u-admin", "srv-A", "101", 1_000L, 0L, 20_000L))
             assertTrue(dao.getPending().filter { it.serverMachineId == "srv-A" }.isEmpty())
         } finally {
             db.close()

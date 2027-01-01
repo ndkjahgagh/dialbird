@@ -25,6 +25,8 @@ import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TrackType
 import com.dialbird.app.player.TuneTimingBreakdown
+import com.dialbird.app.player.TuneTimingStage
+import com.dialbird.app.player.TuneTimingTracker
 import com.dialbird.app.player.api.ExternalSubtitleConfig
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.VideoDecoderMode
@@ -133,6 +135,7 @@ class LibMpvPlaybackEngine(
     override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
 
     private val slotPlayers = ConcurrentHashMap<Int, MpvSlotPlayer>()
+    private val retiring = ConcurrentHashMap.newKeySet<MpvSlotPlayer>()
     // Publish/retire a slot's state and display request together. Native teardown
     // must never hold this lock: a replacement can open while destroy is blocked.
     private val slotOwnershipLock = Any()
@@ -386,13 +389,24 @@ class LibMpvPlaybackEngine(
             val player = slotPlayers[slotId] ?: return@synchronized null
             if (expected != null && player !== expected) return@synchronized null
             slotPlayers.remove(slotId)
+            player.retire()
             displayHdrController.onSlotStoppedOrReleasedAsync(slotId)
             _slots.update { it - slotId }
             player
         }
 
     override fun releaseSlot(slotId: Int) {
-        retireSlot(slotId)?.releaseInternal()
+        val player = synchronized(slotOwnershipLock) {
+            retireSlot(slotId)?.also { retiring.add(it) }
+        }
+        if (player != null) {
+            if (java.awt.EventQueue.isDispatchThread()) {
+                // retireSlot already withdrew ownership. Native threads must never be joined on the EDT.
+                engineScope.launch { player.releaseInternal() }
+            } else {
+                player.releaseInternal()
+            }
+        }
         hotplugMonitor.updateActiveSlots(!engineReleased.get() && slotPlayers.isNotEmpty())
         listeners.forEach {
             runCatching { it.onPoolChanged() }
@@ -506,7 +520,8 @@ class LibMpvPlaybackEngine(
         // teardown must keep their command dispatchers and their proxy sessions.
         val (removedPlayers, oldJobs) = synchronized(slotOwnershipLock) {
             val jobs = engineScope.coroutineContext[Job]?.children?.toList().orEmpty()
-            slotPlayers.keys.toList().mapNotNull { id -> retireSlot(id) } to jobs
+            val active = slotPlayers.keys.toList().mapNotNull { id -> retireSlot(id) }
+            (active + retiring.toList()) to jobs
         }
         // Tear down all active slots concurrently within a single bounded 5s global shutdown deadline.
         MpvParallelShutdown.releaseAllBounded(
@@ -683,8 +698,7 @@ class LibMpvPlaybackEngine(
         @Volatile private var cachedCacheEndSec: Double = Double.NaN
         @Volatile private var cachedSeekable: Boolean = false
         @Volatile private var firstFrameSeenForGen: Long = -1L
-        @Volatile private var currentTuneTiming: TuneTimingBreakdown? = null
-        @Volatile private var currentTuneTimingGen: Long = -1L
+        private val tuneTimingTracker = TuneTimingTracker()
 
         private val videoProgress = DesktopVideoProgress()
         private val observationEpoch = AtomicLong()
@@ -1100,51 +1114,16 @@ class LibMpvPlaybackEngine(
             }
         }
 
-        private fun resetTuneTimingLocked(gen: Long, nowMs: Long = System.currentTimeMillis()) {
-            currentTuneTimingGen = gen
-            currentTuneTiming = TuneTimingBreakdown(requestStartMs = nowMs)
+        private fun resetTuneTimingLocked(gen: Long) {
+            tuneTimingTracker.start(slotId, gen)
         }
 
-        private fun recordTuneTimingStage(
+        private fun markTuneStage(
             gen: Long,
-            headers: Boolean = false,
-            firstPacket: Boolean = false,
-            firstKeyframe: Boolean = false,
-            firstDecoded: Boolean = false,
-            firstRendered: Boolean = false,
+            stage: TuneTimingStage,
+            hasConfirmedVideoDims: Boolean = true,
         ) {
-            val nowMs = System.currentTimeMillis()
-            synchronized(openGenerationLock) {
-                if (currentTuneTimingGen != gen) return
-                val cur = currentTuneTiming ?: return
-                var next = cur
-                if (headers && next.responseHeadersMs == null) {
-                    next = next.copy(responseHeadersMs = nowMs)
-                }
-                if (firstPacket && next.firstPacketMs == null) {
-                    if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
-                    next = next.copy(firstPacketMs = nowMs)
-                }
-                if (firstKeyframe && next.firstKeyframeMs == null) {
-                    if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
-                    if (next.firstPacketMs == null) next = next.copy(firstPacketMs = nowMs)
-                    next = next.copy(firstKeyframeMs = nowMs)
-                }
-                if (firstDecoded && next.firstDecodedFrameMs == null) {
-                    if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
-                    if (next.firstPacketMs == null) next = next.copy(firstPacketMs = nowMs)
-                    if (next.firstKeyframeMs == null) next = next.copy(firstKeyframeMs = nowMs)
-                    next = next.copy(firstDecodedFrameMs = nowMs)
-                }
-                if (firstRendered && next.firstRenderedFrameMs == null) {
-                    if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
-                    if (next.firstPacketMs == null) next = next.copy(firstPacketMs = nowMs)
-                    if (next.firstKeyframeMs == null) next = next.copy(firstKeyframeMs = nowMs)
-                    if (next.firstDecodedFrameMs == null) next = next.copy(firstDecodedFrameMs = nowMs)
-                    next = next.copy(firstRenderedFrameMs = nowMs)
-                }
-                if (next !== cur) currentTuneTiming = next
-            }
+            tuneTimingTracker.mark(slotId, gen, stage, hasConfirmedVideoDims = hasConfirmedVideoDims)
         }
 
         private fun recordFirstVideoOutput(gen: Long) {
@@ -1158,7 +1137,7 @@ class LibMpvPlaybackEngine(
                 updateSlotState(slotId) { it.copy(firstFrameRendered = true, isConnecting = false, isRadio = false) }
                 request
             }
-            recordTuneTimingStage(gen, firstRendered = true)
+            markTuneStage(gen, TuneTimingStage.FIRST_RENDERED_FRAME, hasConfirmedVideoDims = true)
             // A reused libmpv handle can coalesce true → true across consecutive interlaced
             // files. Inspect the first owned frame even when no property event was delivered.
             refreshInterlace(gen)
@@ -1335,8 +1314,14 @@ class LibMpvPlaybackEngine(
             val thread = Thread {
                 val api = LibMpvNative.api
                 var nextSampleMs = Long.MIN_VALUE
+                var formatGeneration: Long? = null
+                var formatDeadlineMs = 0L
                 while (!released.get() && !stopFlag.get() && mpvPtr == mpv) {
                     val nowMs = System.nanoTime() / 1_000_000L
+                    if (formatGeneration != null && nowMs >= formatDeadlineMs) {
+                        if (formatGeneration == openGeneration.get()) syncVideoDimensions(mpv)
+                        formatGeneration = null
+                    }
                     if (nowMs >= nextSampleMs) {
                         nextSampleMs = nowMs + 1_000L
                         val sampleGen = openGeneration.get()
@@ -1346,7 +1331,8 @@ class LibMpvPlaybackEngine(
                         refreshSeekableRange(mpv, sampleGen, nowMs, force = false)
                     }
                     // P150: Wait up to the next 1 s sampling deadline (4 Hz -> ~1 Hz idle) while mpv_wakeup wakes teardown instantly.
-                    val waitSec = (nextSampleMs - (System.nanoTime() / 1_000_000L)).coerceIn(50L, 1_000L) / 1000.0
+                    val deadline = if (formatGeneration == null) nextSampleMs else minOf(nextSampleMs, formatDeadlineMs)
+                    val waitSec = (deadline - System.nanoTime() / 1_000_000L).coerceIn(1L, 1_000L) / 1000.0
                     val ev = api.mpv_wait_event(mpv, waitSec) ?: continue
                     if (released.get() || stopFlag.get() || mpvPtr !== mpv) break
                     val eid = ev.event_id
@@ -1382,7 +1368,8 @@ class LibMpvPlaybackEngine(
                             // The outgoing file can finish loading while a newer open is still resolving.
                             if (!ownsOutput(gen) || positionGen != gen) continue
                             lastObservedHttpError.set(null)
-                            recordTuneTimingStage(gen, headers = true, firstPacket = true)
+                            markTuneStage(gen, TuneTimingStage.RESPONSE_HEADERS)
+                            markTuneStage(gen, TuneTimingStage.FIRST_PACKET)
                             refreshTracksFromMpv(mpv)
                             applyQueuedExternalSubtitles(mpv, gen)
                             refreshSeekableRange(mpv, gen, System.nanoTime() / 1_000_000L, force = true)
@@ -1457,7 +1444,9 @@ class LibMpvPlaybackEngine(
                                 }
                             }
                             refreshSeekableRange(mpv, gen, System.nanoTime() / 1_000_000L, force = true)
-                            recordTuneTimingStage(gen, firstKeyframe = true, firstDecoded = true)
+                            val hasDims = nativeVideoW > 0 && nativeVideoH > 0
+                            markTuneStage(gen, TuneTimingStage.FIRST_KEYFRAME, hasConfirmedVideoDims = hasDims)
+                            markTuneStage(gen, TuneTimingStage.FIRST_DECODED_FRAME, hasConfirmedVideoDims = hasDims)
                             updateSlotState(slotId) { st ->
                                 st.copy(
                                     isBuffering = false,
@@ -1478,7 +1467,17 @@ class LibMpvPlaybackEngine(
                         LibMpvNative.MPV_EVENT_END_FILE -> handleEndFileEvent(mpv, api, ev)
                         LibMpvNative.MPV_EVENT_PROPERTY_CHANGE -> {
                             ev.data?.let { p ->
-                                handlePropertyEvent(mpv, MpvEventProperty.ByReference(p))
+                                val property = MpvEventProperty.ByReference(p)
+                                if (property.name in VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES &&
+                                    property.name !in MpvHdrMetadataExtractor.SCENE_MAX_PROPERTIES
+                                ) {
+                                    // Drain geometry and color changes for one frame, without starving continuous streams.
+                                    val gen = openGeneration.get()
+                                    if (formatGeneration != gen) formatDeadlineMs = System.nanoTime() / 1_000_000L + 16
+                                    formatGeneration = gen
+                                } else {
+                                    handlePropertyEvent(mpv, property)
+                                }
                             }
                         }
                     }
@@ -1706,17 +1705,21 @@ class LibMpvPlaybackEngine(
                     }
                 }
                 "demuxer-cache-duration" -> if (prop.format == LibMpvNative.MPV_FORMAT_DOUBLE) {
+                    val curGen = openGeneration.get()
                     cachedBufferSec = data.getDouble(0).coerceAtLeast(0.0)
-                    if (cachedBufferSec > 0.0) {
-                        recordTuneTimingStage(openGeneration.get(), headers = true, firstPacket = true)
+                    if (cachedBufferSec > 0.0 && ownsOutput(curGen) && positionGen == curGen) {
+                        markTuneStage(curGen, TuneTimingStage.RESPONSE_HEADERS)
+                        markTuneStage(curGen, TuneTimingStage.FIRST_PACKET)
                     }
                 }
                 "demuxer-cache-time" -> if (prop.format == LibMpvNative.MPV_FORMAT_DOUBLE) {
                     val endSec = data.getDouble(0)
                     if (endSec.isFinite() && endSec >= 0.0) {
+                        val curGen = openGeneration.get()
                         cachedCacheEndSec = endSec
-                        if (endSec > 0.0) {
-                            recordTuneTimingStage(openGeneration.get(), headers = true, firstPacket = true)
+                        if (endSec > 0.0 && ownsOutput(curGen) && positionGen == curGen) {
+                            markTuneStage(curGen, TuneTimingStage.RESPONSE_HEADERS)
+                            markTuneStage(curGen, TuneTimingStage.FIRST_PACKET)
                         }
                     }
                 }
@@ -1765,7 +1768,6 @@ class LibMpvPlaybackEngine(
                         syncVideoDimensions(mpv)
                     }
                 }
-                in VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES -> syncVideoDimensions(mpv)
                 "video-frame-info/interlaced" -> if (prop.format == LibMpvNative.MPV_FORMAT_FLAG && data.getInt(0) != 0) {
                     refreshInterlace(openGeneration.get())
                 }
@@ -1814,7 +1816,10 @@ class LibMpvPlaybackEngine(
                 )
                 VideoDimensionsSnapshot(w, h, fpsFloat, aspect, classified, dispW, dispH)
             } ?: return
-            recordTuneTimingStage(generation, firstKeyframe = true, firstDecoded = true)
+            if (ownsOutput(generation) && positionGen == generation) {
+                markTuneStage(generation, TuneTimingStage.FIRST_KEYFRAME, hasConfirmedVideoDims = true)
+                markTuneStage(generation, TuneTimingStage.FIRST_DECODED_FRAME, hasConfirmedVideoDims = true)
+            }
 
             val classified = snap.classified
             val isHdr = WindowsDisplayHdrController.isHdrPlaybackActive(classified.hdrFormat, classified.dolbyVisionProfile)
@@ -2196,8 +2201,10 @@ class LibMpvPlaybackEngine(
                         return
                     }
                     // A reopen keeps desiredPlayWhenReady: the user may have paused or resumed since the snapshot.
-                    pendingOpenGen = expectedOpenGen + 1L
-                    expectedOpenGen + 1L
+                    val nextGen = expectedOpenGen + 1L
+                    pendingOpenGen = nextGen
+                    resetTuneTimingLocked(nextGen)
+                    nextGen
                 }
             }
             renderPipeline.cancelIdleBufferReclaim()
@@ -3082,6 +3089,7 @@ class LibMpvPlaybackEngine(
                 stopGen = openGeneration.incrementAndGet()
                 externalPrepGen = stopGen
                 loadedOpenGen = 0L
+                tuneTimingTracker.clear(slotId)
                 desiredPlayWhenReady = false
                 currentRequest = null
                 pendingSmbFallbackUrl = null
@@ -3258,7 +3266,7 @@ class LibMpvPlaybackEngine(
 
         override fun capacityLeaseState(): SlotLeaseState = SlotLeaseState.UNMETERED
 
-        override fun tuneTimingBreakdown(): TuneTimingBreakdown? = currentTuneTiming
+        override fun tuneTimingBreakdown(): TuneTimingBreakdown? = tuneTimingTracker.snapshot(slotId)
 
         override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = synchronized(handleLifecycleLock) {
             if (released.get()) return@synchronized StreamDiagnosticsSnapshot.EMPTY
@@ -3423,14 +3431,29 @@ class LibMpvPlaybackEngine(
 
         fun clearPublishedFrames() = renderPipeline.clearPublishedFrames()
 
+        fun retire() {
+            released.set(true)
+        }
+
+        private var teardownStarted = false
+
         fun releaseInternal(teardownTimeoutMs: Long = 5_000L) {
+            try {
+                finishRelease(teardownTimeoutMs)
+            } finally {
+                retiring.remove(this)
+            }
+        }
+
+        private fun finishRelease(teardownTimeoutMs: Long) {
             synchronized(initLock) {
-                if (!released.compareAndSet(false, true)) return
+                if (teardownStarted) return
+                teardownStarted = true
+                released.set(true)
                 synchronized(openGenerationLock) {
                     externalPrepGen = openGeneration.incrementAndGet()
                     currentRequest = null
-                    currentTuneTiming = null
-                    currentTuneTimingGen = -1L
+                    tuneTimingTracker.clear(slotId)
                     resetSeekAndRangeState(clearConfirmed = true)
                 }
                 commandDispatcher.close()

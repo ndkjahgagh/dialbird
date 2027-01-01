@@ -39,9 +39,9 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.db.ChannelEntity
-import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.i18n.labelRes
 import com.dialbird.app.player.PlaybackEnginePreference
+import com.dialbird.app.ui.browse.DirectoryFilterKey
 import com.dialbird.app.ui.browse.filterDirectoryChannels
 import com.dialbird.app.ui.onboarding.SelectableChoiceTile
 import com.dialbird.app.ui.player.PlayerEngineOptions
@@ -263,42 +263,20 @@ class PlatformShellRemediationTest {
     }
 
     @Test
-    fun filterDirectoryChannelsMatchesCustomTitlesAndGroups() {
-        val ch = ChannelEntity(
-            channelId = "ch-1",
-            sourceId = "src-1",
-            streamRef = "https://example.invalid/live/1.ts",
-            title = "Raw Provider 101",
-            rawGroup = "Misc",
-            bucket = "other",
-            normBlob = "RAW PROVIDER 101 MISC",
-        )
-        val prefs = mapOf(
-            "ch-1" to ChannelPrefEntity(
-                channelId = "ch-1",
-                customTitle = "Hometown Sports",
-                customGroup = "Local Favorites",
-            ),
-        )
-        val byCustomTitle = filterDirectoryChannels(
-            baseChannels = listOf(ch),
-            query = "hometown",
-            ftsSearchChannelIds = null,
-            favoriteIds = emptySet(),
-            favoritesOnly = false,
-            channelPrefs = prefs,
-        )
-        assertEquals(listOf("ch-1"), byCustomTitle.map { it.channelId })
-
-        val byCustomGroup = filterDirectoryChannels(
-            baseChannels = listOf(ch),
-            query = "local favorites",
-            ftsSearchChannelIds = null,
-            favoriteIds = emptySet(),
-            favoritesOnly = false,
-            channelPrefs = prefs,
-        )
-        assertEquals(listOf("ch-1"), byCustomGroup.map { it.channelId })
+    fun sparseAndDenseDirectoryHitsPreserveOrderAndExcludeUnhealthyChannels() {
+        val channels = List(64) { ChannelEntity("ch-$it", "src", "https://example.invalid/$it", title = "Channel $it") }
+        val positions = channels.mapIndexed { i, ch -> ch.channelId to i }.toMap()
+        val sparse = setOf("ch-60", "missing", "ch-4", "ch-8")
+        val dense = sparse + (1..12).map { "missing-$it" }
+        for (hits in listOf(sparse, dense)) {
+            val key = DirectoryFilterKey(
+                channels, "local", hits, emptySet(), favoritesOnly = false,
+                unhealthyChannelIds = setOf("ch-8"), showUnhealthyFeeds = false,
+            )
+            val result = checkNotNull(filterDirectoryChannels(key, positions))
+            assertEquals(listOf("ch-4", "ch-60"), result.channels.map { it.channelId })
+            assertEquals(mapOf("ch-4" to 0, "ch-60" to 1), result.positions)
+        }
     }
 
     @Test

@@ -117,6 +117,7 @@ internal fun executePlayerRemoteAction(
         RemoteKeyAction.MULTI_VIEW -> {
             when {
                 state.canReturnToMultiView -> viewModel.returnToMultiView()
+                sp.isLiveStream -> viewModel.playback.startLiveMultiView()
                 state.multiViewBudget.isMultiViewSupported -> {
                     viewModel.closeSinglePlayer()
                     viewModel.selectSection(NavSection.MULTI_VIEW)

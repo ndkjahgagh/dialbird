@@ -532,17 +532,26 @@ class PeriodicSyncWorker(
                         startMode = com.dialbird.app.recording.RecordingStartMode.BACKGROUND,
                         effectiveGuideIds = autoDvrEffectiveGuideIds,
                         retimeFn = { decision ->
-                            val retimed = com.dialbird.app.recording.RecordingScheduler.retimeScheduledRecording(
-                                context = applicationContext,
-                                recordingId = decision.recordingId,
-                                newStartMs = decision.newStartMs,
-                                newEndMs = decision.newEndMs,
-                                newTitle = decision.newTitle,
-                                programUid = decision.programUid,
-                                startMode = com.dialbird.app.recording.RecordingStartMode.BACKGROUND,
-                            )
-                            if (!retimed) {
-                                throw IllegalStateException("Background Auto-DVR retime failed for ${decision.recordingId}")
+                            when (
+                                val outcome = com.dialbird.app.recording.RecordingScheduler.retimeScheduledRecording(
+                                    context = applicationContext,
+                                    recordingId = decision.recordingId,
+                                    newStartMs = decision.newStartMs,
+                                    newEndMs = decision.newEndMs,
+                                    newTitle = decision.newTitle,
+                                    programUid = decision.programUid,
+                                    startMode = com.dialbird.app.recording.RecordingStartMode.BACKGROUND,
+                                )
+                            ) {
+                                is com.dialbird.app.recording.RecordingScheduler.RetimeOutcome.Retimed,
+                                is com.dialbird.app.recording.RecordingScheduler.RetimeOutcome.StartedNow,
+                                is com.dialbird.app.recording.RecordingScheduler.RetimeOutcome.Skipped,
+                                -> Unit
+                                is com.dialbird.app.recording.RecordingScheduler.RetimeOutcome.AlarmFailed -> {
+                                    throw IllegalStateException(
+                                        "Background Auto-DVR retime alarm failed for ${decision.recordingId}: ${outcome.reason}",
+                                    )
+                                }
                             }
                         },
                     )

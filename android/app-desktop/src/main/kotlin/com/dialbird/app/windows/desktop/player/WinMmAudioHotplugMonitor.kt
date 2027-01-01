@@ -114,6 +114,8 @@ internal class WinMmAudioHotplugMonitor(
             f != null && !f.isCancelled && !f.isDone
         }
 
+    private var session = 0L
+
     fun updateActiveSlots(active: Boolean) {
         if (closed.get()) return
         val activeMonitor = monitor ?: return
@@ -124,39 +126,38 @@ internal class WinMmAudioHotplugMonitor(
             if (closed.get()) return
             if (active) {
                 if (scheduledFuture == null || scheduledFuture?.isCancelled == true || scheduledFuture?.isDone == true) {
-                    lastSnapshot = runCatching { activeMonitor.snapshot() }.getOrNull()
+                    val currentSession = ++session
+                    lastSnapshot = null
                     val exec = executor ?: Executors.newSingleThreadScheduledExecutor { r ->
                         Thread(r, "dialbird-audio-hotplug").apply { isDaemon = true }
                     }.also { executor = it }
                     scheduledFuture = runCatching {
                         exec.scheduleWithFixedDelay(
-                            { pollOnce(activeMonitor) },
-                            pollIntervalMs,
+                            { pollOnce(activeMonitor, currentSession) },
+                            0L,
                             pollIntervalMs,
                             TimeUnit.MILLISECONDS,
                         )
                     }.getOrNull()
                 }
             } else {
+                session++
                 scheduledFuture?.cancel(false)
                 scheduledFuture = null
             }
         }
     }
 
-    private fun pollOnce(activeMonitor: DesktopAudioEndpointMonitor) {
-        if (closed.get() || !hasActiveSlots()) {
-            updateActiveSlots(false)
-            return
-        }
+    private fun pollOnce(activeMonitor: DesktopAudioEndpointMonitor, expected: Long) {
+        if (closed.get() || !hasActiveSlots()) return
         val current = runCatching { activeMonitor.snapshot() }.getOrNull() ?: return
-        val prev = lastSnapshot
-        if (prev != null && prev != current) {
+        val changed = synchronized(lock) {
+            if (closed.get() || expected != session) return
+            val previous = lastSnapshot
             lastSnapshot = current
-            onHotplugChanged()
-        } else if (prev == null) {
-            lastSnapshot = current
+            previous != null && previous != current
         }
+        if (changed) onHotplugChanged()
     }
 
     override fun close() {

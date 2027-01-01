@@ -65,6 +65,7 @@ import kotlinx.coroutines.withTimeout
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -87,6 +88,15 @@ import kotlin.test.fail
 class EpgAndNasScaleBenchmarkTest {
 
     // ==================== TEST 1: 5,000-CHANNEL / 2-SOURCE / 100-FOLLOW EPG BENCHMARK ====================
+
+    private fun emitGuideTvgIdsChangedViaCoreData(changedTvgIds: Set<String>) {
+        val cls = Class.forName("com.dialbird.app.data.ingest.EpgSyncCoordinator")
+        val instance = cls.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+        val method = cls.declaredMethods.first {
+            it.name.startsWith("emitGuideTvgIdsChanged") && it.parameterCount == 1
+        }.apply { isAccessible = true }
+        method.invoke(instance, changedTvgIds)
+    }
 
     private suspend fun driveUntil(
         what: String,
@@ -377,11 +387,80 @@ class EpgAndNasScaleBenchmarkTest {
                         afterNarrowFollowed.lastLoadedProgramRows in 1..10,
                         "Followed narrow refresh must load <= 10 rows, got ${afterNarrowFollowed.lastLoadedProgramRows}",
                     )
-                    assertTrue(
-                        afterNarrowFollowed.lastFollowEvaluations <= 1,
-                        "Follow evaluation on narrow update must stay bounded (<= 1), got ${afterNarrowFollowed.lastFollowEvaluations}",
+                    assertEquals(
+                        1,
+                        afterNarrowFollowed.lastFollowEvaluations,
+                        "Follow evaluation on narrow update to a followed station must execute exactly once",
                     )
                     assertTrue(afterNarrowFollowed.lastRefreshDurationMs >= 0L)
+                    // Step 2C (C-H4 & C-H5): Verify SyncRepository listener wiring and concurrent full-revision bump.
+                    val existing99 = db.epgProgramDao().getOverlappingForChannel(
+                        sourceId = srcA.id,
+                        tvgIdLower = "tvg-a-0099",
+                        windowStart = startSec - 1_000L,
+                        windowEnd = startSec + 1_000L,
+                    )
+                    assertEquals(1, existing99.size)
+                    db.epgProgramDao().deleteByIds(existing99.map { it.id })
+                    db.epgProgramDao().insertBatch(
+                        listOf(
+                            EpgProgramEntity(
+                                sourceId = srcA.id,
+                                tvgIdLower = "tvg-a-0099",
+                                startEpochSec = startSec - 600L,
+                                endEpochSec = startSec + 7_600L,
+                                title = "Listener Wired Update 0099",
+                            ),
+                        ),
+                    )
+                    val beforeListener = created.epgGuide.refreshTelemetry
+                    created.epgGuide.attachGuideInvalidationListener()
+                    // Step 2C.1 (C-H4): Drive narrow update end-to-end through SyncRepository's registered listener.
+                    emitGuideTvgIdsChangedViaCoreData(setOf("tvg-a-0099"))
+                    driveUntil("SyncRepository listener narrow update 0099", scheduler, platform) {
+                        val u99 = created.uiState.value.epgByChannelId["ch-a-0099"]?.firstOrNull()
+                        created.epgGuide.refreshTelemetry.refreshCount > beforeListener.refreshCount &&
+                            u99?.title == "Listener Wired Update 0099"
+                    }
+                    assertTrue(
+                        created.epgGuide.refreshTelemetry.lastWasNarrowInvalidation,
+                        "SyncRepository listener narrow update must take narrow path when epgRevision is unchanged",
+                    )
+                    // Step 2C.2 (C-H5): Trigger concurrent full revision bump + listener narrow emission.
+                    val beforeConcurrentBump = created.epgGuide.refreshTelemetry
+                    val existing100 = db.epgProgramDao().getOverlappingForChannel(
+                        sourceId = srcA.id,
+                        tvgIdLower = "tvg-a-0100",
+                        windowStart = startSec - 1_000L,
+                        windowEnd = startSec + 1_000L,
+                    )
+                    assertEquals(1, existing100.size)
+                    db.epgProgramDao().deleteByIds(existing100.map { it.id })
+                    db.epgProgramDao().insertBatch(
+                        listOf(
+                            EpgProgramEntity(
+                                sourceId = srcA.id,
+                                tvgIdLower = "tvg-a-0100",
+                                startEpochSec = startSec - 600L,
+                                endEpochSec = startSec + 7_700L,
+                                title = "Concurrent Full Bump 0100",
+                            ),
+                        ),
+                    )
+                    SyncRepository.invalidateGuideProjection()
+                    emitGuideTvgIdsChangedViaCoreData(setOf("tvg-a-0099"))
+                    driveUntil("concurrent full revision bump beats narrow path", scheduler, platform) {
+                        val u99 = created.uiState.value.epgByChannelId["ch-a-0099"]?.firstOrNull()
+                        val u100 = created.uiState.value.epgByChannelId["ch-a-0100"]?.firstOrNull()
+                        created.epgGuide.refreshTelemetry.refreshCount > beforeConcurrentBump.refreshCount &&
+                            u99?.title == "Listener Wired Update 0099" &&
+                            u100?.title == "Concurrent Full Bump 0100"
+                    }
+                    assertFalse(
+                        created.epgGuide.refreshTelemetry.lastWasNarrowInvalidation,
+                        "Concurrent epgRevision bump MUST force full warm refresh instead of swallowing revision on narrow path",
+                    )
+                    created.epgGuide.detachGuideInvalidationListener()
                 } finally {
                     collectorScope.cancel()
                 }
@@ -404,7 +483,11 @@ class EpgAndNasScaleBenchmarkTest {
                 assertEquals(correctedTitle, refreshedSummaries[targetChannelId]?.firstOrNull()?.title)
                 assertEquals(correctedEndSec, refreshedSummaries[targetChannelId]?.firstOrNull()?.endEpochSec)
                 for (ch in channels) {
-                    if (ch.channelId == targetChannelId || ch.channelId == unfollowedChannelId) continue
+                    if (ch.channelId == targetChannelId ||
+                        ch.channelId == unfollowedChannelId ||
+                        ch.channelId == "ch-a-0099" ||
+                        ch.channelId == "ch-a-0100"
+                    ) continue
                     assertEquals(
                         baselineUiSummaries[ch.channelId]?.map { it.title to it.endEpochSec },
                         refreshedSummaries[ch.channelId]?.map { it.title to it.endEpochSec },

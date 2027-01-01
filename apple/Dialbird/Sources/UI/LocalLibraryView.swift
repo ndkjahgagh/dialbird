@@ -51,7 +51,7 @@ struct LocalLibraryView: View {
                     bannerCard(text: status, isError: false)
                 }
 
-                if let err = local.errorMessage, !err.isEmpty {
+                if let err = model.localMediaOperationError ?? local.errorMessage, !err.isEmpty {
                     bannerCard(text: err, isError: true)
                 }
 

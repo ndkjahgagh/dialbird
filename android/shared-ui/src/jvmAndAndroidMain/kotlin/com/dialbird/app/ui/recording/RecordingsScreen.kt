@@ -38,6 +38,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -72,6 +75,7 @@ import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.*
 import com.dialbird.app.vm.DispatcharrPlayback
 import com.dialbird.shared.ui.generated.resources.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.emptyFlow
@@ -174,6 +178,7 @@ internal fun PendingDispatcharrBookingCard(
                 text = stringResource(Res.string.recordings_dispatcharr_quarantined_body),
                 color = DialbirdGold,
                 fontSize = 12.sp,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             )
         }
         if (booking.lastError.isNotBlank()) {
@@ -562,6 +567,10 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
         fallbackTarget = listEntry,
         enabled = state.isTvDevice,
     )
+    val bookingActionErrorFallback = stringResource(
+        Res.string.common_error_prefix,
+        stringResource(Res.string.recordings_status_failed),
+    )
     LazyColumn(
         state = listState,
         modifier = Modifier.focusRequester(listEntry).focusRestorer(),
@@ -716,13 +725,40 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                     activeLocale = activeLocale,
                     mutationRestricted = mutationRestricted,
                     onRecheck = { sourceId ->
-                        trashScope.launch { viewModel.reconcilePendingDispatcharrBookings(sourceId) }
+                        trashScope.launch {
+                            try {
+                                viewModel.reconcilePendingDispatcharrBookings(sourceId)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                viewModel.showToast(bookingActionErrorFallback)
+                            }
+                        }
                     },
                     onRetry = { requestId ->
-                        trashScope.launch { viewModel.retryPendingDispatcharrBooking(requestId) }
+                        trashScope.launch {
+                            try {
+                                val err = viewModel.retryPendingDispatcharrBooking(requestId)
+                                if (!err.isNullOrBlank()) {
+                                    viewModel.showToast(err)
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                viewModel.showToast(bookingActionErrorFallback)
+                            }
+                        }
                     },
                     onDismiss = { requestId ->
-                        trashScope.launch { viewModel.dismissPendingDispatcharrBooking(requestId) }
+                        trashScope.launch {
+                            try {
+                                viewModel.dismissPendingDispatcharrBooking(requestId)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                viewModel.showToast(bookingActionErrorFallback)
+                            }
+                        }
                     },
                 )
             }

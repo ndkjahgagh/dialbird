@@ -80,7 +80,11 @@ fun LanSetupModal(
     // P1-19: AdaptiveDialogScaffold provides window-focus-aware frame-retry TV focus and pinned footer.
     AdaptiveDialogScaffold(
         secure = true,
-        title = stringResource(if (lanSetup.isCloneShareMode) Res.string.tv_clone_share_title else Res.string.source_lan_title),
+        title = stringResource(when {
+            lanSetup.isCompanionMode -> Res.string.phone_remote_start
+            lanSetup.isCloneShareMode -> Res.string.tv_clone_share_title
+            else -> Res.string.source_lan_title
+        }),
         onDismissRequest = onDismiss,
         maxWidth = if (shortViewport) 720.dp else 540.dp,
         initialFocusRequester = doneFocus,
@@ -185,7 +189,7 @@ fun LanSetupModal(
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                 )
-                if (!lanSetup.isCloneShareMode && lanSetup.url.isNotBlank()) {
+                if (!lanSetup.isCompanionMode && !lanSetup.isCloneShareMode && lanSetup.url.isNotBlank()) {
                     Text(
                         stringResource(Res.string.source_lan_editor_hint, LocaleFormatters.bidiWrap("${lanSetup.url}/editor", isRtl)),
                         color = DialbirdLiveGreen,
@@ -196,6 +200,7 @@ fun LanSetupModal(
                 Text(
                     stringResource(
                         when {
+                            lanSetup.isCompanionMode -> Res.string.phone_remote_how
                             lanSetup.isCloneShareMode && lanSetup.cloneIncludesCredentials -> Res.string.tv_clone_share_instructions_creds
                             lanSetup.isCloneShareMode -> Res.string.tv_clone_share_instructions_sanitized
                             else -> Res.string.source_lan_instructions

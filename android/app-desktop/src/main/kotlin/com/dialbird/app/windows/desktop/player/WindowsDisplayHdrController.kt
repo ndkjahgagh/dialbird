@@ -872,20 +872,6 @@ class WindowsDisplayHdrController(
         @JvmField var monitorDevicePath: CharArray = CharArray(128)
     }
 
-    @Structure.FieldOrder("header", "value", "colorEncoding", "bitsPerColorChannel")
-    internal class DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO : Structure() {
-        @JvmField var header: DISPLAYCONFIG_DEVICE_INFO_HEADER = DISPLAYCONFIG_DEVICE_INFO_HEADER()
-        @JvmField var value: Int = 0
-        @JvmField var colorEncoding: Int = 0
-        @JvmField var bitsPerColorChannel: Int = 0
-    }
-
-    @Structure.FieldOrder("header", "enableAdvancedColor")
-    internal class DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE : Structure() {
-        @JvmField var header: DISPLAYCONFIG_DEVICE_INFO_HEADER = DISPLAYCONFIG_DEVICE_INFO_HEADER()
-        @JvmField var enableAdvancedColor: Int = 0
-    }
-
     private interface User32DisplayConfig : StdCallLibrary {
         fun GetDisplayConfigBufferSizes(
             flags: Int,
@@ -922,12 +908,7 @@ class WindowsDisplayHdrController(
 
         const val DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME = 1
         const val DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2
-        const val DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO = 9
-        const val DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE = 10
 
-        const val ADV_COLOR_SUPPORTED_MASK = 0x1
-        const val ADV_COLOR_ENABLED_MASK = 0x2
-        const val ADV_COLOR_FORCE_DISABLED_MASK = 0x8
 
         const val DISPLAYCONFIG_PATH_INFO_SIZE = 72L
         const val DISPLAYCONFIG_MODE_INFO_SIZE = 64L

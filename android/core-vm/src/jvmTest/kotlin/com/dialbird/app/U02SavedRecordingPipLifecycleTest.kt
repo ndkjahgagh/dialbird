@@ -159,14 +159,21 @@ class U02SavedRecordingPipLifecycleTest {
             assertEquals(0, store.hostLifecycle.backgroundPipEndedRevision.value)
             assertEquals(0, callbacks.get())
 
+            val ownerToken = store.currentSavedRecordingPipToken()
+            assertTrue("active saved recording PiP must own a non-zero token", ownerToken != 0L)
+            // C-M19: Null wildcard must NOT stop an active saved-recording PiP session owning a token.
             store.onPictureInPictureStoppedWhileBackgrounded()
+            assertEquals("null wildcard must be ignored while saved recording PiP owns a token", 0, engine.slot0.pauses.get())
+            assertTrue(store.hostLifecycle.savedRecordingPipActive)
+
+            store.onPictureInPictureStoppedWhileBackgrounded(ownerToken)
             assertEquals("closing PiP in background must pause saved recording once", 1, engine.slot0.pauses.get())
             assertFalse(store.hostLifecycle.savedRecordingPipActive)
             assertEquals(1, store.hostLifecycle.backgroundPipEndedRevision.value)
             assertEquals(1, callbacks.get())
 
             // Duplicate stop callback must be idempotent (single pause + single progress-save signal).
-            store.onPictureInPictureStoppedWhileBackgrounded()
+            store.onPictureInPictureStoppedWhileBackgrounded(ownerToken)
             assertEquals(1, engine.slot0.pauses.get())
             assertEquals(1, store.hostLifecycle.backgroundPipEndedRevision.value)
             assertEquals(1, callbacks.get())

@@ -125,6 +125,13 @@ object DvrPaddingPolicy {
     val PRE_OPTIONS_MIN: List<Int> = listOf(0, 2, 5)
     val POST_OPTIONS_MIN: List<Int> = listOf(0, 5, 15, 30, 60)
 
+    // Preserve saved values from other clients without widening the guide's booking-match rules.
+    fun preChoices(saved: Int): List<Int> = choices(PRE_OPTIONS_MIN, clampPre(saved))
+    fun postChoices(saved: Int): List<Int> = choices(POST_OPTIONS_MIN, clampPost(saved))
+
+    private fun choices(presets: List<Int>, saved: Int): List<Int> =
+        if (saved in presets) presets else (presets + saved).sorted()
+
     fun clampPre(m: Int): Int = m.coerceIn(0, 15)
     fun clampPost(m: Int): Int = m.coerceIn(0, 120)
 }

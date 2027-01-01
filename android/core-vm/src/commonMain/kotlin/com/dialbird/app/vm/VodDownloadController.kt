@@ -584,14 +584,17 @@ class VodDownloadController(
         title: String,
         containerExt: String,
     ): Boolean {
-        if (managerOverride == null) {
-            val dirPath = platform.downloadsDirPath()?.trim()?.takeIf { it.isNotEmpty() } ?: return false
-            if (runCatching { dirPath.toPath() }.isFailure) return false
-        }
-        return runCatching {
+        val dirPath = platform.downloadsDirPath()?.trim()?.takeIf { it.isNotEmpty() }
+        if (managerOverride == null && dirPath == null) return false
+        val pathValid = runCatching {
             manager.resolveSafeTargetPath(downloadId, title, containerExt.ifBlank { "mp4" })
             true
         }.getOrDefault(false)
+        if (!pathValid) return false
+        if (dirPath == null) return true
+        // LOW-21: Verify directory exists/is writable and has usable space above reserve before
+        // closing an active 1-connection stream.
+        return VodDownloadManager.isStorageDirReady(dirPath)
     }
 
     /**
@@ -671,7 +674,7 @@ class VodDownloadController(
     private fun notifyDownloadCompletion(done: VodDownloadEntity) {
         if (done.status == VodDownloadEntity.STATUS_COMPLETED) {
             // P04: Surface missing mandatory (forced or selected) external subtitle warning before advertising ready.
-            val subWarning = VodDownloadManager.missingMandatorySubtitleWarning(done)
+            val subWarning = missingMandatorySubtitleWarning(done)
             if (subWarning != null) {
                 toasts.showToast(subWarning)
             } else {
@@ -860,7 +863,7 @@ class VodDownloadController(
 
     /** Viewer-facing diagnostic warning when mandatory (forced or selected) external subtitles are missing (P04). */
     fun missingMandatorySubtitleWarning(entry: VodDownloadEntity): String? =
-        Companion.missingMandatorySubtitleWarning(entry)
+        strings.offlineSubtitleWarning(entry)
 
     /** True only when [entry] is completed AND has no missing mandatory offline subtitles (P04). */
     fun isOfflineDownloadReadyWithMandatorySubtitles(entry: VodDownloadEntity): Boolean =

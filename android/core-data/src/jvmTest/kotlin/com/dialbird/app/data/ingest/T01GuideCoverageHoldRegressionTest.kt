@@ -21,12 +21,15 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Path.Companion.toPath
 
 /**
  * Permanent regression suite for T01 (XMLTV & inline guide coverage hold):
@@ -624,5 +627,203 @@ class T01GuideCoverageHoldRegressionTest {
             stationDigest = GuideCoverageGuard.computeStationDigest(halfOverlapIds),
         )
         assertTrue(GuideCoverageGuard.isCompatibleHeldConfirmation(heldWithIds, halfOverlap, "\"v2\"|", 2_000L))
+
+        // Empty incoming identity must also fail closed even when distinctStations > 0.
+        val emptyIncoming = incomingTen.copy(stationIds = emptyList(), stationDigest = "", stationSketch = "")
+        assertFalse(GuideCoverageGuard.hasMaterialStationOverlap(heldWithIds, emptyIncoming))
+    }
+
+    @Test
+    fun minHashSketchPreventsFalseConfirmAndFalseHoldAbove256Stations() {
+        // B-H6 False-confirm case: 456 held (aaa001..aaa256 + b001..b200) vs 456 incoming (aaa001..aaa128 + z001..z328).
+        // True overlap = 128/456 = 28% (<50%); old alphabetical .take(256) falsely returned true (128/256 = 50%).
+        val heldFalseConfirmIds = ((1..256).map { "aaa${it.toString().padStart(3, '0')}" } +
+            (1..200).map { "b${it.toString().padStart(3, '0')}" }).sorted()
+        val incFalseConfirmIds = ((1..128).map { "aaa${it.toString().padStart(3, '0')}" } +
+            (1..328).map { "z${it.toString().padStart(3, '0')}" }).sorted()
+        val heldFc = FeedGuideBaseline(
+            acceptedDistinctStations = 1000,
+            acceptedStationHours = 1000.0,
+            acceptedProgramCount = 1000,
+            heldCandidateStations = heldFalseConfirmIds.size,
+            heldCandidateStationHours = 456.0,
+            heldCandidateProgramCount = 456,
+            heldCandidateFingerprint = "456:456:4560",
+            heldCandidateValidator = "\"v1\"|",
+            heldCandidateBodyDigest = "d1",
+            heldAtEpochMs = 1_000L,
+            heldCandidateStationDigest = GuideCoverageGuard.computeStationDigest(heldFalseConfirmIds),
+            heldCandidateStationSketch = StationOverlapSketch.encode(heldFalseConfirmIds),
+        )
+        val incFc = FeedCoverageMetrics(
+            distinctStations = incFalseConfirmIds.size,
+            stationHours = 456.0,
+            programCount = 456,
+            fingerprint = "456:456:4560",
+            bodyDigest = "d2",
+            stationDigest = GuideCoverageGuard.computeStationDigest(incFalseConfirmIds),
+            stationSketch = StationOverlapSketch.encode(incFalseConfirmIds),
+        )
+        assertFalse(
+            GuideCoverageGuard.hasMaterialStationOverlap(heldFc, incFc),
+            "28% overlap across 456 stations must NEVER confirm a contraction",
+        )
+
+        // B-H6 False-hold case: 500 held (b001..b500) vs 500 incoming (a001..a200 + b001..b300).
+        // True overlap = 300/500 = 60% (>=50%); old alphabetical .take(256) falsely held (56/256 = 21.8%).
+        val heldFalseHoldIds = (1..500).map { "b${it.toString().padStart(3, '0')}" }
+        val incFalseHoldIds = ((1..200).map { "a${it.toString().padStart(3, '0')}" } +
+            (1..300).map { "b${it.toString().padStart(3, '0')}" }).sorted()
+        val heldFh = heldFc.copy(
+            heldCandidateStations = heldFalseHoldIds.size,
+            heldCandidateStationHours = 500.0,
+            heldCandidateProgramCount = 500,
+            heldCandidateStationDigest = GuideCoverageGuard.computeStationDigest(heldFalseHoldIds),
+            heldCandidateStationSketch = StationOverlapSketch.encode(heldFalseHoldIds),
+        )
+        val incFh = incFc.copy(
+            distinctStations = incFalseHoldIds.size,
+            stationHours = 500.0,
+            programCount = 500,
+            stationDigest = GuideCoverageGuard.computeStationDigest(incFalseHoldIds),
+            stationSketch = StationOverlapSketch.encode(incFalseHoldIds),
+        )
+        assertTrue(
+            GuideCoverageGuard.hasMaterialStationOverlap(heldFh, incFh),
+            "60% overlap across 500 stations must confirm a permanent contraction",
+        )
+
+        // Cross-boundary e1: (60 stations) vs m1: (66 stations, 50 shared -> 50/66 = 75.8% overlap) must confirm.
+        val e1Ids = (1..60).map { "st$it" }
+        val m1Ids = (11..76).map { "st$it" }
+        assertTrue(
+            StationOverlapSketch.hasMaterialOverlap(
+                sketchA = StationOverlapSketch.encode(e1Ids),
+                countA = e1Ids.size,
+                sketchB = StationOverlapSketch.encode(m1Ids),
+                countB = m1Ids.size,
+            ),
+        )
+    }
+
+    @Test
+    fun guideHealthStoreCompactsOversizedLegacyFileWithoutWipingUnrelatedSources() {
+        val tempDir = java.nio.file.Files.createTempDirectory("dialbird-t01-health-").toFile()
+        try {
+            val file = java.io.File(tempDir, GuideHealthStore.FILE_NAME)
+            val path = file.absolutePath.toPath()
+            val hugeIds = (1..256).map { "channel-station-long-id-$it.us-east" }
+            // Write a >256 KiB legacy JSON file with 60 entries containing raw 256-ID arrays.
+            val legacyEntries = (1..60).map { idx ->
+                SourceGuideHealthEntry(
+                    sourceId = "src-$idx",
+                    sourceName = "Source $idx",
+                    hasHeldGuideFeed = true,
+                    updatedAtMs = 1_000L + idx,
+                    feedBaselines = mapOf(
+                        "0" to FeedGuideBaseline(
+                            acceptedDistinctStations = 500,
+                            acceptedStationHours = 500.0,
+                            acceptedProgramCount = 500,
+                            heldCandidateStations = 256,
+                            heldCandidateStationHours = 256.0,
+                            heldCandidateProgramCount = 256,
+                            heldCandidateFingerprint = "256:256:2560",
+                            heldAtEpochMs = 2_000L + idx,
+                            heldCandidateStationIds = hugeIds,
+                        ),
+                    ),
+                )
+            }
+            val oversizedText = Json { encodeDefaults = true }.encodeToString(legacyEntries)
+            assertTrue(oversizedText.encodeToByteArray().size > GuideHealthStore.MAX_DISK_BYTES)
+            file.writeText(oversizedText)
+
+            val reloaded = GuideHealthStore(storagePath = path)
+            val snap = reloaded.snapshot()
+            assertEquals(60, snap.size, "Oversized legacy file must compact and retain all entries")
+            assertTrue(file.length() <= GuideHealthStore.MAX_DISK_BYTES, "Compacted file must fit <= 256 KiB")
+            val sampleBaseline = assertNotNull(snap["src-1"]?.feedBaselines?.get("0"))
+            assertTrue(sampleBaseline.heldCandidateStationSketch.isNotBlank())
+            assertTrue(sampleBaseline.heldCandidateStationIds.isEmpty())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun guideHealthPolicyPreservesDepthAndLogoDiagnosticsAcrossErrorBranchesAndAggregatesExtraDepth() {
+        val src = PlaylistSourceEntity(
+            id = "s1",
+            name = "Src 1",
+            sourceType = SourceType.M3U_PLAYLIST.name,
+            classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+            lastSyncEpochSec = 1_000L,
+            lastSyncChannelCount = 10,
+            lastSyncEpgCount = 0,
+        )
+        val extra = ExtraEpgSourceEntity(
+            id = "ex1",
+            name = "Extra 1",
+            epgUrl = "https://guide.example.com/ex.xml",
+            enabled = true,
+        )
+        val logos = LogoDiagnosticsSummary(totalVisibleChannels = 10, missingLogoUrlCount = 4, logoLoadFailureCount = 1)
+        val srcEntry = SourceGuideHealthEntry(
+            sourceId = "s1",
+            sourceName = "Src 1",
+            epgConfigured = true,
+            lastGuideAttemptEpochSec = 1_000L,
+            programsParsedRaw = 100,
+            programsKept = 0,
+            programsUnmatchedChannel = 100,
+            depthMetrics = GuideDepthMetrics(onNowCount = 2),
+            logoDiagnostics = logos,
+        )
+        val extraEntry = SourceGuideHealthEntry(
+            sourceId = GuideHealthStore.extraEpgKey("ex1")!!,
+            sourceName = "Extra 1",
+            depthMetrics = GuideDepthMetrics(onNowCount = 3, inferredEndCount = 1),
+        )
+        val unmatched = GuideHealthPolicy.evaluate(
+            enabledSources = listOf(src),
+            entriesBySourceId = mapOf("s1" to srcEntry, extraEntry.sourceId to extraEntry),
+            extraEpgSources = listOf(extra),
+            totalVisibleChannels = 10,
+            totalGuidePrograms = 0,
+            isSyncing = false,
+            nowEpochSec = 1_000L,
+        )
+        assertEquals(GuideHealthStatus.NO_CHANNELS_MATCHED, unmatched.status)
+        assertEquals(logos, unmatched.logoDiagnostics)
+        assertEquals(GuideDepthMetrics(onNowCount = 5, inferredEndCount = 1), unmatched.depthMetrics)
+
+        val noGuideEntry = srcEntry.copy(epgConfigured = false, programsParsedRaw = 0, programsUnmatchedChannel = 0)
+        val noGuide = GuideHealthPolicy.evaluate(
+            enabledSources = listOf(src),
+            entriesBySourceId = mapOf("s1" to noGuideEntry),
+            extraEpgSources = emptyList(),
+            totalVisibleChannels = 10,
+            totalGuidePrograms = 0,
+            isSyncing = false,
+            nowEpochSec = 1_000L,
+        )
+        assertEquals(GuideHealthStatus.NO_GUIDE_CONFIGURED, noGuide.status)
+        assertEquals(logos, noGuide.logoDiagnostics)
+        assertEquals(2, noGuide.depthMetrics.onNowCount)
+
+        val staleZeroEntry = srcEntry.copy(lastGuideSuccessEpochSec = 900L, programsParsedRaw = 0, programsUnmatchedChannel = 0)
+        val staleZero = GuideHealthPolicy.evaluate(
+            enabledSources = listOf(src),
+            entriesBySourceId = mapOf("s1" to staleZeroEntry, extraEntry.sourceId to extraEntry),
+            extraEpgSources = listOf(extra),
+            totalVisibleChannels = 10,
+            totalGuidePrograms = 0,
+            isSyncing = false,
+            nowEpochSec = 1_000L,
+        )
+        assertEquals(GuideHealthStatus.GUIDE_STALE, staleZero.status)
+        assertEquals(logos, staleZero.logoDiagnostics)
+        assertEquals(5, staleZero.depthMetrics.onNowCount)
     }
 }

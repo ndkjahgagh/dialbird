@@ -128,7 +128,7 @@ private fun GuideContent(
     LaunchedEffect(previewVisible, if (compactGuide) state.guidePreviewChannelId else null) {
         if (!previewVisible) viewModel.stopGuidePreview()
     }
-    LaunchedEffect(state.visibleChannels, state.guidePreviewChannelId) {
+    LaunchedEffect(SnapshotKey(state.visibleChannels), state.guidePreviewChannelId) {
         val prevId = state.guidePreviewChannelId
         if (prevId != null && prevId !in viewModel.visiblePositions(state.visibleChannels)) {
             viewModel.stopGuidePreview()
@@ -188,7 +188,7 @@ private fun GuideContent(
         selectedBucket = state.selectedBucket,
         unhealthyChannelIds = state.unhealthyChannelIds,
         showUnhealthyFeeds = state.showUnhealthyFeeds,
-        favoriteOrderIds = remember(state.favoriteOrderIds, state.favoriteChannelIds) {
+        favoriteOrderIds = remember(SnapshotKey(state.favoriteOrderIds), SnapshotKey(state.favoriteChannelIds)) {
             guideFavoriteOrder(state.favoriteOrderIds, state.favoriteChannelIds)
         },
         showFavoritesOnly = showFavoritesOnly,
@@ -206,7 +206,7 @@ private fun GuideContent(
     val rowIndexById = resolvedProjection.projection.rowIndexById
     val distinctBuckets = remember(state.buckets) { state.buckets.distinct() }
 
-    LaunchedEffect(isProjectionReady, rowIndexById, state.guidePreviewChannelId) {
+    LaunchedEffect(isProjectionReady, SnapshotKey(rowIndexById), state.guidePreviewChannelId) {
         if (!isProjectionReady) return@LaunchedEffect
         val prevId = state.guidePreviewChannelId
         if (prevId != null && prevId !in rowIndexById) {
@@ -347,7 +347,7 @@ private fun GuideContent(
         state.effectiveParentRules.restricted,
         state.isMutationRestricted,
         state.activeProfile.id,
-        state.visibleChannels,
+        SnapshotKey(state.visibleChannels),
         state.enabledModules.effectiveDvr,
     ) {
         val restrictedNow = state.effectiveParentRules.restricted
@@ -376,7 +376,7 @@ private fun GuideContent(
         }
     }
 
-    val listItemIndex = remember(targetChannelId, rowIndexById) {
+    val listItemIndex = remember(targetChannelId, SnapshotKey(rowIndexById)) {
         targetChannelId?.let(rowIndexById::get) ?: -1
     }
     RestoreChannelFocusEffect(
@@ -896,7 +896,7 @@ private fun TvGuideSearchModalHost(
         use24Hour = state.use24HourTime,
         channelPrefs = state.channelPrefs,
         epgByChannelId = state.epgByChannelId,
-        onSearchChannels = { q -> viewModel.searchGuideChannels(q) },
+        onSearchChannels = { q -> viewModel.browseGuideChannels(q) },
         onSelectChannel = { ch ->
             onClearReturnFocus()
             onCloseSearch()

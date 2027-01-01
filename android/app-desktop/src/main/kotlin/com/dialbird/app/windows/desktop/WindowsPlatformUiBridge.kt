@@ -961,6 +961,7 @@ class WindowsPlatformUiBridge(
         private val SAFE_SEGMENT_RE = Regex("""^[A-Za-z0-9._-]+$""")
         private val ALLOWED_TOP_LEVEL_ASSETS = setOf(
             "lan_editor.html",
+            "lan_remote.html",
             "default_sports_config.json",
         )
         private val ALLOWED_LICENSE_EXTENSIONS = setOf(".txt", ".json")

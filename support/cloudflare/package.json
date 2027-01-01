@@ -1,0 +1,15 @@
+{
+  "name": "dialbird-site",
+  "version": "3.9.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.mjs",
+    "dev": "wrangler dev --local --ip 127.0.0.1",
+    "db:local": "wrangler d1 execute DB --local --file schema.sql",
+    "check": "wrangler deploy --dry-run"
+  },
+  "devDependencies": {
+    "wrangler": "4.92.0"
+  }
+}

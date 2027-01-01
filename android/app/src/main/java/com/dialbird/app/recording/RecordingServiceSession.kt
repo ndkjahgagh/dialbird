@@ -289,34 +289,19 @@ internal suspend fun RecordingRun.planFailovers(
     val seenFailoverUrls = HashSet<String>().apply { add(primaryUrl) }
     withContext(Dispatchers.IO) {
         val policy = service.externalPolicy()
-        val enabledById = sources.associateBy { it.id }
-        val seenBackupIds = HashSet<String>().apply { add(channel.channelId) }
-        val peers = ArrayList<Pair<ChannelEntity, PlaylistSourceEntity>>()
-        val explicitId = db.channelPrefDao().getById(channel.channelId)?.backupChannelId?.trim()
-        if (!explicitId.isNullOrEmpty() && seenBackupIds.add(explicitId)) {
-            val explicitCh = db.channelDao().getById(explicitId)
-            val explicitSrc = explicitCh?.let { enabledById[it.sourceId] }
-            if (explicitCh != null && explicitSrc != null &&
-                policy.allowsChannel(explicitCh)
-            ) {
-                peers.add(explicitCh to explicitSrc)
-            }
-        }
-        if (channel.canonicalKey.isNotBlank()) {
-            val canonicalPeers = db.channelDao().recordingBackupCandidates(
+        val peers = orderedRecordingPeers(
+            primaryId = channel.channelId,
+            sources = sources,
+            pinnedIds = db.channelPrefDao().getById(channel.channelId)?.effectiveBackupChannelIds().orEmpty(),
+            lookup = { db.channelDao().getById(it) },
+            canonical = if (channel.canonicalKey.isBlank()) emptyList() else db.channelDao().recordingBackupCandidates(
                 feed = channel.canonicalKey,
                 excludeSourceId = channel.sourceId,
                 limit = 16,
                 targetTitle = channel.title,
-            ).filter { it.channelId !in seenBackupIds && policy.allowsChannel(it) }
-                .take(2)
-            for (peer in canonicalPeers) {
-                val peerSrc = enabledById[peer.sourceId] ?: continue
-                if (seenBackupIds.add(peer.channelId)) {
-                    peers.add(peer to peerSrc)
-                }
-            }
-        }
+            ),
+            allows = { db.channelPrefDao().getById(it.channelId)?.hidden != true && policy.allowsChannel(it) },
+        )
         failoverQueue.addAll(
             LiveCapture.buildOrderedDvrFailoverTargets(
                 primaryChannel = channel,
@@ -341,7 +326,8 @@ internal suspend fun RecordingRun.planFailovers(
             } ?: break
             val bCh = nextTarget.channel
             val bSrc = nextTarget.source ?: continue
-            if (!nextTarget.isSamePrimarySource) {
+            // A different channel on the same provider still needs a fresh permission check.
+            if (bCh.channelId != channel.channelId) {
                 val allowed = RecordingService.runBoundedFailoverStep(
                     parentScope = service.scope,
                     dispatcher = Dispatchers.IO,
@@ -350,7 +336,8 @@ internal suspend fun RecordingRun.planFailovers(
                     onJobCreated = { task.backupJob = it },
                     onJobCleared = { if (task.backupJob === it) task.backupJob = null },
                 ) {
-                    service.externalPolicy().allowsChannel(bCh)
+                    db.channelPrefDao().getById(bCh.channelId)?.hidden != true &&
+                        service.externalPolicy().allowsChannel(bCh)
                 } ?: false
                 if (!allowed) continue
             }

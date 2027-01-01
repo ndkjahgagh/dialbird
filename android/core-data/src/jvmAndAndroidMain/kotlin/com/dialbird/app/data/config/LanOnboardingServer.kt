@@ -157,6 +157,23 @@ class LanOnboardingServer(
         langTag: String?,
         cloneExportMode: Boolean,
         cloneIncludeCredentials: Boolean,
+    ): Int = startListener(scope, port, bindHostIp, langTag, cloneExportMode, cloneIncludeCredentials, null)
+
+    override fun startPhoneRemote(
+        scope: CoroutineScope,
+        bindHostIp: String,
+        langTag: String,
+        session: LanPhoneSession,
+    ): Int = startListener(scope, 0, bindHostIp, langTag, false, false, session)
+
+    private fun startListener(
+        scope: CoroutineScope,
+        port: Int,
+        bindHostIp: String?,
+        langTag: String?,
+        cloneExportMode: Boolean,
+        cloneIncludeCredentials: Boolean,
+        phone: LanPhoneSession?,
     ): Int {
         stop(notifyTimeout = false)
         return synchronized(stateLock) {
@@ -204,6 +221,7 @@ class LanOnboardingServer(
             val sessionSnap = LanRouteDispatcher.SessionSnapshot(
                 cloneExportMode = this.cloneExportMode,
                 cloneIncludeCredentials = this.cloneIncludeCredentials,
+                phone = phone?.let { LanPhoneAccess(it) { isRunning && currentGeneration == myGen } },
                 onCloneTransferComplete = { onCloneTransferComplete(myGen) },
             )
             isRunning = true
@@ -253,7 +271,11 @@ class LanOnboardingServer(
                 }
             }
             timeoutJob = scope.launch(Dispatchers.IO) {
-                delay(SESSION_TIMEOUT_MS)
+                if (sessionSnap.phone == null) {
+                    delay(SESSION_TIMEOUT_MS)
+                } else {
+                    while (sessionSnap.phone.isCurrent()) delay(15_000L)
+                }
                 stopIfGeneration(myGen, notifyTimeout = true)
             }
             if (this.cloneExportMode) {

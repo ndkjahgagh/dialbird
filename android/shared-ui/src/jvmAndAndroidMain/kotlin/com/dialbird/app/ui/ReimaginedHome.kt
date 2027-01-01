@@ -60,8 +60,6 @@ import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.CinemaTokens
-import com.dialbird.app.ui.theme.DialbirdAccentText
-import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.LocalDialbirdColors
@@ -77,6 +75,7 @@ import com.dialbird.app.ui.vod.VodPosterArtwork
 import com.dialbird.app.ui.vod.episodeCaption
 import com.dialbird.app.ui.vod.hasResumePosition
 import com.dialbird.app.vm.ux.UnifiedWorkCopyGroup
+import com.dialbird.app.vm.ux.WorkCopySourceKind
 
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.StringResource
@@ -109,9 +108,9 @@ internal fun findMatchingWorkCopyGroup(
     return groups.firstOrNull { group ->
         group.copies.any { copy ->
             (unifiedKey != null && copy.underlyingItem?.key == unifiedKey) ||
-                (plexRatingKey != null && copy.itemId == plexRatingKey) ||
-                (jellyfinItemId != null && copy.itemId == jellyfinItemId) ||
-                (recordingId != null && copy.itemId == recordingId)
+                (plexRatingKey != null && copy.sourceKind == WorkCopySourceKind.PLEX && copy.itemId == plexRatingKey) ||
+                (jellyfinItemId != null && copy.sourceKind == WorkCopySourceKind.JELLYFIN && copy.itemId == jellyfinItemId) ||
+                (recordingId != null && copy.sourceKind == WorkCopySourceKind.SAVED_RECORDING && copy.itemId == recordingId)
         }
     }
 }
@@ -945,23 +944,12 @@ private fun HomeMediaCard(
             now = now,
             color = palette.textMuted,
         )
-        val cardWorkGroup = tile.workCopyGroup
-        val chooserGroup = cardWorkGroup?.takeIf { it.hasMultipleCopies }
-        if (chooserGroup != null && onOpenCopyChooser != null) {
-            DialbirdActionPill(
-                label = stringResource(Res.string.work_copies_choose_btn),
-                accentTint = DialbirdGold,
-                maxLines = 1,
+        if (onOpenCopyChooser != null) {
+            HomeWorkCopyAction(
+                group = tile.workCopyGroup,
+                allGroups = state.unifiedWorkCopyGroups,
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-                onClick = { onOpenCopyChooser(chooserGroup) },
-            )
-        } else if (cardWorkGroup != null && state.unifiedWorkCopyGroups.size > 1 && onOpenCopyChooser != null) {
-            DialbirdActionPill(
-                label = stringResource(Res.string.work_copies_link_another_btn),
-                accentTint = DialbirdAccentText,
-                maxLines = 1,
-                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-                onClick = { onOpenCopyChooser(cardWorkGroup) },
+                onOpen = onOpenCopyChooser,
             )
         }
     }

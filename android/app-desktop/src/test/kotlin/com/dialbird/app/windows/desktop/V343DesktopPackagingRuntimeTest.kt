@@ -50,13 +50,13 @@ class V343DesktopPackagingRuntimeTest {
     @Test
     fun sharedAndroidAssetsArePackagedOnTheDesktopClasspathUnderDialbirdPrefix() {
         val cl = WindowsPlatformUiBridge::class.java.classLoader
-        for (name in listOf("default_sports_config.json", "lan_editor.html")) {
+        for (name in listOf("default_sports_config.json", "lan_editor.html", "lan_remote.html")) {
             val packaged = cl.getResourceAsStream("dialbird/$name")?.use { it.readBytes() }
             assertNotNull("desktop jar must contain dialbird/$name", packaged)
             val source = repoFile("android/app/src/main/assets/$name").readBytes()
             assertTrue("dialbird/$name must be the Android asset (single source of truth)", source.contentEquals(packaged!!))
         }
-        // Only the two needed assets are copied, not the whole Android assets dir.
+        // Only the required assets are copied, not the whole Android assets dir.
         assertNull(cl.getResource("dialbird/licenses"))
 
         val sports = Json.parseToJsonElement(
@@ -81,6 +81,10 @@ class V343DesktopPackagingRuntimeTest {
             assetReader = { name -> WindowsPlatformUiBridge.readBundledResourceText(name) },
         )
         assertEquals(html, lan.readAssetText("lan_editor.html"))
+        val remote = lan.readAssetText("lan_remote.html")
+        assertTrue(remote.contains("X-Dialbird-Session"))
+        assertFalse(remote.contains("/api/source") || remote.contains("/api/clone-export"))
+        assertFalse(remote.contains("localStorage") || remote.contains("sessionStorage"))
         assertEquals("", lan.readAssetText("dialbird-missing-asset.html"))
     }
 

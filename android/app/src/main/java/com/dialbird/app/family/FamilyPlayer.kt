@@ -88,12 +88,11 @@ internal fun FamilyPlayer(clip: FamilyClip, onClose: () -> Unit) {
         }
     }
     DisposableEffect(player, lifecycle) {
-        player.view.holder.addCallback(player)
+        player.bindSurface()
         lifecycle.addObserver(player)
         onDispose {
             lifecycle.removeObserver(player)
-            player.view.holder.removeCallback(player)
-            player.close()
+            player.unbindSurface()
         }
     }
     LaunchedEffect(player, player.playing) {
@@ -208,6 +207,33 @@ private fun FamilyTransport(player: OfflinePlayback, focus: FocusRequester, modi
     }
 }
 
+/** Main-thread ownership. Only the media worker signals the latch after detaching the surface. */
+internal class FamilySurfaceHandoff {
+    private var pending: CountDownLatch? = null
+    val isPending get() = pending != null
+
+    fun begin(): CountDownLatch {
+        check(!isPending)
+        return CountDownLatch(1).also { pending = it }
+    }
+
+    fun complete(detached: CountDownLatch): Boolean {
+        if (pending !== detached || detached.count != 0L) return false
+        pending = null
+        return true
+    }
+
+    fun awaitDestruction(timeoutMs: Long = 500L): Boolean {
+        val current = pending ?: return true
+        return try {
+            current.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+}
+
 // This player cannot accept a URL or provider URI. The platform receives only the approved
 // private file range. There are no remote routes, media links, playlists or player handoffs.
 private class OfflinePlayback(context: Context, private val clip: FamilyClip) : SurfaceHolder.Callback, DefaultLifecycleObserver {
@@ -230,6 +256,22 @@ private class OfflinePlayback(context: Context, private val clip: FamilyClip) : 
     private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
         .setAudioAttributes(attributes).setOnAudioFocusChangeListener { if (it < 0) pause() }.build()
 
+    private val handoff = FamilySurfaceHandoff()
+    private var bound = false
+
+    fun bindSurface() {
+        bound = true
+        view.holder.addCallback(this)
+    }
+
+    fun unbindSurface() {
+        bound = false
+        resumed = false
+        close()
+        // Keep receiving destruction events until the worker has detached.
+        if (!handoff.isPending) view.holder.removeCallback(this)
+    }
+
     override fun onResume(owner: LifecycleOwner) {
         resumed = true
         open()
@@ -243,7 +285,10 @@ private class OfflinePlayback(context: Context, private val clip: FamilyClip) : 
 
     override fun surfaceCreated(holder: SurfaceHolder) = open()
 
-    override fun surfaceDestroyed(holder: SurfaceHolder) = close()
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        close()
+        if (!handoff.awaitDestruction()) android.util.Log.w("FamilyPlayer", "Surface detach timed out")
+    }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
 
@@ -340,14 +385,21 @@ private class OfflinePlayback(context: Context, private val clip: FamilyClip) : 
                 closed = true
                 bindingStarted
             }
-            val detached = CountDownLatch(1)
+            val detached = if (detachNeeded) handoff.begin() else null
             worker.postAtFrontOfQueue {
                 val p = media
                 media = null
                 try {
                     if (detachNeeded) runCatching { p?.setSurface(null) }
                 } finally {
-                    detached.countDown()
+                    if (detached != null) {
+                        detached.countDown()
+                        main.post {
+                            if (handoff.complete(detached)) {
+                                if (bound) open() else view.holder.removeCallback(this@OfflinePlayback)
+                            }
+                        }
+                    }
                     try {
                         p?.release()
                     } finally {
@@ -355,15 +407,11 @@ private class OfflinePlayback(context: Context, private val clip: FamilyClip) : 
                     }
                 }
             }
-            // Finish the surface handoff before destruction. Decoder teardown is independent.
-            if (detachNeeded && !detached.await(500, TimeUnit.MILLISECONDS)) {
-                android.util.Log.w("FamilyPlayer", "Surface detach timed out")
-            }
         }
     }
 
     private fun open() {
-        if (session != null || !resumed || failed || !view.holder.surface.isValid) return
+        if (session != null || handoff.isPending || !bound || !resumed || failed || !view.holder.surface.isValid) return
         val next = Session()
         session = next
         next.prepare(view.holder.surface)
@@ -433,7 +481,7 @@ private class OfflinePlayback(context: Context, private val clip: FamilyClip) : 
         close()
     }
 
-    fun close() {
+    private fun close() {
         val retiring = session ?: return
         session = null
         ready = false

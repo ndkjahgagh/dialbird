@@ -255,8 +255,8 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
     host = object : ProfileHost {
         override suspend fun onBeforeProfileSwitchCommitted(previous: UserProfileEntity, next: UserProfileEntity) {
             withContext(mainImmediate) {
-                // P1-30: Stop LAN onboarding server when switching into Kids or locked profile.
-                if (next.isKidsProfile || next.id == ProfileController.LOCKED_PROFILE_ID) {
+                // Never transfer paired playback or administrative access between profiles.
+                if (previous.id != next.id || next.isKidsProfile || next.id == ProfileController.LOCKED_PROFILE_ID) {
                     lan.stopLanOnboarding()
                 }
                 // H04: Switching into a Kids profile must relock any unlocked Parental Controls session.
@@ -1078,6 +1078,7 @@ internal fun DialbirdStore.createLan(): LanOnboardingController = LanOnboardingC
     toasts = toasts,
     strings = strings,
     editorHandlerFactory = { lanEditor.buildHandler() },
+    phoneFactory = { LanPhoneRemote(this) },
     ioDispatcher = ioDispatcher,
     mainImmediate = mainImmediate,
 )

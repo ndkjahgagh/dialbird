@@ -313,7 +313,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         var pendingSeek: PendingSeek? = null
             private set
         private var nextSeekSeq: Long = 0L
-        private var dispatchedSeekSeq: Long = 0L
+        var dispatchedSeekSeq: Long = 0L
+            private set
         var seekableRangeMs: SeekableRangeMs? = null
             private set
         private var lastRangePollMs: Long = 0L
@@ -405,14 +406,18 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             return null
         }
 
-        fun onPlaybackRestart(currentOpenGen: Long, liveTimePosSec: Double?): SeekCompleted? {
+        fun onPlaybackRestart(
+            currentOpenGen: Long,
+            liveTimePosSec: Double?,
+            observedSeekSeq: Long = dispatchedSeekSeq,
+        ): SeekCompleted? {
             val pending = pendingSeek ?: return null
             if (pending.openGen != currentOpenGen) {
                 pendingSeek = null
                 dispatchedSeekSeq = 0L
                 return null
             }
-            if (dispatchedSeekSeq in 1L until pending.seekSeq) {
+            if (observedSeekSeq != pending.seekSeq || dispatchedSeekSeq != pending.seekSeq) {
                 // Restart belongs to an earlier seek superseded by a newer queued seek.
                 return null
             }
@@ -503,8 +508,16 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             stateLocked(holder).onTimePosSample(holder.prepGen, timePosSec, clockMs())
         }
 
-        fun onPlaybackRestart(holder: AndroidMpvSlotHolder, liveTimePosSec: Double?): SeekCompleted? = synchronized(lock) {
-            stateLocked(holder).onPlaybackRestart(holder.prepGen, liveTimePosSec)
+        fun dispatchedSeekSeq(holder: AndroidMpvSlotHolder): Long = synchronized(lock) {
+            states[holder]?.dispatchedSeekSeq ?: 0L
+        }
+
+        fun onPlaybackRestart(
+            holder: AndroidMpvSlotHolder,
+            liveTimePosSec: Double?,
+            observedSeekSeq: Long,
+        ): SeekCompleted? = synchronized(lock) {
+            states[holder]?.onPlaybackRestart(holder.prepGen, liveTimePosSec, observedSeekSeq)
         }
 
         fun currentPositionMs(holder: AndroidMpvSlotHolder): Long = synchronized(lock) {
@@ -546,7 +559,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     private val handles = LinkedHashMap<Int, AndroidMpvSlotHandle>()
     private val pendingOpens = mutableMapOf<Int, AndroidMpvPendingOpen>()
     private val slotHolders = LinkedHashMap<Int, AndroidMpvSlotHolder>()
-    private val tuneTimings = LinkedHashMap<Int, TuneTimingBreakdown>()
+    private val tuneTimingTracker = TuneTimingTracker()
+    private val activeTuneOpenTokens = LinkedHashMap<Int, Long>()
+    private val tuneAwaitReset = HashSet<Int>()
     private val nextPrepGen = AtomicLong(1L)
     private val engineRef = WeakReference(this)
 
@@ -957,7 +972,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         synchronized(stateLock) {
             handles.remove(slotId)
             pendingOpens.remove(slotId)
-            tuneTimings.remove(slotId)
+            val clearedToken = activeTuneOpenTokens.remove(slotId)
+            tuneAwaitReset.remove(slotId)
+            tuneTimingTracker.clear(slotId, clearedToken)
             holder = slotHolders.remove(slotId)
             token = lifecycleCoordinator.beginReleaseSlot(slotId)
         }
@@ -991,7 +1008,11 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             handles.clear()
             holders = slotHolders.values.toList()
             pendingOpens.clear()
-            tuneTimings.clear()
+            for ((id, token) in activeTuneOpenTokens) {
+                tuneTimingTracker.clear(id, token)
+            }
+            activeTuneOpenTokens.clear()
+            tuneAwaitReset.clear()
             slotHolders.clear()
             releaseSurfaceBindings = surfaceCoordinator.clearAttachedSurfacesLocked()
             token = lifecycleCoordinator.beginReleaseAll()
@@ -1038,42 +1059,44 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         if (holder.isDisposedOrDestroying()) return
         val isActive = synchronized(stateLock) { slotHolders[holder.slotId] === holder && !holder.released }
         if (!isActive) return
-        val nowMs = System.currentTimeMillis()
-        synchronized(stateLock) {
-            tuneTimings[holder.slotId]?.let { cur ->
-                var next = cur
-                val hasHeaders = holder.lastObservedHttpStatus != null ||
-                    holder.lastKnownBufferSec > 0.0 ||
-                    holder.hasMediaItem ||
-                    holder.status == SlotPlaybackStatus.READY
-                val hasPacket = holder.lastKnownBufferSec > 0.0 ||
-                    holder.hasMediaItem ||
-                    holder.status == SlotPlaybackStatus.READY
-                val hasDecoded = (holder.videoWidth > 0 && holder.videoHeight > 0) ||
-                    holder.status == SlotPlaybackStatus.READY
-                if (hasHeaders && next.responseHeadersMs == null) {
-                    next = next.copy(responseHeadersMs = nowMs)
+        val openToken = synchronized(stateLock) {
+            if (holder.slotId in tuneAwaitReset) {
+                // Wait for the reused holder to leave the outgoing READY item before recording stages.
+                if (holder.status == SlotPlaybackStatus.BUFFERING ||
+                    holder.status == SlotPlaybackStatus.IDLE ||
+                    !holder.hasMediaItem
+                ) {
+                    tuneAwaitReset.remove(holder.slotId)
+                } else {
+                    return@synchronized null
                 }
-                if (hasPacket && next.firstPacketMs == null) {
-                    if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
-                    next = next.copy(firstPacketMs = nowMs)
-                }
-                if (hasDecoded && next.firstDecodedFrameMs == null) {
-                    if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
-                    if (next.firstPacketMs == null) next = next.copy(firstPacketMs = nowMs)
-                    if (next.firstKeyframeMs == null) next = next.copy(firstKeyframeMs = nowMs)
-                    next = next.copy(firstDecodedFrameMs = nowMs)
-                }
-                if (holder.firstFrameRendered && next.firstRenderedFrameMs == null) {
-                    if (next.responseHeadersMs == null) next = next.copy(responseHeadersMs = nowMs)
-                    if (next.firstPacketMs == null) next = next.copy(firstPacketMs = nowMs)
-                    if (next.firstKeyframeMs == null) next = next.copy(firstKeyframeMs = nowMs)
-                    if (next.firstDecodedFrameMs == null) next = next.copy(firstDecodedFrameMs = nowMs)
-                    next = next.copy(firstRenderedFrameMs = nowMs)
-                }
-                if (next !== cur) {
-                    tuneTimings[holder.slotId] = next
-                }
+            }
+            activeTuneOpenTokens[holder.slotId]
+        }
+        if (openToken != null) {
+            val hasHeaders = holder.lastObservedHttpStatus != null ||
+                holder.lastKnownBufferSec > 0.0 ||
+                holder.hasMediaItem
+            val hasPacket = holder.lastKnownBufferSec > 0.0 ||
+                holder.hasMediaItem
+            val hasVideoDims = holder.videoWidth > 0 && holder.videoHeight > 0
+            if (hasHeaders) {
+                tuneTimingTracker.mark(holder.slotId, openToken, TuneTimingStage.RESPONSE_HEADERS)
+            }
+            if (hasPacket) {
+                tuneTimingTracker.mark(holder.slotId, openToken, TuneTimingStage.FIRST_PACKET)
+            }
+            if (hasVideoDims) {
+                tuneTimingTracker.mark(holder.slotId, openToken, TuneTimingStage.FIRST_KEYFRAME, hasConfirmedVideoDims = true)
+                tuneTimingTracker.mark(holder.slotId, openToken, TuneTimingStage.FIRST_DECODED_FRAME, hasConfirmedVideoDims = true)
+            }
+            if (holder.firstFrameRendered) {
+                tuneTimingTracker.mark(
+                    holder.slotId,
+                    openToken,
+                    TuneTimingStage.FIRST_RENDERED_FRAME,
+                    hasConfirmedVideoDims = hasVideoDims,
+                )
             }
         }
         val state = holder.toSlotState()
@@ -1107,8 +1130,16 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
         override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
             val pending = synchronized(stateLock) {
-                tuneTimings[slotId] = TuneTimingBreakdown(requestStartMs = System.currentTimeMillis())
-                AndroidMpvPendingOpen(lifecycleCoordinator.beginOpen(slotId), config.playWhenReady)
+                val openToken = lifecycleCoordinator.beginOpen(slotId)
+                activeTuneOpenTokens[slotId] = openToken.slotEpoch
+                val existing = slotHolders[slotId]
+                if (existing != null && (existing.hasMediaItem || existing.status == SlotPlaybackStatus.READY || existing.firstFrameRendered)) {
+                    tuneAwaitReset.add(slotId)
+                } else {
+                    tuneAwaitReset.remove(slotId)
+                }
+                tuneTimingTracker.start(slotId, openToken.slotEpoch)
+                AndroidMpvPendingOpen(openToken, config.playWhenReady)
                     .also { pendingOpens[slotId] = it }
             }
             try {
@@ -1194,6 +1225,11 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         override fun stop() = stop(clearItems = true)
 
         override fun stop(clearItems: Boolean) {
+            synchronized(stateLock) {
+                val token = activeTuneOpenTokens.remove(slotId)
+                tuneAwaitReset.remove(slotId)
+                tuneTimingTracker.clear(slotId, token)
+            }
             lifecycleDelegate.stopSlot(slotId, clearItems)
         }
 
@@ -1360,7 +1396,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         }
 
         override fun ownsCapacityLease(): Boolean {
-            val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return false
+            val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return true
             return !holder.requiresLease || StreamCapacity.device.owns(holder)
         }
 
@@ -1370,9 +1406,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             return if (StreamCapacity.device.owns(holder)) SlotLeaseState.HELD else SlotLeaseState.LOST
         }
 
-        override fun tuneTimingBreakdown(): TuneTimingBreakdown? = synchronized(stateLock) {
-            tuneTimings[slotId]
-        }
+        override fun tuneTimingBreakdown(): TuneTimingBreakdown? = tuneTimingTracker.snapshot(slotId)
 
         override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot {
             val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return StreamDiagnosticsSnapshot.EMPTY

@@ -104,7 +104,12 @@ import com.dialbird.app.ui.theme.ProvideSharedShimmerPhase
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import com.dialbird.app.ui.guide.SnapshotKey
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
@@ -201,6 +206,10 @@ internal fun resolveMultiViewSwapTarget(
     return (safePrimary + 1) % renderedCount
 }
 
+/** Sports matching can finish after the network refresh flag has cleared. */
+internal suspend fun awaitCompanionGame(availability: Flow<Boolean>, timeoutMs: Long = 2_500L): Boolean =
+    withTimeoutOrNull(timeoutMs) { availability.first { it } } == true
+
 @Composable
 fun MultiViewScreen(
     state: MainUiState,
@@ -212,10 +221,10 @@ fun MultiViewScreen(
     val videoPalette = rememberVideoPalette()
     val toolbarFill = videoPalette.overlayCard
     val toolbarBorder = videoPalette.overlayBorder
-    var showChannelPicker by remember { mutableStateOf(false) }
-    var showPresetsDialog by remember { mutableStateOf(false) }
-    var swapTargetTileIndex by remember { mutableStateOf<Int?>(null) }
-    var liveMatchTargetTileIndex by remember { mutableStateOf<Int?>(null) }
+    var showChannelPicker by remember(state.activeProfile.id, state.effectiveParentRules) { mutableStateOf(false) }
+    var showPresetsDialog by remember(state.activeProfile.id, state.effectiveParentRules) { mutableStateOf(false) }
+    var swapTargetTileIndex by remember(state.activeProfile.id, state.effectiveParentRules) { mutableStateOf<Int?>(null) }
+    var liveMatchTargetTileIndex by remember(state.activeProfile.id, state.effectiveParentRules) { mutableStateOf<Int?>(null) }
     var showControlsHud by remember { mutableStateOf(true) }
     var showTileNavigation by remember { mutableStateOf(false) }
     val hudKeepAlive = remember { Channel<Unit>(Channel.CONFLATED) }
@@ -235,22 +244,38 @@ fun MultiViewScreen(
     }
     // UI-PB-P2-1 / AND-PERF-4: Defer O(20k) live-match scan until HUD/tile-picker is open or empty state is shown.
     val needLiveMatches = showControlsHud || liveMatchTargetTileIndex != null || mv.tileChannels.isEmpty()
-    val liveMatches by produceState(
-        initialValue = emptyList<GameEventItem>(),
-        needLiveMatches,
-        state.games,
-        state.myTeams,
-        state.enabledModules,
-        state.allEnabledChannels,
-        state.unhealthyChannelIds,
-        state.effectiveParentRules,
-        state.activeProfile,
-        state.sources,
-        state.channelPrefs,
-    ) {
-        if (!needLiveMatches) return@produceState
-        value = withContext(Dispatchers.Default) {
-            viewModel.liveMatchOptionsForTilePicker()
+    val sportsEnabled = state.enabledModules.effectiveSports && !state.effectiveParentRules.restricted
+    val matchInput = remember(
+        needLiveMatches, SnapshotKey(state.games), SnapshotKey(state.myTeams), state.enabledModules,
+        SnapshotKey(state.allEnabledChannels), SnapshotKey(state.unhealthyChannelIds),
+        state.effectiveParentRules, state.activeProfile, SnapshotKey(state.sources),
+        SnapshotKey(state.channelPrefs), mv.tileChannels,
+    ) { Any() }
+    var availableMatches by remember(matchInput) { mutableStateOf(emptyList<GameEventItem>()) }
+    LaunchedEffect(matchInput, viewModel) {
+        if (needLiveMatches && sportsEnabled) {
+            availableMatches = withContext(Dispatchers.Default) { viewModel.liveMatchOptionsForTilePicker() }
+        }
+    }
+    val canAddGame = mv.tileChannels.size < effectiveMaxTiles && availableMatches.isNotEmpty()
+    LaunchedEffect(viewModel, state.activeProfile.id, sportsEnabled) {
+        if (sportsEnabled) viewModel.refreshSportsData(force = false)
+    }
+    val latestCanAddGame by androidx.compose.runtime.rememberUpdatedState(canAddGame)
+    val offerAllowed = state.isHostForeground && state.activeSection == NavSection.MULTI_VIEW &&
+        !state.isProfileSelectionRequired && !state.cast.isConnectingOrConnected &&
+        !state.singlePlayer.isSinglePlayerOpen && effectiveMaxTiles > 1 &&
+        showControlsHud && !showChannelPicker && !showPresetsDialog &&
+        liveMatchTargetTileIndex == null && swapTargetTileIndex == null && mv.zoomedTileIndex == null
+    LaunchedEffect(mv.tileChannels.singleOrNull()?.channelId, state.activeProfile.id, offerAllowed, sportsEnabled) {
+        if (mv.tileChannels.size != 1 || !offerAllowed || !viewModel.multiView.consumeLiveCompanionOffer()) {
+            return@LaunchedEffect
+        }
+        // Explicit navigation or a modal cancels this one-shot wait. The manual picker remains accessible.
+        if (sportsEnabled && awaitCompanionGame(snapshotFlow { latestCanAddGame })) {
+            liveMatchTargetTileIndex = 1
+        } else {
+            showChannelPicker = true
         }
     }
     val mvFlags = remember {
@@ -266,7 +291,7 @@ fun MultiViewScreen(
         mvFlags.prevHasTiles = hasTiles
         if (state.isTvDevice && transitioned) {
             delay(40L)
-            if (hasTiles) {
+            if (hasTiles && liveMatchTargetTileIndex == null && !showChannelPicker) {
                 val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
                 if (renderedCount > 0) {
                     val focusTargetIndex = resolveMultiViewFocusTargetIndex(
@@ -276,7 +301,7 @@ fun MultiViewScreen(
                     )
                     runCatching { tileFocus[focusTargetIndex].requestFocus() }
                 }
-            } else {
+            } else if (!hasTiles) {
                 runCatching { emptyChooseFocus.requestFocus() }
             }
         }
@@ -575,6 +600,13 @@ fun MultiViewScreen(
                             onSecondaryAction = viewModel::autoFillMultiView,
                             actionFocusRequester = emptyChooseFocus,
                         )
+                        if (availableMatches.isNotEmpty()) {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.multiview_add_live_game),
+                                accentTint = DialbirdLiveGreen,
+                                onClick = { liveMatchTargetTileIndex = 0 },
+                            )
+                        }
                         if (visiblePresets.isNotEmpty()) {
                             DialbirdActionPill(
                                 label = stringResource(Res.string.multiview_load_saved_preset, visiblePresets.size),
@@ -823,6 +855,18 @@ fun MultiViewScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
+                                    if (canAddGame) {
+                                        DialbirdActionPill(
+                                            label = stringResource(Res.string.multiview_add_live_game),
+                                            focusRequester = toolbarFocus,
+                                            accentTint = DialbirdLiveGreen,
+                                            maxLines = 1,
+                                            onClick = {
+                                                bumpHudTimer()
+                                                liveMatchTargetTileIndex = mv.tileChannels.size
+                                            },
+                                        )
+                                    }
                                     if (firstControlIsPreset) {
                                         Row(
                                             modifier = Modifier
@@ -841,7 +885,7 @@ fun MultiViewScreen(
                                                     contentDescription = if (shortPip) fullLabel else null,
                                                     selected = mv.layoutPreset == preset,
                                                     selectable = true,
-                                                    focusRequester = if (idx == 0) toolbarFocus else null,
+                                                    focusRequester = if (!canAddGame && idx == 0) toolbarFocus else null,
                                                     maxLines = 1,
                                                     onClick = {
                                                         bumpHudTimer()
@@ -860,7 +904,7 @@ fun MultiViewScreen(
                                     DialbirdActionPill(
                                         label = stringResource(Res.string.multiview_fullscreen),
                                         accentTint = DialbirdLiveGreen,
-                                        focusRequester = if (!firstControlIsPreset) toolbarFocus else null,
+                                        focusRequester = if (!canAddGame && !firstControlIsPreset) toolbarFocus else null,
                                         maxLines = 1,
                                         onClick = { viewModel.promoteMultiViewTileToFullscreen(mv.focusedTileIndex) },
                                     )
@@ -896,7 +940,7 @@ fun MultiViewScreen(
                                             )
                                         }
                                     }
-                                    if (liveMatches.isNotEmpty()) {
+                                    if (availableMatches.isNotEmpty()) {
                                         DialbirdActionPill(
                                             label = stringResource(Res.string.multiview_pick_live_match),
                                             accentTint = DialbirdLiveGreen,
@@ -1037,9 +1081,9 @@ fun MultiViewScreen(
         if (liveMatchSlot != null) {
             LiveMatchPickerDialog(
                 slotIndex = liveMatchSlot,
-                games = liveMatches,
-                onSelectGame = { game ->
-                    viewModel.pickLiveMatchToTile(liveMatchSlot, game, 0) {
+                games = availableMatches,
+                onSelectGame = { game, feedIndex ->
+                    viewModel.pickLiveMatchToTile(liveMatchSlot, game, feedIndex) {
                         restoreTileFocus = true
                         liveMatchTargetTileIndex = null
                     }

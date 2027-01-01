@@ -16,6 +16,27 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GuideRemediationPolicyTest {
+    @Test
+    fun automaticGuideTabFollowsResultsButExplicitTabSticks() {
+        assertEquals(GuideSearchTab.PROGRAMS, guideResultTab(null, false, true, true))
+        assertEquals(GuideSearchTab.CHANNELS, guideResultTab(null, false, false, false))
+        assertEquals(GuideSearchTab.PROGRAMS, guideResultTab(null, true, false, false))
+        assertEquals(GuideSearchTab.CHANNELS, guideResultTab(GuideSearchTab.CHANNELS, false, true, true))
+        assertEquals(GuideSearchTab.LIBRARY, guideResultTab(GuideSearchTab.LIBRARY, false, false, false))
+    }
+
+    @Test
+    fun snapshotKeysDoNotWalkCatalogEntries() {
+        fun large() = object : AbstractList<Int>() {
+            override val size = 50_000
+            override fun get(index: Int): Int = error("Equality visited row " + index)
+        }
+        val first = large()
+        assertEquals(SnapshotKey(first), SnapshotKey(first))
+        assertNotEquals(SnapshotKey(first), SnapshotKey(large()))
+        assertEquals(SnapshotKey(first).hashCode(), SnapshotKey(first).hashCode())
+    }
+
     private val nowSec = 10_000L
 
     private fun channel(

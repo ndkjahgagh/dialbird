@@ -416,6 +416,33 @@ final class AppleAuditRemediationTests: XCTestCase {
         XCTAssertEqual(evaluatedExpired.primaryAction, .watchLive)
     }
 
+    @MainActor
+    func testCompactNavPreservesRailOrderAcrossModulesAndWidths() {
+        for mask in 0..<256 {
+            func has(_ bit: Int) -> Bool { mask & (1 << bit) != 0 }
+            let mods = EnabledAppModules(
+                iptvLive: has(0), sportsHub: has(1), dvrRecordings: has(2), iptvVod: has(3),
+                plex: has(4), jellyfin: has(5), pinPlexRail: has(6), localMedia: has(7)
+            )
+            for supportsGrid in [true, false] {
+                let rail = AppleNavPolicy.visibleSections(
+                    modules: mods, showOnDemandTab: true, isMultiViewSupported: supportsGrid
+                ).filter { $0.section != .favorites && $0.section != .allChannels }
+                for slots in 3...5 {
+                    let layout = AppleNavPolicy.compactNavLayout(
+                        modules: mods, showOnDemandTab: true, isMultiViewSupported: supportsGrid, availableSlots: slots
+                    )
+                    XCTAssertEqual(layout.primaryTabs + layout.overflowItems, rail)
+                    XCTAssertTrue(rail.last?.section == .settings)
+                }
+            }
+        }
+        let buckets = (0..<4_000).map { "Group " + String($0) }
+        XCTAssertEqual(ProfilePickerSheet.orderedGroups(
+            buckets: buckets, custom: ["Group 2", "Custom"], selected: ["B", "A", "Custom"]
+        ), buckets + ["Custom", "A", "B"])
+    }
+
     func testCompactNavPolicyCapsVisibleTabsAtFive() {
         let allEnabled = EnabledAppModules(
             iptvLive: true,

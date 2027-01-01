@@ -131,10 +131,12 @@ struct CompanionSegmentItem: Codable, Equatable, Sendable {
     }
 }
 
-/// D04: Explicit probe outcome distinguishing HTTP 404/410 (confirmed absent) from HTTP 502/503 or transport errors.
+/// D04: Explicit probe outcome distinguishing HTTP 404/410 (confirmed absent), HTTP 409 (manifest/share conflict),
+/// and HTTP 502/503 or transport errors (transient outage).
 enum CompanionPartProbeResult: Equatable, Sendable {
     case available
     case notFound
+    case conflict(httpStatus: Int)
     case transientUnavailable(httpStatus: Int?)
 }
 
@@ -852,6 +854,8 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
             return .available
         case 404, 410:
             return .notFound
+        case 409:
+            return .conflict(httpStatus: code)
         default:
             return .transientUnavailable(httpStatus: code)
         }
@@ -866,30 +870,48 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         let rev = item.manifestRevision?.trimmingCharacters(in: .whitespacesAndNewlines)
         let nonEmptyRev = (rev?.isEmpty == false) ? rev : nil
         if let segments = item.segments, !segments.isEmpty {
-            let ordered = segments
-                .sorted { $0.partIndex < $1.partIndex }
-                .prefix(16)
-            return ordered.map { seg in
-                let cleanSegId = seg.segmentId.trimmingCharacters(in: .whitespacesAndNewlines)
-                let segIdOpt = cleanSegId.isEmpty ? nil : cleanSegId
-                let url = urlBuilder(seg.partIndex, segIdOpt, nonEmptyRev)
+            var byIndex: [Int: CompanionSegmentItem] = [:]
+            var count = 0
+            for segment in segments {
+                guard (0..<maxPlaybackParts).contains(segment.partIndex),
+                      byIndex.updateValue(segment, forKey: segment.partIndex) == nil else { return [] }
+                count = max(count, segment.partIndex + 1)
+            }
+            return (0..<count).map { index in
+                let segment = byIndex[index]
+                let cleanId = segment?.segmentId.trimmingCharacters(in: .whitespacesAndNewlines)
+                let id = cleanId?.isEmpty == false ? cleanId : nil
                 return ResolvedCompanionPlaybackPart(
-                    partIndex: seg.partIndex,
-                    segmentId: segIdOpt,
+                    partIndex: index,
+                    segmentId: id,
                     manifestRevision: nonEmptyRev,
-                    availability: seg.parsedAvailability,
-                    streamUrl: url
+                    availability: segment?.parsedAvailability ?? .absent,
+                    streamUrl: segment == nil ? nil : urlBuilder(index, id, nonEmptyRev)
                 )
             }
         }
-        let totalParts = max(1, min(16, item.partCount ?? ((item.failoverCount ?? 0) + 1)))
-        return (0..<totalParts).map { idx in
+        let partCount: Int
+        if let count = item.partCount {
+            partCount = max(1, count)
+        } else {
+            let failures = max(0, item.failoverCount ?? 0)
+            guard failures < maxPlaybackParts else { return [] }
+            partCount = failures + 1
+        }
+        return countOnlyParts(count: partCount, revision: nonEmptyRev, urlBuilder: urlBuilder)
+    }
+
+    // Reject malformed counts and sparse indices before allocating. Never play a truncated prefix.
+    static let maxPlaybackParts = 65_536
+
+    static func countOnlyParts(
+        count: Int, revision: String?, urlBuilder: (Int, String?, String?) -> String?
+    ) -> [ResolvedCompanionPlaybackPart] {
+        guard (1...maxPlaybackParts).contains(count) else { return [] }
+        return (0..<count).map { index in
             ResolvedCompanionPlaybackPart(
-                partIndex: idx,
-                segmentId: nil,
-                manifestRevision: nonEmptyRev,
-                availability: .present,
-                streamUrl: urlBuilder(idx, nil, nonEmptyRev)
+                partIndex: index, segmentId: nil, manifestRevision: revision,
+                availability: .present, streamUrl: urlBuilder(index, nil, revision)
             )
         }
     }
@@ -942,7 +964,7 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         switch await probeRecordingPartStatus(id: id, partIndex: partIndex, expectedServer: expectedServer) {
         case .available: return true
         case .notFound: return false
-        case .transientUnavailable: return nil
+        case .conflict, .transientUnavailable: return nil
         }
     }
 
@@ -977,7 +999,37 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         manifestRevision: String? = nil,
         expectedServer: CompanionServerRecord? = nil
     ) -> String? {
-        guard let safeId = Self.encodedPathId(recordingId) else { return nil }
+        guard partIndex >= 0, let safeId = Self.encodedPathId(recordingId) else { return nil }
+        return withPlaybackProxy(expectedServer: expectedServer) { proxy, server in
+            proxy.registerStreamUrl(
+                server: server, recordingId: safeId, partIndex: partIndex,
+                segmentId: segmentId, manifestRevision: manifestRevision
+            )
+        }
+    }
+
+    /// One listener bind and one cached route per recording. Each HTTP request resolves
+    /// just its own segment from the immutable manifest, including seeks and retries.
+    func playbackManifest(
+        recordingId: String, item: CompanionRecordingItem?, count: Int, expectedServer: CompanionServerRecord
+    ) -> [ResolvedCompanionPlaybackPart]? {
+        guard let safeId = Self.encodedPathId(recordingId), !Task.isCancelled else { return nil }
+        let parts: [ResolvedCompanionPlaybackPart]
+        if let item, item.segments?.isEmpty == false || count <= 0 {
+            parts = Self.buildPlaybackParts(for: item) { _, _, _ in nil }
+        } else {
+            parts = Self.countOnlyParts(count: count, revision: item?.manifestRevision) { _, _, _ in nil }
+        }
+        guard !parts.isEmpty else { return nil }
+        return withPlaybackProxy(expectedServer: expectedServer) { proxy, server in
+            proxy.registerManifest(server: server, recordingId: safeId, parts: parts)
+        }
+    }
+
+    private func withPlaybackProxy<T>(
+        expectedServer: CompanionServerRecord?,
+        register: (CompanionLoopbackStreamProxy, CompanionServerRecord) -> T?
+    ) -> T? {
         lock.lock()
         guard let server = pairedServer, expectedServer == nil || expectedServer == server else {
             lock.unlock()
@@ -993,20 +1045,11 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
             proxy = created
         }
         lock.unlock()
-
-        guard let url = proxy.registerStreamUrl(
-            server: server,
-            recordingId: safeId,
-            partIndex: partIndex,
-            segmentId: segmentId,
-            manifestRevision: manifestRevision
-        ) else {
-            return nil
-        }
+        guard let result = register(proxy, server) else { return nil }
         lock.lock()
         let stillActive = (loopbackProxy === proxy && pairedServer == server)
         lock.unlock()
-        return stillActive ? url : nil
+        return stillActive ? result : nil
     }
 
     /// Discovers Windows LAN DVR Companion instances advertised on Bonjour (`_dialbird-dvr._tcp.`).
@@ -1364,7 +1407,12 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
     private var server: AppleLoopbackHttpServer!
     private var isStopped = false
     private let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-    private var targets: [String: StreamTarget] = [:]
+    private enum Route {
+        case single(StreamTarget)
+        case manifest(CompanionServerRecord, String, [ResolvedCompanionPlaybackPart])
+    }
+
+    private var targets: [String: Route] = [:]
     private var targetOrder: [String] = []
     private var activeRelays: [ObjectIdentifier: CompanionStreamingRelayDelegate] = [:]
     private let condition = NSCondition()
@@ -1428,34 +1476,68 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
             return nil
         }
         let key = "\(token)/\(recordingId)/\(partIndex)"
-        if targets[key] == nil {
-            while targetOrder.count >= Self.maxRegisteredRoutes {
-                let eldest = targetOrder.removeFirst()
-                targets.removeValue(forKey: eldest)
-            }
-            targetOrder.append(key)
-        }
-        targets[key] = StreamTarget(
-            server: record,
-            recordingId: recordingId,
-            partIndex: partIndex,
-            segmentId: segmentId,
-            manifestRevision: manifestRevision
-        )
+        installLocked(.single(StreamTarget(
+            server: record, recordingId: recordingId, partIndex: partIndex,
+            segmentId: segmentId, manifestRevision: manifestRevision
+        )), key: key)
         condition.unlock()
         return "http://127.0.0.1:\(p)/\(key)/stream.ts"
+    }
+
+    func registerManifest(
+        server record: CompanionServerRecord, recordingId: String, parts: [ResolvedCompanionPlaybackPart]
+    ) -> [ResolvedCompanionPlaybackPart]? {
+        guard !Task.isCancelled else { return nil }
+        let port = server.ensureBoundPort(timeoutSeconds: 5.0)
+        guard port != 0, !Task.isCancelled else { return nil }
+        // Keep the legacy count-only URL shape, but never retarget an immutable segment URL.
+        let scoped = parts.contains { $0.manifestRevision != nil || $0.segmentId != nil }
+        let routeId = scoped ? UUID().uuidString : recordingId
+        let key = "\(token)/\(routeId)"
+        condition.lock()
+        guard !isStopped else { condition.unlock(); return nil }
+        installLocked(.manifest(record, recordingId, parts), key: key)
+        condition.unlock()
+        return parts.map { part in
+            ResolvedCompanionPlaybackPart(
+                partIndex: part.partIndex, segmentId: part.segmentId,
+                manifestRevision: part.manifestRevision, availability: part.availability,
+                streamUrl: "http://127.0.0.1:\(port)/\(key)/\(part.partIndex)/stream.ts"
+            )
+        }
+    }
+
+    private func installLocked(_ route: Route, key: String) {
+        targetOrder.removeAll { $0 == key }
+        while targetOrder.count >= Self.maxRegisteredRoutes {
+            targets.removeValue(forKey: targetOrder.removeFirst())
+        }
+        targetOrder.append(key)
+        targets[key] = route
+    }
+
+    private func targetLocked(_ components: [String]) -> StreamTarget? {
+        let prefix = "\(components[0])/\(components[1])"
+        if case let .single(target)? = targets["\(prefix)/\(components[2])"] { return target }
+        guard case let .manifest(record, recordingId, parts)? = targets[prefix],
+              let index = Int(components[2]), parts.indices.contains(index),
+              parts[index].availability != .absent else { return nil }
+        let part = parts[index]
+        return StreamTarget(
+            server: record, recordingId: recordingId, partIndex: part.partIndex,
+            segmentId: part.segmentId, manifestRevision: part.manifestRevision
+        )
     }
 
     func isRegisteredLoopbackUrl(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "http", url.host == "127.0.0.1" else { return false }
         let comps = url.path.split(separator: "/").map(String.init)
         guard comps.count >= 4 else { return false }
-        let key = "\(comps[0])/\(comps[1])/\(comps[2])"
         let activePort = server.currentPort
         condition.lock()
         let matches = !isStopped && activePort != 0 && url.port == Int(activePort) &&
             AppleNetworkAddressPolicy.constantTimeEqual(comps[0], token) &&
-            targets[key] != nil
+            targetLocked(comps) != nil
         condition.unlock()
         return matches
     }
@@ -1480,7 +1562,6 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
             AppleLoopbackHttpServer.sendErrorAndClose(conn: conn, status: "403 Forbidden")
             return
         }
-        let key = "\(pathParts[0])/\(pathParts[1])/\(pathParts[2])"
         let tailSegments = Array(pathParts.dropFirst(3))
         // H13: validate optional nested HLS child segment/playlist path (reject traversal).
         let isTopLevel = tailSegments.count == 1 && (tailSegments[0] == "stream.ts" || tailSegments[0] == "stream.m3u8")
@@ -1499,7 +1580,7 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
         }
         condition.lock()
         let stopped = isStopped
-        let entry = stopped ? nil : targets[key]
+        let entry = stopped ? nil : targetLocked(pathParts)
         condition.unlock()
         guard let entry, (method == "GET" || method == "HEAD") else {
             let status = entry == nil ? "404 Not Found" : "405 Method Not Allowed"

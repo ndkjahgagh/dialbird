@@ -72,7 +72,7 @@ internal fun probeLeadingNasCached(
         status = rec.status,
         smbRelativePath = rel,
         smbTargetId = rec.smbTargetId,
-        activeTargetId = SmbRecordingStorage.computeTargetId(smbConfig),
+        activeTargetId = if (smbConfig.isConfigured) SmbRecordingStorage.computeTargetId(smbConfig) else null,
     )
     val now = nowMsProvider()
     cache[key]?.let { cached ->
@@ -86,8 +86,10 @@ internal fun probeLeadingNasCached(
         smbConfig = smbConfig,
         probe = probe,
     )
-    if (probed is WindowsRecordingStorage.LeadingNasPartResult.Unreachable) {
-        // D04: Never cache Unreachable for 60s; evict any stale Present entry so recovery is immediate.
+    if (probed is WindowsRecordingStorage.LeadingNasPartResult.Unreachable && probed.unavailableReason == null) {
+        // D04: Never cache transient Unreachable outages for 60s; evict any stale Present entry so recovery is immediate.
+        // Deterministic config states (unconfigured / share mismatch) are safe to cache because NasLeadCacheKey
+        // includes both smbTargetId and configured activeTargetId.
         cache.remove(key)
         return probed
     }
@@ -314,7 +316,7 @@ internal class CompanionStreamHandler(
         }
         if (!canAccessRecording(db, rec, false, output)) return
 
-        val localFiles = WindowsRecordingStorage.resolveLocalPlayableFiles(rec, paths, prefs)
+        val localFiles = WindowsRecordingStorage.streamPartsForRequest(rec, paths, prefs)
         val smbConfig = creds.getSmbDvrConfig()
         val rel = rec.smbRelativePath?.takeIf { it.isNotBlank() }
         val nasProbe = if (rel != null) probeLeadingNas(rec, localFiles, smbConfig) else WindowsRecordingStorage.LeadingNasPartResult.Absent
@@ -323,7 +325,7 @@ internal class CompanionStreamHandler(
         val stableSlots = WindowsRecordingStorage.resolveStableSegmentSlots(rec, localFiles, nasProbe)
         val currentRev = WindowsRecordingStorage.computeSegmentManifestRevision(rec, stableSlots)
 
-        if (requestedRev != null && segmentId == null && requestedRev != currentRev) {
+        if (requestedRev != null && requestedRev != currentRev) {
             CompanionHttpCodec.writeErrorJson(json, output, 409, "Manifest revision mismatch")
             return
         }
@@ -460,7 +462,7 @@ internal class CompanionStreamHandler(
         // NAS parts are single files without HLS siblings.
         val stableSlots = WindowsRecordingStorage.resolveStableSegmentSlots(rec, localFiles, nasProbe)
         val currentRev = WindowsRecordingStorage.computeSegmentManifestRevision(rec, stableSlots)
-        if (requestedRev != null && segmentId == null && requestedRev != currentRev) {
+        if (requestedRev != null && requestedRev != currentRev) {
             CompanionHttpCodec.writeErrorJson(json, output, 409, "Manifest revision mismatch")
             return
         }

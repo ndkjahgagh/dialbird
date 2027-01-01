@@ -2,6 +2,8 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.File
+import java.io.InputStream
+import java.util.concurrent.atomic.AtomicReference
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.ArrayDeque
@@ -96,13 +98,13 @@ fun isUnusedBouncyCastleEntry(name: String): Boolean {
         name == "META-INF/services/java.security.Provider"
 }
 
-fun repackDesktopJar(source: File, target: File, drop: (String) -> Boolean, rewritten: Map<String, ByteArray>) {
+fun repackDesktopJar(source: File, target: File, drop: (String) -> Boolean, rewritten: Map<String, () -> InputStream>) {
     ZipFile(source).use { zip ->
         ZipOutputStream(target.outputStream().buffered()).use { out ->
             for (entry in zip.entries().asSequence().filterNot { drop(it.name) }) {
                 out.putNextEntry(ZipEntry(entry.name).apply { time = entry.time })
                 if (!entry.isDirectory) {
-                    out.write(rewritten[entry.name] ?: zip.getInputStream(entry).use { it.readBytes() })
+                    (rewritten[entry.name]?.invoke() ?: zip.getInputStream(entry)).use { it.copyTo(out) }
                 }
                 out.closeEntry()
             }
@@ -160,20 +162,21 @@ fun trimDesktopRuntimeJar(source: File, target: File, workDir: File, symbolsDir:
         }
         manifest.entries.clear()
         val manifestBytes = ByteArrayOutputStream().also { manifest.write(it) }.toByteArray()
-        repackDesktopJar(source, target, { isUnusedBouncyCastleEntry(it) }, mapOf(JarFile.MANIFEST_NAME to manifestBytes))
+        repackDesktopJar(source, target, { isUnusedBouncyCastleEntry(it) }, mapOf(JarFile.MANIFEST_NAME to { manifestBytes.inputStream() }))
         return
     }
-    val rewritten = HashMap<String, ByteArray>()
+    val rewritten = HashMap<String, () -> InputStream>()
     if (os.isLinux && module == "skiko-awt-runtime-all") {
         val libraryName = natives.host.single { it.endsWith(".so") }
         val library = File(workDir, libraryName)
         ZipFile(source).use { zip ->
             val entry = zip.getEntry(libraryName) ?: throw GradleException("${source.name} has no $libraryName")
-            library.writeBytes(zip.getInputStream(entry).use { it.readBytes() })
+            zip.getInputStream(entry).use { input -> library.outputStream().use { input.copyTo(it) } }
         }
         stripLinuxLibrary(library, symbolsDir)
-        rewritten[libraryName] = library.readBytes()
-        rewritten["$libraryName.sha256"] = computeFileSha256HexFn(library).toByteArray(Charsets.US_ASCII)
+        rewritten[libraryName] = { library.inputStream() }
+        val checksum = computeFileSha256HexFn(library).toByteArray(Charsets.US_ASCII)
+        rewritten["$libraryName.sha256"] = { checksum.inputStream() }
     }
     repackDesktopJar(source, target, { natives.pattern.matches(it) && it !in natives.host }, rewritten)
 }
@@ -251,7 +254,7 @@ fun forEachClassFile(jar: File, action: (name: String, constants: ClassFileConst
     }
 }
 
-fun verifyDesktopClassReferences(packagedJars: List<File>, originalBouncyCastle: File) {
+fun verifyDesktopClassReferences(packagedJars: List<File>, originalJars: List<File>, originalBouncyCastle: File) {
     val bouncyCastleName = Regex("org[/.]bouncycastle[/.][\\w/.$]+")
     val unlinkedJdkName = Regex("(^|[^\\w/.])L?(java[/.]sql|javax[/.]sql|java[/.]net[/.]http)[/.]\\w")
     fun bouncyCastleNames(strings: List<String>): Set<String> = strings
@@ -268,14 +271,12 @@ fun verifyDesktopClassReferences(packagedJars: List<File>, originalBouncyCastle:
 
     val queue = ArrayDeque<String>()
     val packagedBouncyCastle = packagedJars.single { it.name == originalBouncyCastle.name }
-    for (jar in packagedJars) {
-        forEachClassFile(jar) { name, constants ->
-            val strings = constants.strings
-            strings.firstOrNull { unlinkedJdkName.containsMatchIn(it) }?.let {
-                throw GradleException("REFUSING TO PACKAGE: ${jar.name}!$name uses a JDK module missing from the runtime image: $it")
-            }
-            if (jar != packagedBouncyCastle) queue.addAll(bouncyCastleNames(strings))
+    verifyNoMissingDesktopClasses(packagedJars, originalJars) { jar, name, constants ->
+        val strings = constants.strings
+        strings.firstOrNull { unlinkedJdkName.containsMatchIn(it) }?.let {
+            throw GradleException("REFUSING TO PACKAGE: ${jar.name}!$name uses a JDK module missing from the runtime image: $it")
         }
+        if (jar != packagedBouncyCastle) queue.addAll(bouncyCastleNames(strings))
     }
     val reached = HashSet<String>()
     while (queue.isNotEmpty()) {
@@ -356,18 +357,31 @@ fun unreachableDesktopClasses(jars: List<File>, isRemovable: (File) -> Boolean):
     return all - reached
 }
 
-fun verifyNoMissingDesktopClasses(packagedJars: List<File>, originalJars: List<File>) {
+// Reuse only the missing-class verdict for the same original and staged bytes in this build.
+// Staging changes the path, so include every name and digest, preserving duplicates.
+val verifiedDesktopJars = AtomicReference<Pair<List<String>, List<String>>?>()
+
+fun verifyNoMissingDesktopClasses(
+    packagedJars: List<File>,
+    originalJars: List<File>,
+    inspect: ((File, String, ClassFileConstants) -> Unit)? = null,
+) {
+    fun fingerprints(jars: List<File>) = jars.map { it.name + ":" + computeFileSha256HexFn(it) }.sorted()
+    val key = fingerprints(originalJars) to fingerprints(packagedJars)
+    if (inspect == null && key == verifiedDesktopJars.get()) return
     val removed = desktopClassNames(originalJars) - desktopClassNames(packagedJars)
     val missing = desktopServiceProviders(packagedJars).filterTo(sortedSetOf<String>()) { it in removed }
     keptDesktopClasses.filterTo(missing) { it in removed }
     for (jar in packagedJars) {
         forEachClassFile(jar) { name, constants ->
+            inspect?.invoke(jar, name, constants)
             constants.classes.filter { it in removed }.mapTo(missing) { "$it (used by ${jar.name}!$name)" }
         }
     }
     if (missing.isNotEmpty()) {
         throw GradleException("REFUSING TO PACKAGE: ${missing.size} needed classes were removed: ${missing.take(10).joinToString()}")
     }
+    verifiedDesktopJars.set(key)
 }
 
 val kotlinCompilerMetadata = Regex(".+\\.kotlin_(module|builtins)")
@@ -471,8 +485,7 @@ val trimDesktopRuntimeJars = tasks.register("trimDesktopRuntimeJars") {
             removedClassesReport = removedDesktopClassesReport.get().asFile,
         )
         val packaged = resolved.map { if (it in repackaged) File(outputDir, it.name) else it } + appJar
-        verifyNoMissingDesktopClasses(packaged, resolved + appJar)
-        verifyDesktopClassReferences(packaged, sources.getValue("bcprov-jdk18on"))
+        verifyDesktopClassReferences(packaged, resolved + appJar, sources.getValue("bcprov-jdk18on"))
     }
 }
 val trimmedDesktopJars: FileCollection = fileTree(trimmedDesktopJarsDir) {
@@ -486,7 +499,8 @@ fun verifyPackagedDesktopJars(jars: Collection<File>) {
             ?: throw GradleException("REFUSING TO PACKAGE: expected exactly one $module jar in the package input")
         verifyTrimmedDesktopJar(jar)
     }
-    verifyNoMissingDesktopClasses(jars.filter { it.extension == "jar" }, desktopRuntimeJars.files.filter { it.extension == "jar" })
+    val originals = desktopRuntimeJars.files.filter { it.isFile && it.extension == "jar" } + desktopAppJar.get().asFile
+    verifyNoMissingDesktopClasses(jars.filter { it.extension == "jar" }, originals)
 }
 
 extra["desktopRuntimeJars"] = desktopRuntimeJars

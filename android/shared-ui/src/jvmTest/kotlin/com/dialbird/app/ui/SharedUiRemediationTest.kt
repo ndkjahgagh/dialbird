@@ -54,6 +54,7 @@ import com.dialbird.app.player.PlaybackFailureCategory
 import com.dialbird.app.player.PlaybackRecoveryHint
 import com.dialbird.app.player.PlaybackRecoveryPolicy
 import com.dialbird.app.ui.browse.effectiveChannelGroup
+import com.dialbird.app.ui.browse.DirectoryFilterKey
 import com.dialbird.app.ui.browse.filterDirectoryChannels
 import com.dialbird.app.ui.guide.ChannelGuideRow
 import com.dialbird.app.ui.guide.buildTimelineCells
@@ -359,14 +360,11 @@ class SharedUiRemediationTest {
         assertEquals("My Custom News", effectiveChannelGroup(ch1, prefs))
         assertEquals("Sports", effectiveChannelGroup(ch2, prefs))
 
-        val filtered = filterDirectoryChannels(
-            baseChannels = listOf(ch1, ch2),
-            query = "news",
-            ftsSearchChannelIds = setOf("c1"),
-            favoriteIds = setOf("c1"),
-            favoritesOnly = true,
-        )
-        assertEquals(listOf("c1"), filtered.map { it.channelId })
+        val filtered = checkNotNull(filterDirectoryChannels(
+            DirectoryFilterKey(listOf(ch1, ch2), "news", setOf("c1"), setOf("c1"), favoritesOnly = true),
+            mapOf("c1" to 0, "c2" to 1),
+        ))
+        assertEquals(listOf("c1"), filtered.channels.map { it.channelId })
     }
 
     @Test

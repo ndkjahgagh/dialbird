@@ -35,6 +35,19 @@ final class AppleGuideSearchTests: XCTestCase {
         XCTAssertTrue(snapshot.results(for: searchKey(favoritesOnly: true)).isEmpty)
         XCTAssertTrue(snapshot.results(for: searchKey(replaysOnly: true)).isEmpty)
         XCTAssertTrue(snapshot.results(for: searchKey(bucket: "Sports")).isEmpty)
+        var hidden = first
+        hidden.hiddenUnhealthy = ["channel"]
+        XCTAssertTrue(snapshot.results(for: hidden).isEmpty)
+        let prior = AppleGuideProgramSearchSnapshot(key: hidden, hits: [hit])
+        XCTAssertTrue(prior.results(for: first).isEmpty)
+        var task = AppleGuideProgramSearchTaskKey(
+            query: "news", queryRevision: 1, savedSearchName: nil, savedSearchQuery: nil,
+            savedSearchCategory: nil, savedSearchTime: nil, savedSearchExcludeRecorded: false,
+            profileId: "p", rulesRestricted: false, rulesLockReplays: false, epgRevision: 1, listKey: "all"
+        )
+        let healthy = task
+        task.hiddenUnhealthy = ["channel"]
+        XCTAssertNotEqual(task, healthy)
     }
 
     @MainActor

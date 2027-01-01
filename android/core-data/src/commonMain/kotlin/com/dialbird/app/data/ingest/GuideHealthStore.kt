@@ -62,9 +62,9 @@ data class FeedGuideBaseline(
     val heldAtEpochMs: Long = 0L,
     val heldFeedUrl: String = "",
     val heldReason: String = "",
-    /** T01: Sorted digest & bounded station-ID set of the held candidate to stop disjoint broken feeds confirming each other. */
-    val acceptedStationDigest: String = "",
+    /** T01: Compact full-universe station sketch (`e1:` exact <=64, `m1:` 128-lane MinHash >64) & digest. */
     val heldCandidateStationDigest: String = "",
+    val heldCandidateStationSketch: String = "",
     val heldCandidateStationIds: List<String> = emptyList(),
 ) {
     val isHeld: Boolean get() = heldAtEpochMs > 0L
@@ -211,12 +211,16 @@ object GuideHealthPolicy {
         }
 
         val relevantEntries = enabledSources.mapNotNull { src -> entriesBySourceId[src.id] }
+        val relevantExtraEntries = extraEpgSources
+            .filter { it.enabled }
+            .mapNotNull { extra -> GuideHealthStore.extraEpgKey(extra.id)?.let(entriesBySourceId::get) }
+        val allDepthEntries = relevantEntries + relevantExtraEntries
         val aggregatedDepth = GuideDepthMetrics(
-            onNowCount = relevantEntries.sumOf { it.depthMetrics.onNowCount.coerceAtLeast(0) },
-            hasImmediateNextCount = relevantEntries.sumOf { it.depthMetrics.hasImmediateNextCount.coerceAtLeast(0) },
-            continuous24hCount = relevantEntries.sumOf { it.depthMetrics.continuous24hCount.coerceAtLeast(0) },
-            singleBlockStationCount = relevantEntries.sumOf { it.depthMetrics.singleBlockStationCount.coerceAtLeast(0) },
-            inferredEndCount = relevantEntries.sumOf { it.depthMetrics.inferredEndCount.coerceAtLeast(0) },
+            onNowCount = allDepthEntries.sumOf { it.depthMetrics.onNowCount.coerceAtLeast(0) },
+            hasImmediateNextCount = allDepthEntries.sumOf { it.depthMetrics.hasImmediateNextCount.coerceAtLeast(0) },
+            continuous24hCount = allDepthEntries.sumOf { it.depthMetrics.continuous24hCount.coerceAtLeast(0) },
+            singleBlockStationCount = allDepthEntries.sumOf { it.depthMetrics.singleBlockStationCount.coerceAtLeast(0) },
+            inferredEndCount = allDepthEntries.sumOf { it.depthMetrics.inferredEndCount.coerceAtLeast(0) },
         )
         val aggregatedLogos = LogoDiagnosticsSummary(
             totalVisibleChannels = relevantEntries.sumOf { it.logoDiagnostics.totalVisibleChannels.coerceAtLeast(0) },
@@ -337,6 +341,8 @@ object GuideHealthPolicy {
                     totalGuideProgramsKept = 0,
                     affectedSourceNames = unmatchedSources.map { it.name },
                     shouldShowBanner = true,
+                    depthMetrics = aggregatedDepth,
+                    logoDiagnostics = aggregatedLogos,
                 )
             }
             if (!extraHasSuccess) {
@@ -351,6 +357,8 @@ object GuideHealthPolicy {
                         latestGuideSyncEpochSec = latestGuideSuccessSec,
                         totalGuideProgramsKept = 0,
                         shouldShowBanner = true,
+                        depthMetrics = aggregatedDepth,
+                        logoDiagnostics = aggregatedLogos,
                     )
                 }
                 if (!allHaveEntries && enabledSources.all { it.lastSyncEpochSec > 0L && it.lastSyncEpgCount == 0 }) {
@@ -360,6 +368,8 @@ object GuideHealthPolicy {
                         latestGuideSyncEpochSec = latestGuideSuccessSec,
                         totalGuideProgramsKept = 0,
                         shouldShowBanner = true,
+                        depthMetrics = aggregatedDepth,
+                        logoDiagnostics = aggregatedLogos,
                     )
                 }
             }
@@ -371,6 +381,8 @@ object GuideHealthPolicy {
                     totalGuideProgramsKept = 0,
                     affectedSourceNames = enabledSources.map { it.name },
                     shouldShowBanner = true,
+                    depthMetrics = aggregatedDepth,
+                    logoDiagnostics = aggregatedLogos,
                 )
             }
         }
@@ -712,7 +724,6 @@ class GuideHealthStore(
         fingerprint: String,
         mappingSignature: String = "",
         windowHours: Int = 0,
-        stationDigest: String = "",
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
     ) {
         if (sourceId.isBlank() || feedKey.isBlank()) return
@@ -728,7 +739,6 @@ class GuideHealthStore(
                 lastAcceptedEpochMs = nowMs,
                 mappingSignature = mappingSignature,
                 windowHours = windowHours.coerceAtLeast(0),
-                acceptedStationDigest = stationDigest,
             )
             trimBaselinesLocked(nextBaselines)
             val (hasHeld, heldSummary) = summarizeHeldBaselines(nextBaselines)
@@ -765,6 +775,7 @@ class GuideHealthStore(
         reason: String,
         candidateStationDigest: String = "",
         candidateStationIds: List<String> = emptyList(),
+        candidateStationSketch: String = "",
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
     ) {
         if (sourceId.isBlank() || feedKey.isBlank()) return
@@ -777,7 +788,8 @@ class GuideHealthStore(
                 existing.heldCandidateFingerprint == candidateFingerprint &&
                 existing.heldCandidateValidator == candidateValidator &&
                 existing.heldCandidateBodyDigest == candidateBodyDigest &&
-                existing.heldCandidateStationDigest == candidateStationDigest
+                existing.heldCandidateStationDigest == candidateStationDigest &&
+                existing.heldCandidateStationSketch == candidateStationSketch
             val effectiveHeldAt = if (sameCandidate) existing!!.heldAtEpochMs else nowMs
             val acceptedStations = existing?.acceptedDistinctStations?.takeIf { it > 0 } ?: prevAcceptedStations.coerceAtLeast(0)
             val acceptedHours = existing?.acceptedStationHours?.takeIf { it > 0.0 } ?: prevAcceptedStationHours.coerceAtLeast(0.0)
@@ -785,6 +797,11 @@ class GuideHealthStore(
             val acceptedSig = existing?.mappingSignature?.takeIf { it.isNotBlank() } ?: prevMappingSignature
             val acceptedWinHours = existing?.windowHours?.takeIf { it > 0 } ?: prevWindowHours.coerceAtLeast(0)
             val nextBaselines = LinkedHashMap<String, FeedGuideBaseline>(prev.feedBaselines)
+            val compactIds = if (candidateStationSketch.isNotBlank()) {
+                emptyList()
+            } else {
+                candidateStationIds.distinct().sorted().take(MAX_TRACKED_STATION_IDS)
+            }
             nextBaselines[feedKey] = FeedGuideBaseline(
                 acceptedDistinctStations = acceptedStations,
                 acceptedStationHours = acceptedHours,
@@ -802,9 +819,9 @@ class GuideHealthStore(
                 heldAtEpochMs = effectiveHeldAt,
                 heldFeedUrl = feedUrl,
                 heldReason = reason,
-                acceptedStationDigest = existing?.acceptedStationDigest.orEmpty(),
                 heldCandidateStationDigest = candidateStationDigest,
-                heldCandidateStationIds = candidateStationIds.distinct().sorted().take(MAX_TRACKED_STATION_IDS),
+                heldCandidateStationSketch = candidateStationSketch,
+                heldCandidateStationIds = compactIds,
             )
             trimBaselinesLocked(nextBaselines)
             val (hasHeld, heldSummary) = summarizeHeldBaselines(nextBaselines)
@@ -929,25 +946,126 @@ class GuideHealthStore(
         val curSize = meta?.size
         val curModMs = meta?.lastModifiedAtMillis
         if (loaded && curSize == lastLoadedSize && curModMs == lastLoadedModMs) return
-        loaded = true
-        lastLoadedSize = curSize
-        lastLoadedModMs = curModMs
-        if (meta == null || !meta.isRegularFile || (curSize ?: 0L) !in 1L..MAX_DISK_BYTES) return
+        if (meta == null || !meta.isRegularFile || curSize == null || curSize <= 0L) {
+            loaded = true
+            lastLoadedSize = curSize
+            lastLoadedModMs = curModMs
+            return
+        }
+        // B-H5: Never silently discard and cache lastLoadedSize on oversized files. Allow one bounded
+        // recovery read so legacy oversized files can be loaded, compacted, and rewritten <= MAX_DISK_BYTES.
+        val oversized = curSize > MAX_DISK_BYTES
+        if (oversized && curSize > MAX_RECOVERY_READ_BYTES) {
+            loaded = true
+            lastLoadedSize = curSize
+            lastLoadedModMs = curModMs
+            return
+        }
         val decoded = runCatching {
             val raw = fileSystem.read(p) { readUtf8() }
             json.decodeFromString<List<SourceGuideHealthEntry>>(raw)
-        }.getOrNull() ?: return
+        }.getOrNull() ?: run {
+            loaded = true
+            if (!oversized) {
+                lastLoadedSize = curSize
+                lastLoadedModMs = curModMs
+            }
+            return
+        }
+        loaded = true
         entries.clear()
         for (item in decoded) {
             if (item.sourceId.isNotBlank()) entries[item.sourceId] = item
         }
+        if (oversized) {
+            compactEntriesToFitDiskBudgetLocked()
+            persistLocked()
+        } else {
+            lastLoadedSize = curSize
+            lastLoadedModMs = curModMs
+        }
+    }
+
+    private fun compactEntriesToFitDiskBudgetLocked(): String {
+        var encoded = json.encodeToString(entries.values.toList())
+        if (encoded.encodeToByteArray().size <= MAX_DISK_BYTES) return encoded
+
+        // Pass 1: Drop raw station ID arrays from held baselines that already carry a sketch or digest.
+        for ((srcId, entry) in entries.entries.toList()) {
+            var changed = false
+            val compactedBaselines = LinkedHashMap<String, FeedGuideBaseline>(entry.feedBaselines.size)
+            for ((fk, b) in entry.feedBaselines) {
+                if (b.heldCandidateStationIds.isNotEmpty() &&
+                    (b.heldCandidateStationSketch.isNotBlank() || b.heldCandidateStationDigest.isNotBlank())
+                ) {
+                    compactedBaselines[fk] = b.copy(heldCandidateStationIds = emptyList())
+                    changed = true
+                } else {
+                    compactedBaselines[fk] = b
+                }
+            }
+            if (changed) entries[srcId] = entry.copy(feedBaselines = compactedBaselines)
+        }
+        encoded = json.encodeToString(entries.values.toList())
+        if (encoded.encodeToByteArray().size <= MAX_DISK_BYTES) return encoded
+
+        // Pass 2: Compute compact MinHash/exact sketch from legacy heldCandidateStationIds and drop raw lists.
+        for ((srcId, entry) in entries.entries.toList()) {
+            var changed = false
+            val compactedBaselines = LinkedHashMap<String, FeedGuideBaseline>(entry.feedBaselines.size)
+            for ((fk, b) in entry.feedBaselines) {
+                if (b.heldCandidateStationIds.isNotEmpty()) {
+                    val sketch = b.heldCandidateStationSketch.ifBlank {
+                        StationOverlapSketch.encode(b.heldCandidateStationIds)
+                    }
+                    compactedBaselines[fk] = b.copy(
+                        heldCandidateStationSketch = sketch,
+                        heldCandidateStationIds = emptyList(),
+                    )
+                    changed = true
+                } else {
+                    compactedBaselines[fk] = b
+                }
+            }
+            if (changed) entries[srcId] = entry.copy(feedBaselines = compactedBaselines)
+        }
+        encoded = json.encodeToString(entries.values.toList())
+        if (encoded.encodeToByteArray().size <= MAX_DISK_BYTES) return encoded
+
+        // Pass 3: Trim oldest non-held baselines (keeping at least 1 per source), then oldest non-held entries.
+        while (encoded.encodeToByteArray().size > MAX_DISK_BYTES) {
+            val victimBaseline = entries.entries
+                .asSequence()
+                .flatMap { (srcId, entry) ->
+                    if (entry.feedBaselines.size <= 1) emptySequence()
+                    else entry.feedBaselines.entries.asSequence()
+                        .filter { !it.value.isHeld }
+                        .map { Triple(srcId, it.key, it.value.lastAcceptedEpochMs) }
+                }
+                .minByOrNull { it.third }
+            if (victimBaseline != null) {
+                val prev = entries[victimBaseline.first]!!
+                val nextMap = LinkedHashMap(prev.feedBaselines)
+                nextMap.remove(victimBaseline.second)
+                entries[victimBaseline.first] = prev.copy(feedBaselines = nextMap)
+            } else {
+                val victimEntry = entries.values
+                    .filter { !it.hasHeldGuideFeed }
+                    .minByOrNull { it.updatedAtMs }
+                    ?: entries.values.minByOrNull { it.updatedAtMs }
+                    ?: break
+                entries.remove(victimEntry.sourceId)
+            }
+            encoded = json.encodeToString(entries.values.toList())
+        }
+        return encoded
     }
 
     private fun persistLocked() {
         val p = storagePath ?: return
         runCatching {
             p.parent?.let { fileSystem.createDirectories(it) }
-            val encodedPayload = json.encodeToString(entries.values.toList())
+            val encodedPayload = compactEntriesToFitDiskBudgetLocked()
             val tmp = p.parent?.resolve("${p.name}.tmp") ?: "${p.name}.tmp".toPath()
             fileSystem.write(tmp) { writeUtf8(encodedPayload) }
             runCatching {
@@ -968,7 +1086,8 @@ class GuideHealthStore(
         private const val MAX_ENTRIES = 128
         private const val MAX_FEED_BASELINES_PER_SOURCE = 16
         private const val MAX_TRACKED_STATION_IDS = 256
-        private const val MAX_DISK_BYTES = 256L * 1024L
+        internal const val MAX_DISK_BYTES = 256L * 1024L
+        private const val MAX_RECOVERY_READ_BYTES = 2L * 1024L * 1024L
 
         fun extraEpgKey(extraEpgId: String): String? =
             extraEpgId.trim().takeIf { it.isNotEmpty() }?.let { "$EXTRA_EPG_KEY_PREFIX$it" }

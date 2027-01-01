@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.agent
 
+import com.dialbird.app.recording.peakRecordingConcurrency
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.runSuspendCatching
@@ -134,25 +135,7 @@ object DvrSchedulePlanner {
         intervals: List<Pair<Long, Long>>,
         windowStartMs: Long,
         windowEndMs: Long,
-    ): Int {
-        if (windowEndMs <= windowStartMs || intervals.isEmpty()) return 0
-        val events = ArrayList<Pair<Long, Int>>(intervals.size * 2)
-        for ((s, e) in intervals) {
-            if (s < windowEndMs && windowStartMs < e) {
-                events.add(maxOf(s, windowStartMs) to 1)
-                events.add(minOf(e, windowEndMs) to -1)
-            }
-        }
-        if (events.isEmpty()) return 0
-        events.sortWith(compareBy<Pair<Long, Int>> { it.first }.thenBy { it.second })
-        var active = 0
-        var peak = 0
-        for ((_, delta) in events) {
-            active += delta
-            if (active > peak) peak = active
-        }
-        return peak
-    }
+    ): Int = peakRecordingConcurrency(intervals, windowStartMs, windowEndMs)
 
     /**
      * Clamps a neighbor-recording padding trim request to narrow (never widen) [target]'s scheduled

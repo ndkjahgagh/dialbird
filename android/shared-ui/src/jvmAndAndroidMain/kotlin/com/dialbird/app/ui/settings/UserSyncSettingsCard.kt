@@ -67,9 +67,34 @@ import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 import java.util.TimeZone
 
-/** S01: Only allow keeping recoverable items when at least one damaged store has a readable base snapshot. */
+/** S01: Per-store recovery policy preventing Keep-recoverable from wiping an unreadable store during partial damage. */
+internal data class PersonalizationRepairUiPolicy(
+    val canKeepWatchlist: Boolean,
+    val canKeepFollowed: Boolean,
+    val hasPartialMixedRecoverability: Boolean,
+    val anyDamagedUnreadable: Boolean,
+    val allowCombinedKeep: Boolean,
+)
+
+internal fun resolvePersonalizationRepairUiPolicy(health: PersonalizationHealthState): PersonalizationRepairUiPolicy {
+    val canKeepWatch = health.watchlistDamaged && health.canKeepRecoverableWatchlist
+    val canKeepFollow = health.followedDamaged && health.canKeepRecoverableFollowed
+    val watchUnreadable = health.watchlistDamaged && !health.canKeepRecoverableWatchlist
+    val followUnreadable = health.followedDamaged && !health.canKeepRecoverableFollowed
+    val anyUnreadable = watchUnreadable || followUnreadable
+    val mixed = health.watchlistDamaged && health.followedDamaged && (canKeepWatch != canKeepFollow)
+    return PersonalizationRepairUiPolicy(
+        canKeepWatchlist = canKeepWatch,
+        canKeepFollowed = canKeepFollow,
+        hasPartialMixedRecoverability = mixed,
+        anyDamagedUnreadable = anyUnreadable,
+        allowCombinedKeep = health.hasDamage && !anyUnreadable && (canKeepWatch || canKeepFollow),
+    )
+}
+
+/** S01: Only allow combined keeping of recoverable items when EVERY damaged store has a readable base snapshot. */
 internal fun canKeepRecoverablePersonalization(health: PersonalizationHealthState): Boolean =
-    health.hasDamage && health.canKeepRecoverableBase
+    resolvePersonalizationRepairUiPolicy(health).allowCombinedKeep
 
 /** S04: Distinguishes Plex vs Jellyfin ownership on scoped offline progress outbox rows. */
 internal enum class OutboxProviderBadge {
@@ -78,7 +103,7 @@ internal enum class OutboxProviderBadge {
 }
 
 internal fun resolveOutboxProviderBadge(entry: PlexOfflineProgressOutboxEntity): OutboxProviderBadge =
-    if (entry.serverMachineId.startsWith("jellyfin:", ignoreCase = true)) {
+    if (entry.serverMachineId.trimStart().startsWith("jellyfin:", ignoreCase = true)) {
         OutboxProviderBadge.JELLYFIN
     } else {
         OutboxProviderBadge.PLEX
@@ -157,7 +182,7 @@ internal fun UserSyncSettingsCard(
     var pendingBusyFocus by remember { mutableStateOf<FocusRequester?>(null) }
     var isSaving by drafts.isSaving
     var confirmClearSync by remember { mutableStateOf(false) }
-    var confirmResetPersonalization by remember { mutableStateOf(false) }
+    var pendingResetPersonalization by remember { mutableStateOf<Pair<Boolean, Boolean>?>(null) }
     var selectedBackend by drafts.selectedBackend
     var webDavUrl by drafts.webDavUrl
     var webDavUser by drafts.webDavUser
@@ -238,12 +263,28 @@ internal fun UserSyncSettingsCard(
                         fontSize = 12.sp,
                     )
                 }
-                val canKeepRecoverable = canKeepRecoverablePersonalization(personalizationHealth)
-                if (!canKeepRecoverable) {
+                if (personalizationHealth.watchlistRecoveryTruncated || personalizationHealth.followedRecoveryTruncated) {
+                    Text(
+                        text = stringResource(Res.string.settings_personalization_recovery_truncated_warning),
+                        color = DialbirdGold,
+                        fontSize = 12.sp,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+                val repairPolicy = resolvePersonalizationRepairUiPolicy(personalizationHealth)
+                if (repairPolicy.hasPartialMixedRecoverability) {
+                    Text(
+                        text = stringResource(Res.string.settings_personalization_partial_no_base_hint),
+                        color = DialbirdGold,
+                        fontSize = 12.sp,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                } else if (!repairPolicy.allowCombinedKeep) {
                     Text(
                         text = stringResource(Res.string.settings_personalization_no_recoverable_base_hint),
                         color = DialbirdGold,
                         fontSize = 12.sp,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
                 }
                 if (onRepairPersonalization != null) {
@@ -251,47 +292,89 @@ internal fun UserSyncSettingsCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        DialbirdActionPill(
-                            label = stringResource(Res.string.settings_personalization_keep_recoverable_btn),
-                            selected = canKeepRecoverable,
-                            enabled = canKeepRecoverable,
-                            accentTint = DialbirdGold,
-                            onClick = {
-                                if (canKeepRecoverable) {
-                                    onRepairPersonalization(
-                                        personalizationHealth.watchlistDamaged,
-                                        personalizationHealth.followedDamaged,
-                                        true,
-                                    )
-                                }
-                            },
-                        )
-                        DialbirdActionPill(
-                            label = stringResource(Res.string.settings_personalization_reset_list_btn),
-                            selected = !canKeepRecoverable,
-                            accentTint = DialbirdRose,
-                            onClick = { confirmResetPersonalization = true },
-                        )
+                        if (repairPolicy.hasPartialMixedRecoverability) {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.settings_personalization_keep_watchlist_btn),
+                                selected = repairPolicy.canKeepWatchlist,
+                                enabled = repairPolicy.canKeepWatchlist,
+                                accentTint = DialbirdGold,
+                                onClick = {
+                                    if (repairPolicy.canKeepWatchlist) {
+                                        onRepairPersonalization(true, false, true)
+                                    }
+                                },
+                            )
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.settings_personalization_reset_watchlist_btn),
+                                selected = !repairPolicy.canKeepWatchlist,
+                                accentTint = DialbirdRose,
+                                onClick = { pendingResetPersonalization = true to false },
+                            )
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.settings_personalization_keep_followed_btn),
+                                selected = repairPolicy.canKeepFollowed,
+                                enabled = repairPolicy.canKeepFollowed,
+                                accentTint = DialbirdGold,
+                                onClick = {
+                                    if (repairPolicy.canKeepFollowed) {
+                                        onRepairPersonalization(false, true, true)
+                                    }
+                                },
+                            )
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.settings_personalization_reset_followed_btn),
+                                selected = !repairPolicy.canKeepFollowed,
+                                accentTint = DialbirdRose,
+                                onClick = { pendingResetPersonalization = false to true },
+                            )
+                        } else {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.settings_personalization_keep_recoverable_btn),
+                                selected = repairPolicy.allowCombinedKeep,
+                                enabled = repairPolicy.allowCombinedKeep,
+                                accentTint = DialbirdGold,
+                                onClick = {
+                                    if (repairPolicy.allowCombinedKeep) {
+                                        onRepairPersonalization(
+                                            personalizationHealth.watchlistDamaged,
+                                            personalizationHealth.followedDamaged,
+                                            true,
+                                        )
+                                    }
+                                },
+                            )
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.settings_personalization_reset_list_btn),
+                                selected = !repairPolicy.allowCombinedKeep,
+                                accentTint = DialbirdRose,
+                                onClick = {
+                                    pendingResetPersonalization =
+                                        personalizationHealth.watchlistDamaged to personalizationHealth.followedDamaged
+                                },
+                            )
+                        }
                     }
                 }
             }
         }
-        if (confirmResetPersonalization && onRepairPersonalization != null) {
+        val resetTarget = pendingResetPersonalization
+        if (resetTarget != null && onRepairPersonalization != null) {
+            val resetTitle = when (resetTarget) {
+                true to false -> Res.string.settings_personalization_reset_watchlist_btn
+                false to true -> Res.string.settings_personalization_reset_followed_btn
+                else -> Res.string.settings_personalization_reset_list_btn
+            }
             DialbirdConfirmDialog(
-                title = stringResource(Res.string.settings_personalization_reset_list_btn),
+                title = stringResource(resetTitle),
                 body = stringResource(Res.string.settings_personalization_reset_confirm_body),
-                confirmLabel = stringResource(Res.string.settings_personalization_reset_list_btn),
+                confirmLabel = stringResource(resetTitle),
                 cancelLabel = stringResource(Res.string.common_cancel),
                 destructive = true,
                 onConfirm = {
-                    confirmResetPersonalization = false
-                    onRepairPersonalization(
-                        personalizationHealth.watchlistDamaged,
-                        personalizationHealth.followedDamaged,
-                        false,
-                    )
+                    pendingResetPersonalization = null
+                    onRepairPersonalization(resetTarget.first, resetTarget.second, false)
                 },
-                onDismiss = { confirmResetPersonalization = false },
+                onDismiss = { pendingResetPersonalization = null },
             )
         }
         OptionChipGroup(

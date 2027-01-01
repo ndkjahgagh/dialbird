@@ -736,6 +736,24 @@ class WindowsLgplReleaseTest(unittest.TestCase):
                 app_version="3.4.0",
             )
 
+    def test_portable_media_requires_windows_package_checks(self):
+        from unittest.mock import patch
+        with self.assertRaises(SystemExit):
+            main(["--verify-portable-media", "--verify-local"])
+        inventory, inventory_path, notices_path, dll_path = self.make_fixture()
+        portable = self.root / "portable.zip"
+        with ZipFile(portable, "w") as output:
+            output.writestr("DialbirdDesktop/libmpv-2.dll", b"fixture")
+        args = ["--verify-local", "--msix", str(portable), "--inventory", str(inventory_path),
+                "--notices", str(notices_path), "--dll", str(dll_path), "--verify-portable-media"]
+        with patch("verify_windows_lgpl_release.verify_msix") as verify_package, \
+                patch("verify_windows_lgpl_release.verify_local", wraps=verify_local) as local:
+            # The synthetic fixture differs from the real pinned repository inventory.
+            local.side_effect = lambda **kw: inventory if list(kw) == ["allow_missing_dll"] else verify_local(**kw)
+            with self.assertRaises(SystemExit):
+                main(args)  # media scan must reject the missing resources
+            verify_package.assert_called_once()
+
     def test_restamp_windows_lgpl_sources_updates_version_notices_and_posix_paths(self):
         from restamp_windows_lgpl_sources import restamp_archive
 

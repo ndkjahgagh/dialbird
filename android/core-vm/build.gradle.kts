@@ -1,5 +1,6 @@
 import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.plugin.mpp.NativeBuildType
 import org.jetbrains.kotlin.gradle.plugin.mpp.apple.XCFramework
 
 plugins {
@@ -42,12 +43,17 @@ kotlin {
     }
 
     val xcf = XCFramework("DialbirdCore")
+    val debugGcHelperSrc = file("src/appleDebugFrameworkMain/kotlin")
     listOf(
         iosArm64(),
         iosSimulatorArm64(),
         tvosArm64(),
         tvosSimulatorArm64(),
     ).forEach { target ->
+        // Test-only AppleRuntimeGcHelper compiled into a standalone klib linked ONLY into DEBUG frameworks.
+        val debugGcHelper = target.compilations.create("debugGcHelper") {
+            defaultSourceSet.kotlin.srcDir(debugGcHelperSrc)
+        }
         target.binaries.framework {
             baseName = "DialbirdCore"
             isStatic = false
@@ -55,6 +61,17 @@ kotlin {
             export(project.dependencies.project(":core-model"))
             export(project.dependencies.project(":core-player-api"))
             export(project.dependencies.project(":core-data"))
+            if (buildType == NativeBuildType.DEBUG) {
+                val gcCompile = debugGcHelper.compileTaskProvider
+                linkTaskProvider.configure {
+                    dependsOn(gcCompile)
+                    toolOptions {
+                        freeCompilerArgs.add(
+                            gcCompile.flatMap { it.outputFile }.map { "-Xinclude=${it.absolutePath}" },
+                        )
+                    }
+                }
+            }
         }
     }
 

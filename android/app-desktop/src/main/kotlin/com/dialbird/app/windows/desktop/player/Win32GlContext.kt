@@ -8,7 +8,6 @@ import com.sun.jna.Structure
 import com.sun.jna.WString
 import com.sun.jna.win32.StdCallLibrary
 import com.sun.jna.win32.W32APIOptions
-import java.awt.Component
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.logging.Logger
 
@@ -146,11 +145,6 @@ internal object Win32GlContext {
             }
             return User32Gl.INSTANCE.DefWindowProcW(hwnd, uMsg, wParam, lParam)
         }
-    }
-
-    fun resolveComponentHwnd(component: Component?): Long {
-        if (!Platform.isWindows() || component == null || !component.isDisplayable) return 0L
-        return runCatching { Native.getComponentID(component) }.getOrDefault(0L)
     }
 
     internal fun destroyHiddenWindowForThread(

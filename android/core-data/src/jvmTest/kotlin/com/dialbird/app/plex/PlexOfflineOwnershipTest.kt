@@ -122,6 +122,36 @@ class PlexOfflineOwnershipTest {
     }
 
     @Test
+    fun pruneSnapshotCannotDeleteANewerManualOrReplacedCopy() = runBlocking {
+        val old = episode("B")
+        manager.markManualDownload(old.downloadId)
+        assertFalse(manager.pruneIfUnchanged(old, "B", watched = true))
+        assertIntact(old)
+
+        val stale = episode("B")
+        val replacement = stale.copy(updatedAtEpochMs = stale.updatedAtEpochMs + 1)
+        db.vodDownloadDao().upsert(replacement)
+        assertFalse(manager.pruneIfUnchanged(stale, "B", watched = true))
+        assertIntact(replacement)
+        outbox.upsert(pending("owner", "101", 100L))
+        assertFalse(manager.pruneIfUnchanged(replacement, "B", watched = true))
+        assertIntact(replacement)
+    }
+
+    @Test
+    fun pruningProjectionExcludesUnrelatedAccountsAndUnfinishedCopies() = runBlocking {
+        val eligible = episode("B")
+        episode("B", "guest")
+        episode("A")
+        val dao = db.vodDownloadDao()
+        dao.upsert(eligible.copy(downloadId = "queued", status = VodDownloadEntity.STATUS_QUEUED))
+        dao.upsert(eligible.copy(downloadId = "other", seriesId = "999"))
+        dao.upsert(eligible.copy(downloadId = "movie", itemKind = "plex_movie"))
+        assertEquals(listOf(eligible), dao.completedPlexEpisodes("default", "B", "100", "owner"))
+        assertEquals(3, dao.completedPlexEpisodes("default", "B", null, null).size)
+    }
+
+    @Test
     fun legacyOwnershipAndManualMarkersCannotAuthorizeDeletion() = runBlocking {
         val current = episode("B")
         db.plexDownloadRuleDao().deleteByKey("default", "B", "100")
@@ -142,7 +172,7 @@ class PlexOfflineOwnershipTest {
         outbox.upsert(pending("", "101", 501L))
         assertEquals(0, manager.evaluateAndSync(config, base).prunedCount)
         assertIntact(current)
-        outbox.markSyncedIfRevisionMatches("default", "", "B", "101", 501L, 502L)
+        outbox.markSyncedIfRevisionMatches("default", "", "B", "101", 501L, 0L, 502L)
         assertEquals(1, manager.evaluateAndSync(config, base).prunedCount)
         assertFalse(File(current.localPath).exists())
     }

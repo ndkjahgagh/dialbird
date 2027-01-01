@@ -972,6 +972,18 @@ class V340GoGreenCoreVmTest {
             val hitIds = hits.map { it.channelId }
             assertEquals(listOf("ch-espn-exact", "ch-espnu", "ch-espn-alt", "ch-espn-group"), hitIds)
             assertFalse("ch-espn-adult" in hitIds, "Adult channel must be hidden by parental rules")
+            assertEquals(hitIds, createdStore.browseGuideChannels("espn").map { it.channelId })
+            assertTrue(createdStore.searchGuideChannels("EPSN").isEmpty())
+            val correction = createdStore.browseGuideChannels("EPSN")
+            assertTrue(correction.any { it.channelId == "ch-espn-exact" })
+            assertFalse(correction.any { it.channelId == "ch-espn-adult" })
+            val pages = createdStore.browseGuideChannels("News Channel") as GuideResultPages<*>
+            assertEquals(310, pages.size)
+            val end = pages.window(0, "gs_ch_ch-news-99")
+            assertEquals(310, end.total)
+            assertEquals("gs_ch_ch-news-99", end.focusId)
+            assertTrue(end.rows.size <= GuideResultPages.PAGE)
+            assertEquals(80, createdStore.searchGuideChannels("News Channel").size)
 
             // focusChannelInGuide clears conflicting bucket/favorites/replays filters and triggers focus restore
             createdStore.mutableUiState.update {

@@ -25,7 +25,6 @@ import androidx.media3.common.util.ParsableByteArray;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.common.util.Util;
 import androidx.media3.decoder.DecoderInputBuffer;
-import androidx.media3.decoder.DecoderOutputBuffer;
 import androidx.media3.decoder.SimpleDecoder;
 import androidx.media3.decoder.SimpleDecoderOutputBuffer;
 import java.nio.ByteBuffer;
@@ -74,21 +73,6 @@ public class FfmpegAudioDecoder
     }
   }
 
-  /** Output buffer carrying per-frame decoded PCM format metadata across the decoder queue. */
-  protected static final class FfmpegOutputBuffer extends SimpleDecoderOutputBuffer {
-    @Nullable volatile OutputPcmFormat decodedFormat;
-
-    FfmpegOutputBuffer(DecoderOutputBuffer.Owner<SimpleDecoderOutputBuffer> owner) {
-      super(owner);
-    }
-
-    @Override
-    public void clear() {
-      decodedFormat = null;
-      super.clear();
-    }
-  }
-
   private final String codecName;
   @Nullable private final byte[] extraData;
   private final @C.PcmEncoding int encoding;
@@ -99,6 +83,9 @@ public class FfmpegAudioDecoder
   private volatile int channelCount;
   private volatile int sampleRate;
   private volatile int formatChangeCount;
+
+  // Only the decode thread updates this reference. Queued buffers retain their immutable snapshot.
+  @Nullable private OutputPcmFormat lastFrameFormat;
 
   private final Object outputFormatLock = new Object();
   private final IdentityHashMap<ByteBuffer, OutputPcmFormat> outputBufferFormats =
@@ -162,7 +149,7 @@ public class FfmpegAudioDecoder
 
   @Override
   protected SimpleDecoderOutputBuffer createOutputBuffer() {
-    return new FfmpegOutputBuffer(this::releaseOutputBuffer);
+    return new SimpleDecoderOutputBuffer(this::releaseOutputBuffer);
   }
 
   @Override
@@ -172,9 +159,6 @@ public class FfmpegAudioDecoder
       synchronized (outputFormatLock) {
         outputBufferFormats.remove(data);
       }
-    }
-    if (outputBuffer instanceof FfmpegOutputBuffer) {
-      ((FfmpegOutputBuffer) outputBuffer).decodedFormat = null;
     }
     super.releaseOutputBuffer(outputBuffer);
   }
@@ -198,6 +182,7 @@ public class FfmpegAudioDecoder
       DecoderInputBuffer inputBuffer, SimpleDecoderOutputBuffer outputBuffer, boolean reset) {
     if (reset) {
       hasOutputFormat = false;
+      lastFrameFormat = null;
       clearOutputBufferFormats();
       nativeContext = resetNativeContext(nativeContext, extraData);
       if (nativeContext == 0) {
@@ -261,21 +246,18 @@ public class FfmpegAudioDecoder
     outputData = checkNotNull(outputBuffer.data);
     outputData.position(0);
     outputData.limit(result);
-    recordOutputBufferFormat(
-        outputBuffer,
-        outputData,
-        new OutputPcmFormat(channelCount, sampleRate, encoding, formatChanged));
-    return null;
-  }
-
-  private void recordOutputBufferFormat(
-      SimpleDecoderOutputBuffer outputBuffer, ByteBuffer outputData, OutputPcmFormat pcmFormat) {
-    if (outputBuffer instanceof FfmpegOutputBuffer) {
-      ((FfmpegOutputBuffer) outputBuffer).decodedFormat = pcmFormat;
+    OutputPcmFormat frameFormat = lastFrameFormat;
+    if (frameFormat == null
+        || frameFormat.channelCount != channelCount
+        || frameFormat.sampleRate != sampleRate
+        || frameFormat.formatChanged != formatChanged) {
+      frameFormat = new OutputPcmFormat(channelCount, sampleRate, encoding, formatChanged);
+      lastFrameFormat = frameFormat;
     }
     synchronized (outputFormatLock) {
-      outputBufferFormats.put(outputData, pcmFormat);
+      outputBufferFormats.put(outputData, frameFormat);
     }
+    return null;
   }
 
   private void clearOutputBufferFormats() {

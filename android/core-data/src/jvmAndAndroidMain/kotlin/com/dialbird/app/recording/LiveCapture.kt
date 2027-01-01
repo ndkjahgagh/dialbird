@@ -1,4 +1,4 @@
-﻿package com.dialbird.app.recording
+package com.dialbird.app.recording
 
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
@@ -1798,6 +1798,7 @@ class LiveCapture(
         data class DvrFailoverSpec(
             val request: ResolvedPlaybackRequest,
             val sourceId: String?,
+            val channelId: String,
         )
 
         /**
@@ -1842,7 +1843,7 @@ class LiveCapture(
                     req
                 }
                 if (seenUrls.add(normalized.url)) {
-                    specs.add(DvrFailoverSpec(request = normalized, sourceId = target.source?.id))
+                    specs.add(DvrFailoverSpec(request = normalized, sourceId = target.source?.id, channelId = target.channel.channelId))
                 }
             }
             return specs

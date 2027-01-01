@@ -34,7 +34,9 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,6 +73,7 @@ import com.dialbird.shared.ui.generated.resources.common_seconds_short
 import com.dialbird.shared.ui.generated.resources.jellyfin_quality_pill
 import com.dialbird.shared.ui.generated.resources.nav_guide_short
 import com.dialbird.shared.ui.generated.resources.player_audio
+import com.dialbird.shared.ui.generated.resources.nav_multi_view
 import com.dialbird.shared.ui.generated.resources.player_back_to_multiview
 import com.dialbird.shared.ui.generated.resources.player_buffer_badge
 import com.dialbird.shared.ui.generated.resources.player_captions
@@ -80,6 +83,7 @@ import com.dialbird.shared.ui.generated.resources.player_episodes_adjacent_title
 import com.dialbird.shared.ui.generated.resources.player_go_back_to
 import com.dialbird.shared.ui.generated.resources.player_lock_controls
 import com.dialbird.shared.ui.generated.resources.player_next_program
+import com.dialbird.shared.ui.generated.resources.player_osd_missing_subtitles_warning
 import com.dialbird.shared.ui.generated.resources.player_pip
 import com.dialbird.shared.ui.generated.resources.player_previous_episode
 import com.dialbird.shared.ui.generated.resources.player_quality_feeds_count
@@ -237,6 +241,7 @@ internal fun PlayerTopOsdHeader(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PlayerBottomOsdBar(
     viewModel: DialbirdStore,
@@ -293,6 +298,7 @@ internal fun PlayerBottomOsdBar(
     onLockControls: () -> Unit,
     onEnterPip: () -> Unit,
     onBoundsMeasured: (bottomOsdHeightPx: Int, parentHeightPx: Int) -> Unit,
+    unavailableSubtitleNote: String = "",
     modifier: Modifier = Modifier,
 ) {
     val haptics = LocalHapticFeedback.current
@@ -320,6 +326,33 @@ internal fun PlayerBottomOsdBar(
             ),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        val trimmedSubWarning = unavailableSubtitleNote.trim()
+        if (trimmedSubWarning.isNotEmpty()) {
+            val warningPrefix = stringResource(Res.string.player_osd_missing_subtitles_warning)
+            FlowRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(PlayerScrubBadgeShape)
+                    .background(palette.overlayPanel.copy(alpha = 0.90f))
+                    .border(1.dp, com.dialbird.app.ui.theme.DialbirdGold.copy(alpha = 0.65f), PlayerScrubBadgeShape)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                DialbirdMetadataTag(
+                    text = warningPrefix,
+                    tint = com.dialbird.app.ui.theme.DialbirdGold,
+                )
+                Text(
+                    text = trimmedSubWarning,
+                    color = palette.overlayText,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
         val showTvFocusableTimeline by remember(
             state.isTvDevice,
             state.cast.isConnected,
@@ -577,6 +610,14 @@ internal fun PlayerBottomOsdBar(
                         onBumpOsdTimer()
                         viewModel.returnToMultiView()
                     }
+                } else if (sp.isLiveStream && activeChannel != null && state.multiViewBudget.isMultiViewSupported &&
+                    !state.cast.isConnectingOrConnected && !state.isInPictureInPictureMode
+                ) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.nav_multi_view),
+                        accentTint = playerControlAccent,
+                        onClick = { viewModel.playback.startLiveMultiView() },
+                    )
                 }
 
                 if (sp.isLiveStream && sp.activeChannelId.isNotBlank()) {

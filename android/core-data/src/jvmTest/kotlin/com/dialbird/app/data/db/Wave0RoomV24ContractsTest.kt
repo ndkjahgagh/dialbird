@@ -23,7 +23,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-class Wave0RoomV23ContractsTest {
+class Wave0RoomV24ContractsTest {
 
     @Test
     fun migration22To23BackfillsOutboxClearsM3uAndDispatcharrValidatorsAndPreservesExistingData() = runBlocking {
@@ -139,33 +139,57 @@ class Wave0RoomV23ContractsTest {
                 mediaSourceId = "ms-1",
             )
             outbox.upsert(row1)
-            assertEquals(1, outbox.markTimelineSyncedIfRevisionMatches("default", "u1", row1.serverMachineId, "item-1", 1_000L, 1_500L))
+            assertEquals(0, outbox.markTimelineSyncedIfRevisionMatches("default", "u1", row1.serverMachineId, "item-1", 1_000L, 9L, 1_500L))
+            assertEquals(1, outbox.markTimelineSyncedIfRevisionMatches("default", "u1", row1.serverMachineId, "item-1", 1_000L, 0L, 1_500L))
             assertEquals(PlexOfflineProgressOutboxEntity.SYNC_STATE_TIMELINE_SENT, outbox.getByKey("default", "u1", row1.serverMachineId, "item-1")?.syncState)
-            assertEquals(1, outbox.markRetryableFailureIfRevisionMatches("default", "u1", row1.serverMachineId, "item-1", 1_000L, "MARK_WATCHED", 404, "HTTP 404", true))
-            assertEquals(1, outbox.markBlockedIfRevisionMatches("default", "u1", row1.serverMachineId, "item-1", 1_000L, "MARK_WATCHED", 404, "HTTP 404"))
+            assertEquals(0, outbox.markRetryableFailureIfRevisionMatches("default", "u1", row1.serverMachineId, "item-1", 1_000L, 0L, "MARK_WATCHED", 404, "HTTP 404", true))
+            assertEquals(1, outbox.markRetryableFailureIfRevisionMatches("default", "u1", row1.serverMachineId, "item-1", 1_000L, 1L, "MARK_WATCHED", 404, "HTTP 404", true))
+            assertEquals(0, outbox.markBlockedIfRevisionMatches("default", "u1", row1.serverMachineId, "item-1", 1_000L, 1L, "MARK_WATCHED", 404, "HTTP 404"))
+            assertEquals(1, outbox.markBlockedIfRevisionMatches("default", "u1", row1.serverMachineId, "item-1", 1_000L, 2L, "MARK_WATCHED", 404, "HTTP 404"))
             assertEquals(0, outbox.listPendingForServer(row1.serverMachineId).size)
             assertEquals(1, outbox.listBlockedForServer(row1.serverMachineId).size)
             assertEquals(1, outbox.countUnresolvedForItem(row1.serverMachineId, "u1", "default", "item-1"))
             assertTrue(outbox.hasPendingForDownload("default", "u1", row1.serverMachineId, "item-1"))
+            // retryBlockedRow enforces queueRevision & monotonic MAX(lastAttemptEpochMs, :nowMs).
+            assertEquals(0, outbox.retryBlockedRow("default", "u1", row1.serverMachineId, "item-1", 1_000L, 2L, 4_000L))
+            assertEquals(1, outbox.retryBlockedRow("default", "u1", row1.serverMachineId, "item-1", 1_000L, 3L, 4_000L))
+            val retriedRow1 = assertNotNull(outbox.getByKey("default", "u1", row1.serverMachineId, "item-1"))
+            assertEquals(PlexOfflineProgressOutboxEntity.SYNC_STATE_TIMELINE_SENT, retriedRow1.syncState)
+            assertEquals(4_000L, retriedRow1.lastAttemptEpochMs)
+            assertEquals(4L, retriedRow1.queueRevision)
+            assertEquals(1, outbox.markBlockedIfRevisionMatches("default", "u1", row1.serverMachineId, "item-1", 1_000L, 4L, "MARK_WATCHED", 404, "HTTP 404"))
+            assertEquals(1, outbox.retryBlockedRow("default", "u1", row1.serverMachineId, "item-1", 1_000L, 5L, 2_000L))
+            assertEquals(4_000L, outbox.getByKey("default", "u1", row1.serverMachineId, "item-1")?.lastAttemptEpochMs)
+            assertEquals(1, outbox.markBlockedIfRevisionMatches("default", "u1", row1.serverMachineId, "item-1", 1_000L, 6L, "MARK_WATCHED", 404, "HTTP 404"))
 
             // Conflict flow (S04)
             val row2 = row1.copy(ratingKey = "item-2", updatedAtEpochMs = 2_000L, markedWatched = false)
             outbox.upsert(row2)
-            assertEquals(1, outbox.markConflictIfRevisionMatches("default", "u1", row2.serverMachineId, "item-2", 2_000L, true, 120_000L, 1_999L, "diverged"))
+            assertEquals(0, outbox.markConflictIfRevisionMatches("default", "u1", row2.serverMachineId, "item-2", 2_000L, 9L, true, 120_000L, 1_999L, "diverged"))
+            assertEquals(1, outbox.markConflictIfRevisionMatches("default", "u1", row2.serverMachineId, "item-2", 2_000L, 0L, true, 120_000L, 1_999L, "diverged"))
             assertEquals(1, outbox.listConflicts().size)
             assertEquals(0, outbox.listPendingForServer(row2.serverMachineId).size)
-            // Stale revision must be rejected (S04).
-            assertEquals(0, outbox.resolveConflictUseLocal("default", "u1", row2.serverMachineId, "item-2", 1_999L, 0L, 3_000L))
-            assertEquals(1, outbox.resolveConflictUseLocal("default", "u1", row2.serverMachineId, "item-2", 2_000L, 0L, 3_000L))
+            // Stale updatedAtEpochMs AND stale queueRevision must be rejected (S04).
+            assertEquals(0, outbox.resolveConflictUseLocal("default", "u1", row2.serverMachineId, "item-2", 1_999L, 1L, 3_000L))
+            assertEquals(0, outbox.resolveConflictUseLocal("default", "u1", row2.serverMachineId, "item-2", 2_000L, 0L, 3_000L))
+            assertEquals(1, outbox.resolveConflictUseLocal("default", "u1", row2.serverMachineId, "item-2", 2_000L, 1L, 3_000L))
             val resolvedLocal = assertNotNull(outbox.getByKey("default", "u1", row2.serverMachineId, "item-2"))
             assertEquals(PlexOfflineProgressOutboxEntity.SYNC_STATE_PENDING, resolvedLocal.syncState)
-            assertEquals(1L, resolvedLocal.queueRevision)
+            assertEquals(2L, resolvedLocal.queueRevision)
             assertTrue(resolvedLocal.baselineKnown)
             assertTrue(resolvedLocal.baselineWatched)
             assertEquals(120_000L, resolvedLocal.baselinePositionMs)
+            // resolveConflictUseServer stale vs exact revision.
+            val row3 = row1.copy(ratingKey = "item-3", updatedAtEpochMs = 2_500L, markedWatched = false, syncState = PlexOfflineProgressOutboxEntity.SYNC_STATE_CONFLICT)
+            outbox.upsert(row3)
+            assertEquals(0, outbox.resolveConflictUseServer("default", "u1", row3.serverMachineId, "item-3", 2_500L, 9L, 3_500L))
+            assertEquals(1, outbox.resolveConflictUseServer("default", "u1", row3.serverMachineId, "item-3", 2_500L, 0L, 3_500L))
+            assertEquals(PlexOfflineProgressOutboxEntity.SYNC_STATE_SYNCED, outbox.getByKey("default", "u1", row3.serverMachineId, "item-3")?.syncState)
+            assertEquals(1L, outbox.getByKey("default", "u1", row3.serverMachineId, "item-3")?.queueRevision)
 
-            // Scope migration collision safety (P03): unpinned rows are held when allowUnpinnedLegacy=false,
-            // and migrated only when explicitly authorized or pinned to the matching providerServerId.
+            // Scope migration collision safety (P03): mismatched providerServerId & unpinned legacy rows are held.
+            val mismatched = row1.copy(ratingKey = "item-mismatch", providerServerId = "DIFFERENT", updatedAtEpochMs = 2_600L)
+            outbox.upsert(mismatched)
             assertEquals(
                 0,
                 outbox.migrateServerScope(
@@ -176,15 +200,18 @@ class Wave0RoomV23ContractsTest {
                     allowUnpinnedLegacy = false,
                 ),
             )
-            val migratedCount = outbox.migrateServerScope(
-                oldServerMachineId = row1.serverMachineId,
-                newServerMachineId = "jellyfin:id:abc123",
-                providerServerId = "abc123",
-                homeUserId = "u1",
-                allowUnpinnedLegacy = true,
+            assertEquals(
+                2,
+                outbox.migrateServerScope(
+                    oldServerMachineId = row1.serverMachineId,
+                    newServerMachineId = "jellyfin:id:abc123",
+                    providerServerId = "abc123",
+                    homeUserId = "u1",
+                    allowUnpinnedLegacy = true,
+                ),
             )
-            assertEquals(2, migratedCount)
-            assertEquals(0, outbox.listActionableForServer(row1.serverMachineId).size)
+            assertNotNull(outbox.getByKey("default", "u1", row1.serverMachineId, "item-mismatch"))
+            assertEquals(0, outbox.listActionableForServer("jellyfin:id:abc123").count { it.ratingKey == "item-mismatch" })
             assertEquals(2, outbox.listActionableForServer("jellyfin:id:abc123").size)
 
             // 3. Channel staging -> live & readCatalogPage preserve catchupDisabled (T02)
@@ -222,6 +249,16 @@ class Wave0RoomV23ContractsTest {
             assertEquals(1, pendingDao.updateStatus("req-1", DispatcharrPendingBookingEntity.STATUS_MATCHED, 99, ""))
             assertEquals(0, pendingDao.getAllPending().size)
             assertEquals(99, pendingDao.getByRequestId("req-1")?.matchedRecordingId)
+            // quarantineMismatchedForSource quarantines blank & mismatched destination keys while leaving matches alone.
+            pendingDao.upsert(booking.copy(requestId = "req-legacy", destinationBindingKey = ""))
+            pendingDao.upsert(booking.copy(requestId = "req-other", destinationBindingKey = "bind-old"))
+            pendingDao.upsert(booking.copy(requestId = "req-ok", destinationBindingKey = "bind-cur"))
+            assertEquals(2, pendingDao.quarantineMismatchedForSource("src-d", "bind-cur", "Destination changed"))
+            assertEquals(DispatcharrPendingBookingEntity.STATUS_QUARANTINED, pendingDao.getByRequestId("req-legacy")?.status)
+            assertEquals(DispatcharrPendingBookingEntity.STATUS_QUARANTINED, pendingDao.getByRequestId("req-other")?.status)
+            assertEquals(DispatcharrPendingBookingEntity.STATUS_CHECKING, pendingDao.getByRequestId("req-ok")?.status)
+            // getAllPending surfaces quarantined rows alongside active ones.
+            assertEquals(3, pendingDao.getAllPending().size)
 
             // 5. PlaybackProgressDao indexed batch operations across >450 keys (D03 / Section 9)
             val progDao = db.playbackProgressDao()

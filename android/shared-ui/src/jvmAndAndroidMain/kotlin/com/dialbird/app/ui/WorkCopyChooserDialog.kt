@@ -109,6 +109,35 @@ internal fun buildManualLinkCopyKeys(
     return combinedKeys to resolveManualLinkTargetGroupId(group)
 }
 
+/** Keep manual linking reachable by remote even when no two copies were grouped automatically. */
+@Composable
+internal fun HomeWorkCopyAction(
+    group: UnifiedWorkCopyGroup?,
+    allGroups: List<UnifiedWorkCopyGroup>,
+    modifier: Modifier = Modifier,
+    onOpen: (UnifiedWorkCopyGroup) -> Unit,
+) {
+    if (group == null) return
+    if (!group.hasMultipleCopies) {
+        val hasCandidate = allGroups.any { other ->
+            other.workGroupKey != group.workGroupKey && other.copies.any { copy ->
+                copy.copyKey.isNotBlank() && copy.copyKey != group.primaryCopy.copyKey
+            }
+        }
+        if (!hasCandidate) return
+    }
+    val label = stringResource(
+        if (group.hasMultipleCopies) Res.string.work_copies_choose_btn else Res.string.work_copies_link_another_btn,
+    )
+    DialbirdActionPill(
+        label = label,
+        contentDescription = "$label, ${group.title}",
+        accentTint = if (group.hasMultipleCopies) DialbirdGold else null,
+        modifier = modifier,
+        onClick = { onOpen(group) },
+    )
+}
+
 /**
  * G02: Cross-provider Work Copy Chooser listing every copy of a logical work with its source,
  * edition, availability, conversion note, independent resume position, and reversible grouping actions.
@@ -123,6 +152,7 @@ internal fun WorkCopyChooserDialog(
     onDismiss: () -> Unit,
     allWorkCopyGroups: List<UnifiedWorkCopyGroup> = emptyList(),
     onLinkCopies: ((copyKeys: List<String>, targetGroupId: String) -> Unit)? = null,
+    isBusy: Boolean = false,
 ) {
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val firstPlayFocus = remember(group.workGroupKey) { FocusRequester() }
@@ -170,8 +200,10 @@ internal fun WorkCopyChooserDialog(
                     )
                 }
             }
+            // G02: Single LazyColumn keeps copy rows and expanded link candidates scrollable together
+            // even on compact landscape phones, split-screen, or 720p TV at high font scale.
             LazyColumn(
-                modifier = Modifier.fillMaxWidth().heightIn(max = if (showLinkPicker) 220.dp else 420.dp),
+                modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 460.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 itemsIndexed(group.copies, key = { _, c -> c.copyKey }) { index, copy ->
@@ -260,99 +292,94 @@ internal fun WorkCopyChooserDialog(
                                 label = stringResource(if (hasResume) Res.string.common_resume else Res.string.common_play),
                                 selected = index == 0 && playable,
                                 accentTint = DialbirdGold,
-                                enabled = playable,
+                                enabled = playable && !isBusy,
                                 focusRequester = if (index == 0 && playable) firstPlayFocus else null,
                                 onClick = { onPlayCopy(copy, false) },
                             )
                             if (hasResume) {
                                 DialbirdActionPill(
                                     label = stringResource(Res.string.player_start_over),
-                                    enabled = playable,
+                                    enabled = playable && !isBusy,
                                     onClick = { onPlayCopy(copy, true) },
                                 )
                             }
                             if (group.copies.size > 1) {
                                 DialbirdActionPill(
                                     label = stringResource(Res.string.work_copies_separate_btn),
+                                    enabled = !isBusy,
                                     onClick = { onUngroupCopy(copy.copyKey) },
                                 )
                             }
                             if (copy.isManualGrouped || group.isManuallyGrouped) {
                                 DialbirdActionPill(
                                     label = stringResource(Res.string.work_copies_reset_grouping_btn),
+                                    enabled = !isBusy,
                                     onClick = { onResetGrouping(copy.copyKey) },
                                 )
                             }
                         }
                     }
                 }
-            }
-            if (onLinkCopies != null && linkableCandidates.isNotEmpty()) {
-                DialbirdActionPill(
-                    label = stringResource(Res.string.work_copies_link_another_btn),
-                    selected = showLinkPicker,
-                    accentTint = DialbirdAccentText,
-                    onClick = { showLinkPicker = !showLinkPicker },
-                )
-                if (showLinkPicker) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(CopyRowShape)
-                            .background(DialbirdObsidian)
-                            .border(1.dp, DialbirdAccentText.copy(alpha = 0.55f), CopyRowShape)
-                            .padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = stringResource(Res.string.work_copies_link_picker_title),
-                            color = DialbirdAccentText,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
+                if (onLinkCopies != null && linkableCandidates.isNotEmpty()) {
+                    item(key = "link_toggle") {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.work_copies_link_another_btn),
+                            selected = showLinkPicker,
+                            enabled = !isBusy,
+                            accentTint = DialbirdAccentText,
+                            onClick = { showLinkPicker = !showLinkPicker },
                         )
-                        LazyColumn(
-                            modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            itemsIndexed(linkableCandidates, key = { _, c -> "link_${c.copyKey}" }) { _, candidate ->
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(CopyRowShape)
-                                        .border(1.dp, DialbirdBorderSubtle, CopyRowShape)
-                                        .padding(8.dp),
+                    }
+                    if (showLinkPicker) {
+                        item(key = "link_picker_title") {
+                            Text(
+                                text = stringResource(Res.string.work_copies_link_picker_title),
+                                color = DialbirdAccentText,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
+                        itemsIndexed(linkableCandidates, key = { _, c -> "link_${c.copyKey}" }) { _, candidate ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(CopyRowShape)
+                                    .background(DialbirdObsidian)
+                                    .border(1.dp, DialbirdBorderSubtle, CopyRowShape)
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        DialbirdMetadataTag(
-                                            text = stringResource(workCopySourceLabelRes(candidate.sourceKind)),
-                                            tint = DialbirdAccentText,
-                                        )
-                                        if (candidate.editionLabel.isNotBlank()) {
-                                            DialbirdMetadataTag(text = candidate.editionLabel, tint = DialbirdGold)
-                                        }
+                                    DialbirdMetadataTag(
+                                        text = stringResource(workCopySourceLabelRes(candidate.sourceKind)),
+                                        tint = DialbirdAccentText,
+                                    )
+                                    if (candidate.editionLabel.isNotBlank()) {
+                                        DialbirdMetadataTag(text = candidate.editionLabel, tint = DialbirdGold)
                                     }
-                                    Text(
-                                        text = candidate.title.ifBlank { candidate.copyKey },
-                                        color = DialbirdWhite,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    DialbirdActionPill(
-                                        label = stringResource(Res.string.work_copies_link_confirm_btn),
-                                        accentTint = DialbirdGold,
-                                        onClick = {
-                                            val (combinedKeys, targetGroupId) = buildManualLinkCopyKeys(group, candidate)
-                                            showLinkPicker = false
-                                            onLinkCopies(combinedKeys, targetGroupId)
-                                        },
-                                    )
                                 }
+                                Text(
+                                    text = candidate.title.ifBlank { candidate.copyKey },
+                                    color = DialbirdWhite,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                DialbirdActionPill(
+                                    label = stringResource(Res.string.work_copies_link_confirm_btn),
+                                    enabled = !isBusy,
+                                    accentTint = DialbirdGold,
+                                    onClick = {
+                                        val (combinedKeys, targetGroupId) = buildManualLinkCopyKeys(group, candidate)
+                                        showLinkPicker = false
+                                        onLinkCopies(combinedKeys, targetGroupId)
+                                    },
+                                )
                             }
                         }
                     }

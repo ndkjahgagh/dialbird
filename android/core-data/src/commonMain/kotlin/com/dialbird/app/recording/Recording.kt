@@ -201,6 +201,19 @@ interface RecordingDao {
     )
     suspend fun updateScheduledWindow(id: String, startMs: Long, endMs: Long, prePad: Int, postPad: Int): Int
 
+    /** Updates endMs and padding metadata without bumping alarmRevision when startMs is unchanged (D05). */
+    @Query(
+        "UPDATE recordings SET endMs=:endMs, prePaddingMinutes=:prePad, postPaddingMinutes=:postPad " +
+            "WHERE id=:id AND status='Scheduled' AND startMs=:expectedStartMs"
+    )
+    suspend fun updateScheduledEndAndPadding(
+        id: String,
+        expectedStartMs: Long,
+        endMs: Long,
+        prePad: Int,
+        postPad: Int,
+    ): Int
+
     /** Auto-DVR guide-shift retiming update: only updates rule-owned scheduled recordings without user override (D07). */
     @Query(
         "UPDATE recordings SET startMs=:startTimeMs, endMs=:endTimeMs, title=:title, programUid=:programUid, " +
@@ -276,4 +289,29 @@ interface RecordingDao {
 
     @Query("DELETE FROM recordings WHERE id=:id AND sourceId = 'nas_shared' AND status = 'Deleting'")
     suspend fun deleteClaimedSharedIndexRow(id: String): Int
+}
+
+/** Clip to the requested window. Ends sort before starts at equal timestamps. */
+fun peakRecordingConcurrency(
+    intervals: List<Pair<Long, Long>>,
+    windowStartMs: Long,
+    windowEndMs: Long,
+): Int {
+    if (windowEndMs <= windowStartMs || intervals.isEmpty()) return 0
+    val events = ArrayList<Pair<Long, Int>>(intervals.size * 2)
+    for ((s, e) in intervals) {
+        if (s < windowEndMs && windowStartMs < e) {
+            events.add(maxOf(s, windowStartMs) to 1)
+            events.add(minOf(e, windowEndMs) to -1)
+        }
+    }
+    if (events.isEmpty()) return 0
+    events.sortWith(compareBy<Pair<Long, Int>> { it.first }.thenBy { it.second })
+    var active = 0
+    var peak = 0
+    for ((_, delta) in events) {
+        active += delta
+        if (active > peak) peak = active
+    }
+    return peak
 }

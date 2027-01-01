@@ -18,6 +18,8 @@ import com.dialbird.app.data.config.PlexDownloadMode
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexSmbPathMapping
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.deviceConnectionBudget
+import com.dialbird.app.vm.MultiViewController
 import com.dialbird.app.data.db.EpgChannelOption
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.GroupPrefEntity
@@ -37,6 +39,9 @@ import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.StreamCapacity
+import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.GameFeedOption
 import com.dialbird.app.vm.core.VmStringKey
@@ -74,6 +79,8 @@ class StoreCatalogFacade internal constructor(
         store.catalogProjection.assignChannelCustomGroup(channelId, customGroup)
     fun editChannelGrouping(profileId: String, edit: ChannelGrouping.Edit) =
         store.catalogProjection.editChannelGrouping(profileId, edit)
+    fun setChannelBackupSlot(channelId: String, slot: Int, backupId: String?) =
+        store.catalogProjection.setChannelBackupSlot(channelId, slot, backupId)
     fun setChannelBackupChannelId(channelId: String, backupChannelId: String?) =
         store.catalogProjection.setChannelBackupChannelId(channelId, backupChannelId)
     fun moveChannelOrder(channelId: String, delta: Int) = store.catalogProjection.moveChannelOrder(channelId, delta)
@@ -214,30 +221,164 @@ class StorePlaybackFacade internal constructor(
         )
 
     fun addGameToMultiView(game: GameEventItem, feedIndex: Int) {
-        val state = store.uiStateHolder.value
-        if (!game.isLive || !state.multiViewBudget.isMultiViewSupported || state.cast.isConnectingOrConnected) return
+        if (!game.isLive || game.isCompleted || !store.uiStateHolder.value.enabledModules.effectiveSports) return
         val channelId = game.feeds.getOrNull(feedIndex)?.channelId ?: return
-        val channel = store.catalogProjection.enabledChannel(channelId, state) ?: return
-        if (channelId in state.unhealthyChannelIds || !store.allowsChannelWithPrefs(channel)) return
-        val tiles = state.multiView.tileChannels
-        if (tiles.any { it.channelId == channelId }) {
-            store.selectSection(NavSection.MULTI_VIEW)
-            return
+        addLiveChannelToMultiView(channelId)
+    }
+
+    /** Preflight before leaving single playback. A failed add must leave that player untouched. */
+    fun startLiveMultiView(): Boolean = enterLiveMultiView(null)
+
+    fun addLiveChannelToMultiView(channelId: String): Boolean = enterLiveMultiView(channelId)
+
+    private fun enterLiveMultiView(addId: String?): Boolean {
+        val state = store.uiStateHolder.value
+        val player = state.singlePlayer
+        val budget = state.multiViewBudget
+        fun reject(key: VmStringKey): Boolean {
+            store.showToast(store.str(key))
+            return false
         }
-        val maxTiles = state.multiViewBudget.maxTilesForLayout(state.multiView.layout)
-        if (tiles.size >= maxTiles) return store.showToast(store.str(VmStringKey.SPORTS_MULTIVIEW_FULL))
-        val requested = tiles + channel
-        val allows = store.parentalSession.compileChannelPredicate(state.parent, state.channelPrefs, state.activeProfile, state.sources)
+        if (!store.isHostForeground || !state.enabledModules.iptvLive || state.isProfileSelectionRequired ||
+            !budget.isMultiViewSupported || state.cast.isConnectingOrConnected || state.isInPictureInPictureMode
+        ) return reject(VmStringKey.ERR_MULTIVIEW_UNAVAILABLE)
+        if (state.canReturnToMultiView) {
+            if (addId != null) return reject(VmStringKey.ERR_MULTIVIEW_UNAVAILABLE)
+            store.returnToMultiView()
+            return true
+        }
+        val enabled = state.sources.filter { it.enabled }.associateBy { it.id }
+        fun resolve(id: String): ChannelEntity? = store.catalogProjection.enabledChannel(id, state)?.takeIf {
+            it.sourceId in enabled && state.channelPrefs[id]?.hidden != true && store.allowsChannelWithPrefs(it)
+        }
+        val current = if (player.isSinglePlayerOpen) {
+            if (!player.isLiveStream) return reject(VmStringKey.ERR_MULTIVIEW_UNAVAILABLE)
+            val live = resolve(player.activeChannelId) ?: return reject(VmStringKey.ERR_CHANNEL_UNAVAILABLE)
+            if (live.sourceId != player.activeSourceId) return reject(VmStringKey.ERR_CHANNEL_UNAVAILABLE)
+            live
+        } else null
+        val tiles = if (current != null) listOf(current) else state.multiView.tileChannels
+        val requested = if (addId != null) {
+            val channel = resolve(addId)?.takeUnless { it.channelId in state.unhealthyChannelIds }
+                ?: return reject(VmStringKey.ERR_CHANNEL_UNAVAILABLE)
+            val duplicate = tiles.indexOfFirst { store.multiView.isSameMultiViewFeed(it, channel) }
+            if (duplicate >= 0) {
+                if (current == null) store.selectSection(NavSection.MULTI_VIEW)
+                store.showToast(store.str(VmStringKey.ERR_MULTIVIEW_ALREADY_ON_TILE, channel.title, duplicate + 1))
+                return false
+            }
+            tiles + channel
+        } else if (current != null) tiles else return false
+        val maxTiles = budget.maxTilesForLayout(state.multiView.layout)
+        if (requested.size > maxTiles) return reject(VmStringKey.SPORTS_MULTIVIEW_FULL)
+        val companion = current != null && addId == null
+        val required = if (companion) 2 else requested.size
+        if (required > maxTiles) return reject(VmStringKey.ERR_MULTIVIEW_BUDGET_ALLOC)
+        val reserved = externalReservations(state, tiles, required)
+            ?: return reject(VmStringKey.ERR_MULTIVIEW_BUDGET_ALLOC)
+        if (companion) {
+            // The initial picker needs a real second feed. Two decoders alone are insufficient
+            // if a recorder occupies the last connection or all channels alias the same feed.
+            fun account(id: String) = budget.accountBySource[id] ?: id
+            val currentAccount = account(requested.first().sourceId)
+            val free = enabled.values.groupBy { account(it.id) }.filter { (key, aliases) ->
+                val used = (reserved[key] ?: 0) + if (key == currentAccount) 1 else 0
+                aliases.minOf { it.deviceConnectionBudget } > used
+            }.keys
+            if (free.isEmpty() || state.visibleChannels.none { candidate ->
+                    candidate.sourceId in enabled && account(candidate.sourceId) in free &&
+                        candidate.channelId !in state.unhealthyChannelIds &&
+                        state.channelPrefs[candidate.channelId]?.hidden != true &&
+                        !store.multiView.isSameMultiViewFeed(requested.first(), candidate) &&
+                        store.allowsChannelWithPrefs(candidate)
+                }
+            ) return reject(VmStringKey.ERR_MULTIVIEW_BUDGET_ALLOC)
+        }
+        // Do not silently replace the selected game with a same-network channel.
         val assigned = MultiViewBudgetPolicy.assignChannelsRespectingSourceLimits(
             requestedChannels = requested,
-            allEnabledChannels = state.allEnabledChannels,
-            peerAllowed = { it.channelId !in state.unhealthyChannelIds && allows(it) },
-            sourcesById = state.sources.filter { it.enabled }.associateBy { it.id },
+            allEnabledChannels = emptyList(),
+            sourcesById = enabled,
             maxTiles = maxTiles,
-            accountBySource = state.multiViewBudget.accountBySource,
+            accountBySource = budget.accountBySource,
+            reservedByAccount = reserved,
         )
-        if (assigned.size != requested.size) return store.showToast(store.str(VmStringKey.ERR_MULTIVIEW_BUDGET_ALLOC))
+        if (assigned.size != requested.size) return reject(VmStringKey.ERR_MULTIVIEW_BUDGET_ALLOC)
+        val origin = current?.let {
+            MultiViewController.LiveGridOrigin(
+                state.activeProfile.id, state.catalogRevision, state.activeSection, it.channelId,
+                it.sourceId, it.canonicalKey, player.gameId, state.lastReturnedTeamKey, player.feedOptions,
+            )
+        }
+        if (current != null) store.closeSinglePlayer()
         store.selectSection(NavSection.MULTI_VIEW, assigned)
+        if (origin != null) {
+            store.multiView.liveGridOrigin = origin
+            if (companion) store.multiView.offerLiveCompanion(origin.channelId)
+        }
+        return true
+    }
+
+    private fun externalReservations(
+        state: MainUiState,
+        tiles: List<ChannelEntity>,
+        required: Int,
+    ): Map<String, Int>? {
+        val budget = state.multiViewBudget
+        fun account(id: String) = budget.accountBySource[id] ?: id
+        val reserved = state.recordings.asSequence()
+            .filter { it.status == Recording.ACTIVE && it.sourceId != Recording.NAS_SHARED_SOURCE_ID }
+            .groupingBy { account(it.sourceId) }.eachCount().toMutableMap()
+        // Leases may precede Room's ACTIVE row. Exclude only our retained or retiring viewers.
+        val retained = tiles.indices.filter { index ->
+            store.playbackEngine.capacityLeaseOwner(index)?.let { StreamCapacity.device.owns(it) } == true
+        }
+        val owned = retained.groupingBy { account(tiles[it].sourceId) }.eachCount()
+        for (key in state.sources.map { account(it.id) }.distinct()) {
+            val otherUsage = StreamCapacity.device.accountUsage(key) - (owned[key] ?: 0)
+            if (otherUsage > (reserved[key] ?: 0)) reserved[key] = otherUsage
+        }
+        val external = maxOf(StreamCapacity.device.totalUsage() - retained.size, reserved.values.sum())
+        return reserved.takeIf { external + required <= ProviderQuota.DEVICE_LIMIT }
+    }
+
+    /** Only called after modal, zoom and toolbar Back handlers have declined the event. */
+    fun returnFromLiveMultiView(): Boolean {
+        val origin = store.multiView.liveGridOrigin ?: return false
+        val state = store.uiStateHolder.value
+        if (!store.isHostForeground || state.activeSection != NavSection.MULTI_VIEW ||
+            state.singlePlayer.isSinglePlayerOpen || state.isProfileSelectionRequired ||
+            !state.enabledModules.iptvLive || state.cast.isConnectingOrConnected || state.isInPictureInPictureMode ||
+            state.activeProfile.id != origin.profileId || state.catalogRevision != origin.catalogRevision
+        ) return false
+        val tiles = state.multiView.tileChannels
+        val index = tiles.indexOfFirst { it.channelId == origin.channelId && it.sourceId == origin.sourceId }
+        if (index < 0 || index in state.multiView.tileErrors) return false
+        val channel = store.catalogProjection.enabledChannel(origin.channelId, state) ?: return false
+        if (channel.sourceId != origin.sourceId || channel.canonicalKey != origin.canonicalKey ||
+            state.channelPrefs[channel.channelId]?.hidden == true || channel.channelId in state.unhealthyChannelIds ||
+            !store.allowsChannelWithPrefs(channel) || !store.allowsChannelWithPrefs(store.resolveAuthoritativeChannel(channel))
+        ) return false
+        val enabled = state.sources.filter { it.enabled }.associateBy { it.id }
+        val reserved = externalReservations(state, tiles, 1) ?: return false
+        val available = MultiViewBudgetPolicy.assignChannelsRespectingSourceLimits(
+            requestedChannels = listOf(channel), allEnabledChannels = emptyList(), sourcesById = enabled,
+            maxTiles = 1, accountBySource = state.multiViewBudget.accountBySource, reservedByAccount = reserved,
+        )
+        if (available.isEmpty()) return false
+        val feeds = origin.feeds.filter { feed ->
+            val candidate = store.catalogProjection.enabledChannel(feed.channelId, state) ?: return@filter false
+            candidate.sourceId == feed.sourceId && candidate.sourceId in enabled &&
+                state.channelPrefs[feed.channelId]?.hidden != true && store.allowsChannelWithPrefs(candidate)
+        }
+        val dnsIndex = store.multiView.currentTileDnsIndex(index, channel.channelId)
+        store.selectSection(origin.section.takeUnless { it == NavSection.MULTI_VIEW } ?: NavSection.TV_GUIDE)
+        store.singlePlayback.openChannelInSinglePlayerInternal(
+            channel = channel, feedOptions = feeds, activeFeedIdx = feeds.indexOfFirst { it.channelId == channel.channelId }.coerceAtLeast(0),
+            gameId = origin.gameId, originTeamKey = origin.originTeamKey,
+            preservePromotedMultiView = false, preferredDnsIndex = dnsIndex,
+        )
+        return true
     }
 
     fun loadFreshLiveHandoff(): LiveHandoffBookmark? = store.singlePlayback.loadFreshLiveHandoff()

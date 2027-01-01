@@ -51,14 +51,17 @@ jobs:
         working-directory: .
         run: python3 -B android/scripts/ci_guards.py credentials
 
-      - name: Static LGPL license & 7-locale parity guard
+      - name: Static LGPL license, 7-locale parity & G04 scorecard guard
         working-directory: .
-        run: python3 -B android/scripts/ci_guards.py static
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ci-py"
+          "$RUNNER_TEMP/ci-py/bin/pip" install --quiet --only-binary=:all: "jsonschema==4.26.0"
+          "$RUNNER_TEMP/ci-py/bin/python" -B android/scripts/ci_guards.py static
 
       - name: Native packaging & CI guard regressions
         working-directory: .
         run: |
-          python3 -B -m unittest discover -s android/scripts -p 'test_*.py'
+          "$RUNNER_TEMP/ci-py/bin/python" -B -m unittest discover -s android/scripts -p 'test_*.py'
           python3 -B -m unittest discover -s linux/scripts -p 'test_*.py'
 
       - name: Windows LGPL native inventory & release verifier
@@ -133,10 +136,7 @@ jobs:
 
       - name: Post-build native ELF GPL-marker & APK packaging scan
         working-directory: .
-        run: |
-          python3 -B android/scripts/ci_guards.py post-build
-          AAR_FILE="$(python3 -B -c "import json, pathlib; print(json.loads(pathlib.Path('android/app/src/main/assets/licenses/ANDROID-NATIVE-INVENTORY.json').read_text(encoding='utf-8'))['aar_artifact']['filename'])")"
-          python3 -B android/scripts/verify-release-media.py "android/app/libs/${AAR_FILE}" android/app/build/outputs/apk/debug/*.apk
+        run: python3 -B android/scripts/ci_guards.py post-build --verify-media
 
       - name: Upload test and lint reports
         if: failure()

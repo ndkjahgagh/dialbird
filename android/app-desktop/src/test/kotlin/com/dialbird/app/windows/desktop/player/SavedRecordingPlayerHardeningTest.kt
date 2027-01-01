@@ -184,6 +184,30 @@ class SavedRecordingPlayerHardeningTest {
     }
 
     @Test
+    fun invalidSmbRouteEndsOpeningWithAnError() = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-invalid-route").toFile()
+        val player = WindowsSavedRecordingPlayer(
+            paths = WindowsPlatformPaths.detect(dir).ensureDirectories(),
+            smbSecretStore = FakeSmbSecretStore(),
+            smbRelativePath = "../outside.ts",
+            expectedTargetId = "",
+            isGrowingProvider = { false },
+            httpHeaders = emptyMap(),
+            allowedHttpOriginBaseUrl = null,
+            sharedPrefs = InMemoryPreferencesStore(),
+        )
+        try {
+            player.setMediaItems(listOf("smb://"), startPartIndex = 0, startPositionMs = 0L)
+            player.prepareAndPlay()
+            val failed = withTimeout(5_000) { player.state.first { it.hasError } }
+            assertFalse(failed.isBuffering || failed.isPlaying || failed.playWhenReady)
+        } finally {
+            player.release()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun handlePartEndedOffloadsBlockingSmbMeasurementAndSharedProxySurvivesPlayerRelease() {
         val tempDir = Files.createTempDirectory("dialbird-saved-hardening-").toFile()
         val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()

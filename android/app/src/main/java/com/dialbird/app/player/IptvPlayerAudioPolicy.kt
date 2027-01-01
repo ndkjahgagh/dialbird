@@ -47,7 +47,6 @@ internal fun IptvPlayerPool.ext_ensureAudioCapabilitiesReceiver() {
                 appContext,
                 { caps ->
                     DialbirdAudioCapabilities.invalidateDirectAudioProbeCache()
-                    DialbirdAudioCapabilities.prewarmDirectAudioCapabilitiesAsync(appContext, mediaAudioAttributes)
                     DeviceMediaCapabilities.invalidateDynamicCache()
                     val btActive = DialbirdAudioCapabilities.isBluetoothAudioOutputActive(appContext, mediaAudioAttributes)
                     val newSig = DeviceMediaCapabilities.buildAudioCapabilitiesSignature(
@@ -55,11 +54,7 @@ internal fun IptvPlayerPool.ext_ensureAudioCapabilitiesReceiver() {
                         maxChannels = caps.maxChannelCount,
                         bluetoothAudioActive = btActive,
                     )
-                    if (newSig != latestAudioCapabilitiesSig || btActive != latestBluetoothAudioActive) {
-                        scheduleAudioHotplugRenegotiation(newSig, btActive)
-                    } else {
-                        cancelPendingAudioHotplug()
-                    }
+                    scheduleAudioHotplugRenegotiation(newSig, btActive)
                 },
                 mediaAudioAttributes,
                 null,
@@ -109,7 +104,6 @@ internal fun IptvPlayerPool.ext_cancelPendingAudioHotplug() {
 internal fun IptvPlayerPool.ext_onAudioDeviceTopologyChanged() {
     if (poolReleased) return
     DialbirdAudioCapabilities.invalidateDirectAudioProbeCache()
-    DialbirdAudioCapabilities.prewarmDirectAudioCapabilitiesAsync(appContext, mediaAudioAttributes)
     DeviceMediaCapabilities.invalidateDynamicCache()
     val btActive = DialbirdAudioCapabilities.isBluetoothAudioOutputActive(context, mediaAudioAttributes)
     val caps = runCatching { AudioCapabilities.getCapabilities(context, mediaAudioAttributes, null) }
@@ -119,11 +113,7 @@ internal fun IptvPlayerPool.ext_onAudioDeviceTopologyChanged() {
         maxChannels = caps.maxChannelCount,
         bluetoothAudioActive = btActive,
     )
-    if (newSig != latestAudioCapabilitiesSig || btActive != latestBluetoothAudioActive) {
-        scheduleAudioHotplugRenegotiation(newSig, btActive)
-    } else {
-        cancelPendingAudioHotplug()
-    }
+    scheduleAudioHotplugRenegotiation(newSig, btActive)
 }
 
 internal fun IptvPlayerPool.ext_scheduleAudioHotplugRenegotiation(newSig: Int, btActive: Boolean) {
@@ -131,6 +121,7 @@ internal fun IptvPlayerPool.ext_scheduleAudioHotplugRenegotiation(newSig: Int, b
     val applyUpdate = Runnable {
         pendingAudioHotplugRunnable = null
         if (poolReleased) return@Runnable
+        DialbirdAudioCapabilities.prewarmDirectAudioCapabilitiesAsync(appContext, mediaAudioAttributes)
         val changed = newSig != latestAudioCapabilitiesSig || btActive != latestBluetoothAudioActive
         latestAudioCapabilitiesSig = newSig
         latestBluetoothAudioActive = btActive

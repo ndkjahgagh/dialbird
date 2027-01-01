@@ -63,6 +63,7 @@ internal class PlaylistIngestContext(
     /** Size of a much shorter playlist that an earlier refresh held back, or 0. */
     private val confirmedReadCount: Int = 0,
     private val onHeld: (Int) -> Unit = {},
+    private val impactGuard: PlaylistImpactGuard? = null,
     /** Runs inside the commit transaction, before stored channel rows are replaced. */
     val onCatalogCommit: suspend () -> Unit = {},
 ) {
@@ -79,6 +80,7 @@ internal class PlaylistIngestContext(
 
     private var parsedBeforeFilter = 0
     private val hiddenSavedIds = HashSet<String>()
+    private val ambiguousSavedIds = HashSet<String>()
     private val batch = ArrayList<ChannelEntity>(500)
     private var sealRow: ((ChannelEntity) -> ChannelEntity)? = null
     private var lineupHasher = HashingSink.sha256(blackholeSink())
@@ -218,6 +220,7 @@ internal class PlaylistIngestContext(
         this.sealRow = sealRow
         seenIds.clear()
         hiddenSavedIds.clear()
+        ambiguousSavedIds.clear()
         rawCount = 0
         visibleCount = 0
         nonEventVisibleCount = 0
@@ -298,12 +301,28 @@ internal class PlaylistIngestContext(
      * Runs [block] in one write transaction. It must call [replaceChannels], which keeps the stored rows, and with
      * them the search index, when they already hold this exact line-up.
      */
-    suspend fun <R> commit(block: suspend () -> R): R {
+    suspend fun <R> commit(complete: Boolean = true, m3uReviewConfig: String? = null, block: suspend () -> R): R {
         flush()
         val stored = storedLineup()
         unchanged = !adoptedRawPrefix && stored.isNotEmpty() && stored.substringAfter(':') == digests.joinToString(" ")
         if (!unchanged) stageRepeated()
-        return db.runWithDeferredFtsRebuild(deferChannelsFts = !unchanged, block = block)
+        // The shorter-list guard has its own two-read confirmation. Check stable-size
+        // substitutions here, after remapping and before the Room transaction can commit.
+        val review = impactGuard?.takeIf {
+            complete && !unchanged && resolvedPrevSourceCount > 0 &&
+                (source.lastSyncReadCount < 10 || 2L * rawCount >= source.lastSyncReadCount)
+        }
+        return db.runWithDeferredFtsRebuild(deferChannelsFts = !unchanged) {
+            if (review == null) block() else review.review(
+                candidate = m3uReviewConfig ?: digests.joinToString(" "),
+                useStationIdentity = m3uReviewConfig != null,
+                includes = ::passesFilters,
+                mapping = { remapped.mapping },
+                filtered = hiddenSavedIds,
+                ambiguous = ambiguousSavedIds,
+                commit = block,
+            )
+        }
     }
 
     /** [exact] is false when the stored rows end up different from the staged line-up. */
@@ -324,7 +343,7 @@ internal class PlaylistIngestContext(
     }
 
     suspend fun renumberedChannels(): Map<String, String> = if (resolvedPrevSourceCount == 0) emptyMap() else {
-        ChannelIdRemapper.computeRemapByIdentity(db, source.id, stagingId, seenIds, preferenceIds) {
+        ChannelIdRemapper.computeRemapByIdentity(db, source.id, stagingId, seenIds, preferenceIds, ambiguousSavedIds) {
             it.channelId !in savedIds || it.channelId in hiddenSavedIds || !passesFilters(it.rawGroup, it.title)
         }
     }
@@ -387,7 +406,7 @@ internal class PlaylistIngestContext(
             pruneCandidates?.remove(id)
             if (id in savedIds) hiddenSavedIds.add(id)
         }
-        if (trackM3u && original != null) m3u?.preserveFilteredIds(original, pruneCandidates)
+        if (trackM3u && original != null) m3u?.preserveFilteredIds(original, pruneCandidates, hiddenSavedIds)
         return if (fallback) original?.copy(visibility = "import_fallback") else null
     }
 
@@ -523,7 +542,7 @@ internal class SourcePlaylistIngest(
         val fetchStats = try {
             retryOnTransientStreamAbort { ingestXtreamAttempt(backupDnsIndex = 0) }
         } catch (primaryErr: Exception) {
-            if (primaryErr is CancellationException) throw primaryErr
+            if (primaryErr is CancellationException || primaryErr is LineupReviewRequired) throw primaryErr
             if (xtreamCandidates.size <= 1 || primaryErr.message == "HTTP 429") {
                 throw primaryErr
             }
@@ -535,7 +554,7 @@ internal class SourcePlaylistIngest(
                     usedXtreamDnsIndex = idx
                     break
                 } catch (e: Exception) {
-                    if (e is CancellationException || e.message == "HTTP 429") throw e
+                    if (e is CancellationException || e is LineupReviewRequired || e.message == "HTTP 429") throw e
                     lastBackupErr = e
                 }
             }
@@ -957,7 +976,9 @@ internal class SourcePlaylistIngest(
             if (stats.truncated && ctx.rawCount == 0) {
                 throw IOException(msg(SyncStringKey.ERR_PLAYLIST_CATALOG_LIMIT, "Playlist exceeds the catalog limit. Existing channels retained."))
             }
-            ctx.commit {
+            // The explicit partial-import path keeps saved data and warns about omitted rows.
+            // A channel beyond the read limit is not evidence of a provider removal.
+            ctx.commit(complete = !stats.truncated, m3uReviewConfig = rawConfigHash) {
                 ctx.guardEmptyCatalogOverwrite(stats.parsedCount)
                 ctx.finishGroups()
                 if ((stats.parsedCount == 0 && stats.discoveredReplays.isEmpty() && !stats.validHeader) ||

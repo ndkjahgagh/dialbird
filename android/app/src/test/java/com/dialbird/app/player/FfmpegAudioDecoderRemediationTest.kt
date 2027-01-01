@@ -15,6 +15,8 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -117,6 +119,59 @@ class FfmpegAudioDecoderRemediationTest {
 
     private fun makeStandaloneOutputBuffer(): SimpleDecoderOutputBuffer =
         SimpleDecoderOutputBuffer { }
+
+    @Test
+    fun steadyFramesShareSnapshotsAndTransitionsStayBoundToTheirOwnBuffer() {
+        val decoder = FakeFfmpegAudioDecoder(ac3Format())
+        fun decode(buffer: SimpleDecoderOutputBuffer, reset: Boolean = false): FfmpegAudioDecoder.OutputPcmFormat {
+            assertNull(decoder.decodeDirect(makeInputBuffer(byteArrayOf(1)), buffer, reset))
+            return checkNotNull(decoder.getOutputFormatForBuffer(buffer.data))
+        }
+        try {
+            val first = makeStandaloneOutputBuffer()
+            val second = makeStandaloneOutputBuffer()
+            val original = decode(first)
+            repeat(256) { assertSame(original, decode(second)) }
+            decoder.nativeChannels = 6
+            val transition = decode(second)
+            assertTrue(transition.formatChanged)
+            assertSame(original, decoder.getOutputFormatForBuffer(first.data))
+            val steady = decode(first)
+            assertFalse(steady.formatChanged)
+            assertEquals(6, steady.channelCount)
+            assertSame(transition, decoder.getOutputFormatForBuffer(second.data))
+            assertSame(steady, decode(first))
+            assertNotSame(steady, decode(first, reset = true))
+            assertNull(decoder.getOutputFormatForBuffer(second.data))
+        } finally {
+            decoder.release()
+        }
+    }
+
+    @Test
+    fun releasingAPooledBufferRemovesItsPcmIdentity() {
+        val decoder = FakeFfmpegAudioDecoder(ac3Format())
+        try {
+            val input = checkNotNull(decoder.dequeueInputBuffer())
+            input.ensureSpaceForWrite(1)
+            input.data!!.put(1.toByte())
+            input.flip()
+            decoder.queueInputBuffer(input)
+            val deadline = System.nanoTime() + 5_000_000_000L
+            var output = decoder.dequeueOutputBuffer()
+            while (output == null && System.nanoTime() < deadline) {
+                Thread.sleep(1)
+                output = decoder.dequeueOutputBuffer()
+            }
+            val frame = checkNotNull(output)
+            val bytes = checkNotNull(frame.data)
+            assertEquals(2, decoder.getOutputFormatForBuffer(bytes)?.channelCount)
+            frame.release()
+            assertNull(decoder.getOutputFormatForBuffer(bytes))
+        } finally {
+            decoder.release()
+        }
+    }
 
     @Test
     fun initialOutputBufferSizeIsAlignedFor16BitAndFloatMultichannelPcm() {

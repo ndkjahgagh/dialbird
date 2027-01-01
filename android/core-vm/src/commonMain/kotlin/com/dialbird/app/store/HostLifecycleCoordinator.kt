@@ -98,29 +98,6 @@ internal class HostLifecycleCoordinator(
     /** U02: Returns the currently active opaque saved-recording PiP owner token, or `0L` if inactive. */
     fun currentSavedRecordingPipToken(): Long = activePipOwnerToken
 
-    /**
-     * U02: Backwards-compatible saved-recording session toggle returning the freshly allocated
-     * opaque PiP owner token when [active] is `true`, or `0L` when `false` (clearing active token).
-     */
-    fun setSavedRecordingPlaybackActive(active: Boolean): Long =
-        if (active) {
-            beginSavedRecordingSession()
-        } else {
-            savedRecordingOpen = false
-            0L
-        }
-
-    fun advancePipPlaybackGeneration(): Long {
-        savedRecordingPipActive = false
-        savedRecordingPipGeneration = 0L
-        savedRecordingPausedByBackgroundStop = false
-        activeSinglePlayerPipToken = 0L
-        val token = nextPipOwnerToken.incrementAndGet()
-        _pipPlaybackGeneration.set(token)
-        activePipOwnerToken = if (savedRecordingOpenBacking) token else 0L
-        return token
-    }
-
     var savedRecordingOpen: Boolean
         get() = savedRecordingOpenBacking
         set(value) {
@@ -136,14 +113,6 @@ internal class HostLifecycleCoordinator(
                 _pipPlaybackGeneration.set(nextPipOwnerToken.incrementAndGet())
             }
         }
-
-    fun canKeepSavedRecordingPictureInPicture(state: MainUiState = store.uiStateHolder.value): Boolean =
-        savedRecordingOpen &&
-            !state.singlePlayer.isSinglePlayerOpen &&
-            !state.isTvDevice &&
-            !state.cast.isConnectingOrConnected &&
-            state.enabledModules.effectiveDvr &&
-            ParentalGate.allowsExternalHandoff(state.effectiveParentRules)
 
     private val _savedRecordingPlaying = MutableStateFlow(false)
     val savedRecordingPlaying: StateFlow<Boolean> = _savedRecordingPlaying.asStateFlow()
@@ -204,7 +173,14 @@ internal class HostLifecycleCoordinator(
         val handle = store.slot0HandleInternal()
         val buffered = !slot.isConnecting &&
             (slot.status == SlotPlaybackStatus.READY || slot.status == SlotPlaybackStatus.BUFFERING)
-        if (slot.isLive && buffered && isHostForeground && handle.ownsCapacityLease()) {
+        val hasLease = when (handle.capacityLeaseState()) {
+            com.dialbird.app.player.api.SlotLeaseState.UNMETERED,
+            com.dialbird.app.player.api.SlotLeaseState.HELD,
+            -> true
+            com.dialbird.app.player.api.SlotLeaseState.LOST ->
+                !store.singlePlayback.requiresProviderCapacityLease(store.activeTarget)
+        }
+        if (slot.isLive && buffered && isHostForeground && hasLease) {
             handle.play()
         } else {
             store.resumeSinglePlayerIfPaused()
@@ -614,7 +590,8 @@ internal class HostLifecycleCoordinator(
             if (!savedRecordingOpen) return
             val expectedToken = activePipOwnerToken
             if (expectedToken == 0L) return
-            if (generation != null && (generation == 0L || generation != expectedToken)) return
+            // C-M19: Never allow a null/zero wildcard token to stop an active saved-recording PiP session.
+            if (generation == null || generation == 0L || generation != expectedToken) return
             val alreadyPaused = savedRecordingPausedByBackgroundStop
             savedRecordingPipActive = false
             savedRecordingPipGeneration = 0L
@@ -665,6 +642,7 @@ internal class HostLifecycleCoordinator(
             posMs = bgPosMs,
         )
         store.jobs.cancel(JOB_WATCH_PROGRESS)
+        store.jobs.cancel(SinglePlaybackCoordinator.JOB_LIVE_CLOCK_RANGE_SYNC)
         suspendSlot0ForBackgroundStop(state, wasRecovering = false, wasAfrPaused = false)
     }
 
@@ -689,6 +667,7 @@ internal class HostLifecycleCoordinator(
     ) {
         val hadPendingOpen = store.jobs.isActive(JOB_OPEN_SLOT0)
         store.singlePlayback.cancelPendingSlot0Open()
+        store.jobs.cancel(SinglePlaybackCoordinator.JOB_LIVE_CLOCK_RANGE_SYNC)
         backgroundLiveAudioActive = false
         store.playbackServiceHook.stop()
         val state0 = store.slotState0Internal()
@@ -758,6 +737,7 @@ internal class HostLifecycleCoordinator(
             slot0PositionMs = posMs,
         )
         store.reminders.onCleared()
+        store.epgGuide.detachGuideInvalidationListener()
         store.cancelPendingPlexDownloadResolveJobsInternal()
         // P1-20: cancel all tracked & keyed jobs (including watchRecordingJob + previously untracked launches) and clear diagnostics.
         store.jobs.cancelAll()

@@ -64,6 +64,7 @@ internal fun StatsForNerdsOverlay(
             stringResource(Res.string.player_stats_memory_heap, sample.heapUsedMb)
         }
     }.orEmpty()
+    val outerLayoutDirection = LocalLayoutDirection.current
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Column(
             modifier = modifier
@@ -83,31 +84,33 @@ internal fun StatsForNerdsOverlay(
                 fontWeight = FontWeight.Bold,
             )
             if (viewerExplanation.isNotEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(PlayerScrubBadgeShape)
-                        .background(CinemaGlassDarkPalette.overlayPanel.copy(alpha = 0.85f))
-                        .border(1.dp, PlayerAccent.copy(alpha = 0.45f), PlayerScrubBadgeShape)
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                ) {
-                    Text(
-                        text = viewerExplanation,
-                        color = PlayerWhite,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 4,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                CompositionLocalProvider(LocalLayoutDirection provides outerLayoutDirection) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(PlayerScrubBadgeShape)
+                            .background(CinemaGlassDarkPalette.overlayPanel.copy(alpha = 0.85f))
+                            .border(1.dp, PlayerAccent.copy(alpha = 0.45f), PlayerScrubBadgeShape)
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            text = viewerExplanation,
+                            color = PlayerWhite,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
             if (routeSummary != null) {
-                RouteDiagnosticsLines(route = routeSummary)
+                RouteDiagnosticsLines(route = routeSummary, contentLayoutDirection = outerLayoutDirection)
             }
             val effectiveTuneTiming = routeSummary?.tuneTiming ?: sp.tuneTiming
             val tuneStages = resolveTuneTimingStages(effectiveTuneTiming)
             if (tuneStages.isNotEmpty()) {
-                TuneTimingLine(stages = tuneStages)
+                TuneTimingLine(stages = tuneStages, contentLayoutDirection = outerLayoutDirection)
             }
             if (snap == null) {
                 Text(stringResource(Res.string.player_stats_sampling), color = PlayerTextMuted, style = TabularTextStyle, fontSize = 11.sp)
@@ -248,7 +251,10 @@ internal fun StatsForNerdsOverlay(
 }
 
 @Composable
-private fun RouteDiagnosticsLines(route: PlaybackRouteSummary) {
+private fun RouteDiagnosticsLines(
+    route: PlaybackRouteSummary,
+    contentLayoutDirection: LayoutDirection = LocalLayoutDirection.current,
+) {
     val provider = route.providerKind.ifBlank { "Media" }
     val routeLabel = formatPlaybackRouteTierLabel(route.routeTier)
     Text(
@@ -269,9 +275,7 @@ private fun RouteDiagnosticsLines(route: PlaybackRouteSummary) {
             if (route.requestedVideoCodec.isNotBlank()) append(" (${route.requestedVideoCodec})")
         }
         val isConversionReq = reqMethod.contains("transcode", ignoreCase = true) ||
-            reqMethod.contains("convert", ignoreCase = true) ||
-            confMethod.contains("transcode", ignoreCase = true) ||
-            confMethod.contains("convert", ignoreCase = true)
+            reqMethod.contains("convert", ignoreCase = true)
         val confDesc = when {
             // G03: Never present an opaque/unverified route as a confirmed video conversion.
             route.conversionEvidence == ConversionEvidence.UNKNOWN ->
@@ -311,33 +315,45 @@ private fun RouteDiagnosticsLines(route: PlaybackRouteSummary) {
             ConversionEvidenceDisplayKind.UNKNOWN_UNVERIFIED,
             -> PlayerTextMuted
         }
-        Text(
-            text = stringResource(Res.string.player_stats_conversion_evidence_line, stringResource(evidenceLabelRes)),
-            color = evidenceColor,
-            style = TabularTextStyle,
-            fontSize = 11.sp,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (evidenceSummary.serverDeclaredMethod.isNotBlank()) {
-            Text(
-                text = stringResource(Res.string.player_stats_server_declared_line, evidenceSummary.serverDeclaredMethod),
-                color = PlayerTextMuted,
-                style = TabularTextStyle,
-                fontSize = 10.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (evidenceSummary.observedVideoCodec.isNotBlank()) {
-            Text(
-                text = stringResource(Res.string.player_stats_decoder_observed_line, evidenceSummary.observedVideoCodec),
-                color = PlayerTextMuted,
-                style = TabularTextStyle,
-                fontSize = 10.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+        CompositionLocalProvider(LocalLayoutDirection provides contentLayoutDirection) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = stringResource(Res.string.player_stats_conversion_evidence_line, stringResource(evidenceLabelRes)),
+                    color = evidenceColor,
+                    style = TabularTextStyle,
+                    fontSize = 11.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (evidenceSummary.serverDeclaredMethod.isNotBlank()) {
+                    val serverDeclaredToken = LocaleFormatters.isolateLtr(
+                        evidenceSummary.serverDeclaredMethod,
+                        contentLayoutDirection == LayoutDirection.Rtl,
+                    )
+                    Text(
+                        text = stringResource(Res.string.player_stats_server_declared_line, serverDeclaredToken),
+                        color = PlayerTextMuted,
+                        style = TabularTextStyle,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (evidenceSummary.observedVideoCodec.isNotBlank()) {
+                    val observedToken = LocaleFormatters.isolateLtr(
+                        evidenceSummary.observedVideoCodec,
+                        contentLayoutDirection == LayoutDirection.Rtl,
+                    )
+                    Text(
+                        text = stringResource(Res.string.player_stats_decoder_observed_line, observedToken),
+                        color = PlayerTextMuted,
+                        style = TabularTextStyle,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
     val confirmedPos = route.confirmedPositionMs
@@ -402,7 +418,10 @@ private fun RouteDiagnosticsLines(route: PlaybackRouteSummary) {
 }
 
 @Composable
-private fun TuneTimingLine(stages: List<TuneTimingStageEntry>) {
+private fun TuneTimingLine(
+    stages: List<TuneTimingStageEntry>,
+    contentLayoutDirection: LayoutDirection = LocalLayoutDirection.current,
+) {
     val parts = ArrayList<String>(stages.size)
     for (entry in stages) {
         parts += when (entry.stageKey) {
@@ -414,14 +433,16 @@ private fun TuneTimingLine(stages: List<TuneTimingStageEntry>) {
         }
     }
     val formatted = parts.joinToString(" · ")
-    Text(
-        text = stringResource(Res.string.player_stats_tune_timing_line, formatted),
-        color = PlayerAccent,
-        style = TabularTextStyle,
-        fontSize = 10.sp,
-        maxLines = 3,
-        overflow = TextOverflow.Ellipsis,
-    )
+    CompositionLocalProvider(LocalLayoutDirection provides contentLayoutDirection) {
+        Text(
+            text = stringResource(Res.string.player_stats_tune_timing_line, formatted),
+            color = PlayerAccent,
+            style = TabularTextStyle,
+            fontSize = 10.sp,
+            maxLines = 4,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 internal enum class ConversionEvidenceDisplayKind {
@@ -446,8 +467,8 @@ internal fun resolveConversionEvidenceSummary(route: PlaybackRouteSummary): Conv
     val observedCodec = route.observedVideoCodec.trim()
     val confirmedCodec = route.confirmedVideoCodec.trim()
     val isConvReq = reqMethod.contains("transcode", ignoreCase = true) ||
-        reqMethod.contains("convert", ignoreCase = true) ||
-        confMethod.contains("transcode", ignoreCase = true) ||
+        reqMethod.contains("convert", ignoreCase = true)
+    val isConfConv = confMethod.contains("transcode", ignoreCase = true) ||
         confMethod.contains("convert", ignoreCase = true)
 
     val kind = when (route.conversionEvidence) {
@@ -467,9 +488,8 @@ internal fun resolveConversionEvidenceSummary(route: PlaybackRouteSummary): Conv
                     confMethod.equals("COPY", ignoreCase = true) ||
                     confMethod.equals("DIRECT_STREAM", ignoreCase = true) ->
                     ConversionEvidenceDisplayKind.SERVER_DECLARED_COPY
-                confMethod.isNotEmpty() && isConvReq ->
-                    if (observedCodec.isNotEmpty()) ConversionEvidenceDisplayKind.DECODER_OBSERVED_TRANSCODE
-                    else ConversionEvidenceDisplayKind.SERVER_DECLARED_TRANSCODE
+                // G03: Decoder codec presence alone never proves conversion occurred.
+                isConfConv -> ConversionEvidenceDisplayKind.SERVER_DECLARED_TRANSCODE
                 isConvReq -> ConversionEvidenceDisplayKind.UNKNOWN_REQUESTED
                 else -> ConversionEvidenceDisplayKind.UNKNOWN_UNVERIFIED
             }

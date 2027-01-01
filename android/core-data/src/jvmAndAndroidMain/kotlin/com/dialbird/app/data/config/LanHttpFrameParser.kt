@@ -32,6 +32,7 @@ internal object LanHttpFrameParser {
         "content-length",
         "transfer-encoding",
         "x-setup-pin",
+        "x-dialbird-session",
         "x-backup-passphrase",
         "x-backup-passphrase-b64",
     )

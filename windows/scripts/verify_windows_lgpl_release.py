@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path, PurePosixPath
 import re
+import sys
 import tarfile
 from urllib.parse import urlsplit
 from zipfile import BadZipFile, ZipFile
@@ -798,6 +799,8 @@ def build_parser():
     parser.add_argument("--dll", type=Path, default=None)
     parser.add_argument("--allow-missing-dll", action="store_true")
     parser.add_argument("--msix", type=Path, default=None)
+    parser.add_argument("--verify-portable-media", action="store_true",
+                        help="Check portable media and locales alongside the Windows package checks")
     parser.add_argument("--expected-sha256", default=None)
     parser.add_argument("--source-url", default=None)
     parser.add_argument("--app-version", default=None)
@@ -809,6 +812,8 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.verify_portable_media and (not args.verify_local or not args.msix or args.msix.suffix.lower() != ".zip"):
+        parser.error("--verify-portable-media requires --verify-local and --msix <portable.zip>")
     if args.package_output:
         try:
             verify_package_paths(args.package_input, args.package_output, args.package_staging)
@@ -834,6 +839,15 @@ def main(argv=None):
                 msix_path=args.msix if args.verify_materials is None else None,
                 require_offer=args.require_msix_offer,
             )
+            if args.verify_portable_media:
+                # The standalone media command checks the repository inventory too. Require the
+                # staged inventory to match it and let verify_msix check the package just once.
+                require(inventory == verify_local(allow_missing_dll=True),
+                        "Staged inventory differs from the repository inventory")
+                sys.path.insert(0, str(REPO_ROOT / "android/scripts"))
+                from release_media import verify_archive
+                with ZipFile(args.msix) as archive:
+                    verify_archive(archive, args.msix)
             print(
                 f"Windows LGPL preflight passed: {len(inventory['lgpl_components'])} LGPL components, "
                 f"{len(inventory['notices'])} notices verified."

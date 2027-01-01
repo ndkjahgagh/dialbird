@@ -135,6 +135,15 @@ struct DialbirdOfflineDownloadCard: View {
                     .font(DialbirdTheme.font(11))
                     .foregroundStyle(theme.textMuted)
 
+                if isCompleted,
+                   let subtitleWarning = model.store.vodDownloadController.missingMandatorySubtitleWarning(entry: download),
+                   !subtitleWarning.isEmpty {
+                    Label(subtitleWarning, systemImage: "exclamationmark.triangle.fill")
+                        .font(DialbirdTheme.font(11, weight: .semibold))
+                        .foregroundStyle(theme.warning)
+                        .lineLimit(3)
+                }
+
                 if showPlexModeAndError, let errKey = PlexBadgeHelper.downloadErrorKey(for: download) {
                     Text(model.loc(errKey))
                         .font(DialbirdTheme.font(11))

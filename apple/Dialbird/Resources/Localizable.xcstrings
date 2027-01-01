@@ -38740,6 +38740,119 @@
         }
       }
     },
+    "err_sync_lineup_impact": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kept your lineup. Missing favorites %1$d, recordings %2$d, sports channels %3$d, followed teams %4$d, guide IDs %5$d. Sync this source again to accept."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se conservó tu lista. Faltan %1$d favoritos, %2$d grabaciones, %3$d canales deportivos, %4$d equipos seguidos y %5$d ID de guía. Sincroniza esta fuente de nuevo para aceptar."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保留原频道列表。缺少 %1$d 个收藏、%2$d 个录制频道、%3$d 个体育频道、%4$d 支关注球队的频道和 %5$d 个节目指南 ID。再次同步此来源即可接受。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "पुरानी सूची रखी गई है। %1$d पसंदीदा, %2$d रिकॉर्डिंग, %3$d खेल चैनल, %4$d फ़ॉलो की गई टीमें और %5$d गाइड आईडी नहीं मिलीं। स्वीकार करने के लिए यह स्रोत फिर से सिंक करें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "احتفظنا بقائمتك. المفقود من المفضلة %1$d والتسجيلات %2$d والقنوات الرياضية %3$d والفرق المتابَعة %4$d ومعرّفات الدليل %5$d. زامن هذا المصدر مجددًا للموافقة."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sua lista foi mantida. Faltam %1$d favoritos, %2$d gravações, %3$d canais de esportes, %4$d times seguidos e %5$d IDs de guia. Sincronize esta fonte novamente para aceitar."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Liste conservée. Éléments manquants : %1$d favoris, %2$d enregistrements, %3$d chaînes sportives, %4$d équipes suivies et %5$d identifiants de guide. Resynchronisez cette source pour accepter."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Liste beibehalten. Es fehlen %1$d Favoriten, %2$d Aufnahmen, %3$d Sportsender, %4$d verfolgte Teams und %5$d Programmführer-IDs. Zum Akzeptieren diese Quelle erneut synchronisieren."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Elenco mantenuto. Mancano %1$d preferiti, %2$d registrazioni, %3$d canali sportivi, %4$d squadre seguite e %5$d ID della guida. Sincronizza di nuovo la fonte per accettare."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lijst behouden. Er ontbreken %1$d favorieten, %2$d opnamen, %3$d sportzenders, %4$d gevolgde teams en %5$d gids-ID’s. Synchroniseer deze bron opnieuw om te accepteren."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zachowano listę. Brakujące pozycje to ulubione (%1$d), nagrania (%2$d), kanały sportowe (%3$d), obserwowane drużyny (%4$d) i identyfikatory przewodnika (%5$d). Zsynchronizuj źródło ponownie, aby zaakceptować."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Liste korundu. Eksik favoriler %1$d, kayıtlar %2$d, spor kanalları %3$d, takip edilen takımlar %4$d, rehber kimlikleri %5$d. Kabul etmek için bu kaynağı yeniden eşitleyin."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以前のリストを保持しました。お気に入り %1$d 件、録画 %2$d 件、スポーツチャンネル %3$d 件、フォロー中のチーム %4$d 件、番組表 ID %5$d 件が見つかりません。承認するにはこのソースをもう一度同期してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "기존 목록을 유지했습니다. 누락된 항목은 즐겨찾기 %1$d개, 녹화 %2$d개, 스포츠 채널 %3$d개, 팔로우하는 팀 %4$d개, 편성표 ID %5$d개입니다. 수락하려면 이 소스를 다시 동기화하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Збережено попередній список. Бракує обраних каналів (%1$d), записів (%2$d), спортивних каналів (%3$d), команд, за якими ви стежите (%4$d), та ідентифікаторів телепрограми (%5$d). Для підтвердження синхронізуйте джерело ще раз."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Listan har behållits. Det saknas %1$d favoriter, %2$d inspelningar, %3$d sportkanaler, %4$d följda lag och %5$d guide-ID:n. Synkronisera källan igen för att godkänna."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Διατηρήθηκε η λίστα. Λείπουν %1$d αγαπημένα, %2$d εγγραφές, %3$d αθλητικά κανάλια, %4$d ομάδες που ακολουθείτε και %5$d αναγνωριστικά οδηγού. Για αποδοχή συγχρονίστε ξανά την πηγή."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Список сохранён. Отсутствуют избранные каналы (%1$d), записи (%2$d), спортивные каналы (%3$d), отслеживаемые команды (%4$d) и идентификаторы телепрограммы (%5$d). Для подтверждения синхронизируйте источник снова."
+          }
+        }
+      }
+    },
     "err_sync_playlist_shrank": {
       "extractionState": "manual",
       "localizations": {
@@ -61898,6 +62011,1136 @@
         }
       }
     },
+    "offline_subtitle_missing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Required offline subtitle unavailable: %1$@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Falta una pista de subtítulos necesaria sin conexión: %1$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "离线播放所需的字幕不可用：%1$@"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ऑफ़लाइन देखने के लिए ज़रूरी सबटाइटल उपलब्ध नहीं है: %1$@"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "مسار الترجمة المطلوب للمشاهدة دون اتصال غير متاح: %1$@"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Legenda necessária para assistir offline indisponível: %1$@"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Piste de sous-titres requise hors connexion indisponible : %1$@"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Erforderliche Untertitelspur offline nicht verfügbar: %1$@"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Traccia di sottotitoli necessaria offline non disponibile: %1$@"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vereist ondertitelspoor offline niet beschikbaar: %1$@"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wymagana ścieżka napisów jest niedostępna offline: %1$@"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gerekli altyazı çevrimdışı kullanılamıyor: %1$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オフライン再生に必要な字幕を利用できません：%1$@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오프라인 재생에 필요한 자막을 사용할 수 없습니다: %1$@"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Потрібна доріжка субтитрів недоступна офлайн: %1$@"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nödvändigt undertextspår är inte tillgängligt offline: %1$@"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Το απαιτούμενο κομμάτι υποτίτλων δεν είναι διαθέσιμο εκτός σύνδεσης: %1$@"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нужная дорожка субтитров недоступна офлайн: %1$@"
+          }
+        }
+      }
+    },
+    "offline_subtitles_missing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Required offline subtitles unavailable (%1$d): %2$@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Faltan pistas de subtítulos necesarias sin conexión (%1$d): %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "离线播放所需的字幕不可用（%1$d 条）：%2$@"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ऑफ़लाइन देखने के लिए ज़रूरी सबटाइटल उपलब्ध नहीं हैं (%1$d): %2$@"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "مسارات الترجمة المطلوبة للمشاهدة دون اتصال غير متاحة (%1$d): %2$@"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Legendas necessárias para assistir offline indisponíveis (%1$d): %2$@"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pistes de sous-titres requises hors connexion indisponibles (%1$d) : %2$@"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Erforderliche Untertitelspuren offline nicht verfügbar (%1$d): %2$@"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tracce di sottotitoli necessarie offline non disponibili (%1$d): %2$@"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vereiste ondertitelsporen offline niet beschikbaar (%1$d): %2$@"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wymagane ścieżki napisów są niedostępne offline (%1$d): %2$@"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gerekli altyazılar çevrimdışı kullanılamıyor (%1$d): %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オフライン再生に必要な字幕を利用できません（%1$d 件）：%2$@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오프라인 재생에 필요한 자막을 사용할 수 없습니다(%1$d개): %2$@"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Потрібні доріжки субтитрів недоступні офлайн (%1$d): %2$@"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nödvändiga undertextspår är inte tillgängliga offline (%1$d): %2$@"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Τα απαιτούμενα κομμάτια υποτίτλων δεν είναι διαθέσιμα εκτός σύνδεσης (%1$d): %2$@"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нужные дорожки субтитров недоступны офлайн (%1$d): %2$@"
+          }
+        }
+      }
+    },
+    "offline_subtitle_track": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Track %1$@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pista %1$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "轨道 %1$@"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ट्रैक %1$@"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "المسار %1$@"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Faixa %1$@"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Piste %1$@"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spur %1$@"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Traccia %1$@"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spoor %1$@"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ścieżka %1$@"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parça %1$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "トラック %1$@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "트랙 %1$@"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Доріжка %1$@"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spår %1$@"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Κομμάτι %1$@"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Дорожка %1$@"
+          }
+        }
+      }
+    },
+    "offline_subtitle_forced": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "forced"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "forzada"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "强制"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "अनिवार्य रूप से दिखाया गया"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "إجباري"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "forçada"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "forcée"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "erzwungen"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "forzata"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "geforceerd"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "wymuszona"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "zorunlu gösterim"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "強制表示"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "강제 표시"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "примусова"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "tvingat"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "αναγκαστική εμφάνιση"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "принудительная"
+          }
+        }
+      }
+    },
+    "offline_subtitle_selected": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "selected"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "seleccionada"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "चुना गया"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "محدّد"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "selecionada"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "sélectionnée"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ausgewählt"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "selezionata"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "geselecteerd"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "wybrana"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "seçili"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選択済み"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "선택됨"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "вибрана"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "valt"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "επιλεγμένο"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "выбранная"
+          }
+        }
+      }
+    },
+    "offline_subtitle_required": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "required"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "necesaria"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "必需"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ज़रूरी"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "مطلوب"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "necessária"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "requise"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "erforderlich"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "necessaria"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "vereist"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "wymagana"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "gerekli"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "必須"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "필수"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "потрібна"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "obligatoriskt"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "απαιτούμενο"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "обязательная"
+          }
+        }
+      }
+    },
+    "offline_subtitle_no_url": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "server provided no download URL"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "el servidor no proporcionó una URL de descarga"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器未提供下载链接"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "सर्वर ने डाउनलोड URL नहीं दिया"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "لم يوفّر الخادم رابط تنزيل"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "o servidor não forneceu um URL de download"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "le serveur n’a fourni aucune URL de téléchargement"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "der Server hat keine Download-URL bereitgestellt"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "il server non ha fornito un URL di download"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "de server heeft geen download-URL verstrekt"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "serwer nie podał adresu URL pobierania"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "sunucu indirme URL’si sağlamadı"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サーバーからダウンロード URL が提供されませんでした"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "서버에서 다운로드 URL을 제공하지 않음"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "сервер не надав URL-адресу для завантаження"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "servern angav ingen webbadress för nedladdning"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ο διακομιστής δεν παρείχε διεύθυνση URL λήψης"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "сервер не предоставил URL для скачивания"
+          }
+        }
+      }
+    },
+    "offline_subtitle_blocked": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "server download URL blocked"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "se bloqueó la URL de descarga del servidor"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器的下载链接已被阻止"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "सर्वर का डाउनलोड URL ब्लॉक कर दिया गया"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "حُظر رابط التنزيل من الخادم"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "URL de download do servidor bloqueado"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "URL de téléchargement du serveur bloquée"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Download-URL des Servers blockiert"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "URL di download del server bloccato"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "download-URL van de server geblokkeerd"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "zablokowano adres URL pobierania z serwera"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "sunucunun indirme URL’si engellendi"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サーバーのダウンロード URL がブロックされました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "서버의 다운로드 URL이 차단됨"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "URL-адресу для завантаження із сервера заблоковано"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "serverns webbadress för nedladdning blockerades"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "η διεύθυνση URL λήψης του διακομιστή αποκλείστηκε"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "URL для скачивания с сервера заблокирован"
+          }
+        }
+      }
+    },
+    "offline_subtitle_unsupported": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "unsupported subtitle format"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "formato de subtítulos no compatible"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不支持此字幕格式"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "सबटाइटल का फ़ॉर्मैट समर्थित नहीं है"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تنسيق الترجمة غير مدعوم"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "formato de legenda não compatível"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "format de sous-titres non pris en charge"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Untertitelformat nicht unterstützt"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "formato dei sottotitoli non supportato"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ondertitelindeling niet ondersteund"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nieobsługiwany format napisów"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "desteklenmeyen altyazı biçimi"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サポートされていない字幕形式です"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "지원되지 않는 자막 형식"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "непідтримуваний формат субтитрів"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "undertextformatet stöds inte"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "μη υποστηριζόμενη μορφή υποτίτλων"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "неподдерживаемый формат субтитров"
+          }
+        }
+      }
+    },
+    "offline_subtitle_invalid": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "invalid subtitle reference"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "referencia de subtítulos no válida"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "字幕引用无效"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "सबटाइटल का संदर्भ अमान्य है"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "مرجع الترجمة غير صالح"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "referência de legenda inválida"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "référence de sous-titres non valide"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ungültiger Untertitelverweis"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "riferimento ai sottotitoli non valido"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ongeldige verwijzing naar ondertitels"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nieprawidłowe odwołanie do napisów"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "geçersiz altyazı başvurusu"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "字幕の参照先が無効です"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "잘못된 자막 참조"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "недійсне посилання на субтитри"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ogiltig undertextreferens"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "μη έγκυρη αναφορά υποτίτλων"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "недействительная ссылка на субтитры"
+          }
+        }
+      }
+    },
     "onboarding_clone_confirm_fp": {
       "extractionState": "manual",
       "localizations": {
@@ -73285,7 +74528,7 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Itinéraire non vérifié"
+            "value": "Flux non vérifié"
           }
         },
         "hi": {
@@ -73846,7 +75089,7 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Temps d'accord"
+            "value": "Temps de zapping"
           }
         },
         "hi": {
@@ -101933,7 +103176,7 @@
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Deze opname behoort tot een andere Dispatcharr-server of account en kan alleen worden verwijderd."
+            "value": "Deze planning behoort tot een andere Dispatcharr-server of account en kan alleen worden verworpen."
           }
         },
         "pl": {
@@ -102768,115 +104011,338 @@
         }
       }
     },
-    "recordings_segment_missing_body": {
-      "extractionState": "manual",
+    "recordings_segment_conflict_body": {
       "localizations": {
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "تم حذف هذا الجزء من التسجيل أو لم يعد موجوداً على وحدة تخزين NAS."
+            "value": "تغيّر بيان أجزاء هذا التسجيل أو أنه مرتبط بمشاركة تخزين مختلفة. حدّث القائمة وأعد المحاولة."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dieser Aufnahmeteil wurde gelöscht oder ist auf dem NAS-Speicher nicht mehr vorhanden."
+            "value": "Das Segment-Manifest dieser Aufnahme hat sich geändert oder gehört zu einer anderen Speicherfreigabe. Aktualisiere die Liste und versuche es erneut."
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Αυτό το τμήμα εγγραφής διαγράφηκε ή δεν υπάρχει πλέον στον αποθηκευτικό χώρο NAS."
+            "value": "Η λίστα τμημάτων αυτής της εγγραφής άλλαξε ή ανήκει σε διαφορετικό αποθηκευτικό χώρο. Ανανεώστε και δοκιμάστε ξανά."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This recording part was deleted or is no longer present on NAS storage."
+            "value": "This recording manifest changed or belongs to a different storage share. Refresh and try again."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Esta parte de la grabación fue eliminada o ya no existe en el almacenamiento NAS."
+            "value": "El manifiesto de esta grabación cambió o pertenece a otro recurso de almacenamiento. Actualiza y vuelve a intentarlo."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cette partie d'enregistrement a été supprimée ou n'est plus présente sur le stockage NAS."
+            "value": "Le manifeste de cet enregistrement a changé ou appartient à un autre partage de stockage. Actualisez et réessayez."
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "यह रिकॉर्डिंग भाग हटा दिया गया है या अब NAS स्टोरेज पर मौजूद नहीं है।"
+            "value": "इस रिकॉर्डिंग का मैनिफेस्ट बदल गया है या यह किसी अन्य स्टोरेज शेयर से संबंधित है। रीफ्रेश करके फिर से प्रयास करें।"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Questa parte della registrazione è stata eliminata o non è più presente sull'archivio NAS."
+            "value": "Il manifesto di questa registrazione è cambiato o appartiene a una diversa condivisione di archiviazione. Aggiorna e riprova."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "この録画パートは削除されたか、NAS ストレージ上に存在しません。"
+            "value": "この録画のマニフェストが変更されたか、別のストレージ共有に属しています。更新してから再試行してください。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "이 녹화 파트가 삭제되었거나 NAS 저장소에 더 이상 존재하지 않습니다."
+            "value": "이 녹화의 매니페스트가 변경되었거나 다른 저장소 공유에 속합니다. 새로 고침 후 다시 시도하세요."
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dit opnamedeel is verwijderd of staat niet meer op de NAS-opslag."
+            "value": "Het manifest van deze opname is gewijzigd of hoort bij een andere opslagshare. Vernieuw en probeer het opnieuw."
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ta część nagrania została usunięta lub nie istnieje już w pamięci NAS."
+            "value": "Manifest tego nagrania uległ zmianie lub należy do innego udziału pamięci. Odśwież i spróbuj ponownie."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Esta parte da gravação foi excluída ou não está mais disponível no armazenamento NAS."
+            "value": "O manifesto desta gravação mudou ou pertence a outro compartilhamento de armazenamento. Atualize e tente novamente."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Эта часть записи была удалена или больше не существует в хранилище NAS."
+            "value": "Манифест этой записи изменился или относится к другой сетевой папке. Обновите список и повторите попытку."
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Den här inspelningsdelen har raderats eller finns inte längre kvar på NAS-lagringen."
+            "value": "Den här inspelningens manifest har ändrats eller tillhör en annan lagringsdelning. Uppdatera och försök igen."
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bu kayıt bölümü silinmiş veya artık NAS depolama alanında bulunmuyor."
+            "value": "Bu kaydın bildirimi değişti veya farklı bir depolama paylaşımına ait. Yenileyip tekrar deneyin."
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Цю частину запису видалено або її більше немає у сховищі NAS."
+            "value": "Маніфест цього запису змінився або належить до іншого спільного сховища. Оновіть список і повторіть спробу."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "该录制分段已被删除，或已不存在于 NAS 存储中。"
+            "value": "此录制的清单已变更，或属于其他存储共享。请刷新后重试。"
+          }
+        }
+      }
+    },
+    "recordings_segment_conflict_title": {
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تعارض في إصدار التسجيل"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aufnahmekonflikt"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Διένεξη έκδοσης εγγραφής"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recording manifest conflict"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conflicto de manifiesto de grabación"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conflit de manifeste d'enregistrement"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "रिकॉर्डिंग मैनिफेस्ट विवाद"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conflitto manifesto registrazione"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "録画マニフェストの競合"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "녹화 매니페스트 충돌"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conflict in opnamemanifest"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Konflikt manifestu nagrania"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conflito no manifesto da gravação"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Конфликт манифеста записи"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Konflikt i inspelningsmanifest"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kayıt bildirimi çakışması"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Конфлікт маніфесту запису"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "录制清单冲突"
+          }
+        }
+      }
+    },
+    "recordings_segment_missing_body": {
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تم حذف هذا الجزء من التسجيل أو لم يعد موجوداً في وحدة التخزين."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dieser Aufnahmeteil wurde gelöscht oder ist im Speicher nicht mehr vorhanden."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Αυτό το τμήμα εγγραφής διαγράφηκε ή δεν υπάρχει πλέον στον αποθηκευτικό χώρο."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This recording part was deleted or is no longer present in storage."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esta parte de la grabación fue eliminada o ya no está en el almacenamiento."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cette partie d'enregistrement a été supprimée ou n'est plus présente dans le stockage."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "यह रिकॉर्डिंग भाग हटा दिया गया है या अब स्टोरेज में मौजूद नहीं है।"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Questa parte della registrazione è stata eliminata o non è più presente nell'archivio."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この録画パートは削除されたか、ストレージ上に存在しません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 녹화 파트가 삭제되었거나 저장소에 더 이상 존재하지 않습니다."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dit opnamedeel is verwijderd of staat niet meer in de opslag."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ta część nagrania została usunięta lub nie istnieje już w pamięci masowej."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esta parte da gravação foi excluída ou não está mais presente no armazenamento."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Эта часть записи была удалена или больше не существует в хранилище."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Den här inspelningsdelen har raderats eller finns inte längre kvar i lagringen."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bu kayıt bölümü silinmiş veya artık depolama alanında bulunmuyor."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Цю частину запису видалено або її більше немає у сховищі."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该录制分段已被删除，或已不存在于存储中。"
           }
         }
       }
@@ -123588,6 +125054,118 @@
         }
       }
     },
+    "settings_personalization_followed_label": {
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "البرامج المتابَعة"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verfolgte Sendungen"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Παρακολουθούμενες εκπομπές"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Followed shows"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Programas seguidos"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Programmes suivis"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "फ़ॉलो किए गए शो"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Programmi seguiti"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フォロー中の番組"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "팔로우한 프로그램"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gevolgde programma's"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Obserwowane programy"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Programas seguidos"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Отслеживаемые передачи"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Följda program"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Takip edilen programlar"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Відстежувані передачі"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已关注的节目"
+          }
+        }
+      }
+    },
     "settings_personalization_health_title": {
       "localizations": {
         "ar": {
@@ -123809,6 +125387,118 @@
           "stringUnit": {
             "state": "translated",
             "value": "没有可恢复的项目。需要重置以清除损坏的存储数据。"
+          }
+        }
+      }
+    },
+    "settings_personalization_recovery_truncated_warning": {
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تم اقتطاع لقطة الاسترداد لأنها تجاوزت الحد المسموح. قد تكون بعض العناصر الأقدم مفقودة عند الإبقاء."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Wiederherstellungs-Snapshot wurde wegen seiner Größe gekürzt. Ältere Einträge können beim Behalten fehlen."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Το στιγμιότυπο ανάκτησης περικόπηκε επειδή υπερέβη το όριο μεγέθους. Ορισμένα παλαιότερα στοιχεία ενδέχεται να λείπουν."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The recovery snapshot exceeded the size limit and was truncated. Some older items may be missing if you keep it."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La instantánea de recuperación superó el límite de tamaño y se truncó. Algunos elementos antiguos podrían faltar si la conservas."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L'instantané de récupération a dépassé la limite de taille et a été tronqué. Certains éléments anciens peuvent manquer si vous le conservez."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "पुनर्प्राप्ति स्नैपशॉट आकार सीमा से अधिक होने के कारण छोटा कर दिया गया। इसे रखने पर कुछ पुराने आइटम गायब हो सकते हैं।"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lo snapshot di ripristino ha superato il limite di dimensioni ed è stato troncato. Alcuni elementi meno recenti potrebbero mancare se lo mantieni."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "復元スナップショットがサイズ上限を超えたため切り詰められました。保持すると古い項目が一部欠落する可能性があります。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "복구 스냅샷이 크기 제한을 초과하여 잘렸습니다. 유지하면 일부 이전 항목이 누락될 수 있습니다."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De herstelmomentopname overschreed de groottelimiet en is ingekort. Sommige oudere items kunnen ontbreken als u deze behoudt."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Migawka odzyskiwania przekroczyła limit rozmiaru i została skrócona. Niektóre starsze elementy mogą zniknąć, jeśli ją zachowasz."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O snapshot de recuperação excedeu o limite de tamanho e foi truncado. Alguns itens antigos podem faltar se você o mantiver."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Снимок восстановления превысил лимит размера и был обрезан. Некоторые старые элементы могут отсутствовать при сохранении."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Återställningsbilden överskred storleksgränsen och kortades av. Vissa äldre objekt kan saknas om du behåller den."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kurtarma anlık görüntüsü boyut sınırını aştığı için kesildi. Saklarsanız bazı eski öğeler eksik olabilir."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Знімок відновлення перевищив ліміт розміру і був обрізаний. Деякі старіші елементи можуть бути відсутні при збереженні."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复快照超出大小限制已被截断。保留时可能会缺少部分较早的项目。"
           }
         }
       }
@@ -124037,6 +125727,342 @@
         }
       }
     },
+    "settings_personalization_reset_confirm_body": {
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "سيؤدي هذا إلى مسح بيانات التخزين التالفة لـ «%1$@» بشكل دائم وإعادتها إلى قائمة فارغة."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dadurch werden die beschädigten Speicherdaten für „%1$@“ dauerhaft gelöscht und auf eine leere Liste zurückgesetzt."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Αυτό θα διαγράψει οριστικά τα κατεστραμμένα δεδομένα για «%1$@» και θα επαναφέρει μια κενή λίστα."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This permanently clears the damaged storage for \"%1$@\" and resets it to an empty list."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esto borrará permanentemente los datos dañados de \"%1$@\" y restablecerá una lista vacía."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cette action effacera définitivement les données endommagées pour « %1$@ » et réinitialisera une liste vide."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "यह \"%1$@\" का क्षतिग्रस्त डेटा स्थायी रूप से साफ कर देगा और इसे खाली सूची पर रीसेट कर देगा।"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Questa operazione cancellerà definitivamente i dati danneggiati di \"%1$@\" e li ripristinerà come elenco vuoto."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%1$@」の破損したデータを完全に消去し、空のリストにリセットします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "\"%1$@\"의 손상된 데이터를 영구적으로 삭제하고 빈 목록으로 재설정합니다."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hiermee worden de beschadigde gegevens voor \"%1$@\" permanent gewist en teruggezet naar een lege lijst."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spowoduje to trwałe wyczyszczenie uszkodzonych danych dla „%1$@” i zresetowanie ich do pustej listy."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Isso apagará permanentemente os dados danificados de \"%1$@\" e os redefinirá para uma lista vazia."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Это безвозвратно очистит повреждённые данные для «%1$@» и сбросит их к пустому списку."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Detta rensar permanent skadad data för \"%1$@\" och återställer den till en tom lista."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bu işlem \"%1$@\" için bozuk verileri kalıcı olarak temizler ve boş bir listeye sıfırlar."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Це остаточно очистить пошкоджені дані для «%1$@» і скине їх до порожнього списку."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这将永久清除“%1$@”的损坏数据，并将其重置为空列表。"
+          }
+        }
+      }
+    },
+    "settings_personalization_reset_confirm_btn": {
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "إعادة التعيين والمسح"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zurücksetzen und löschen"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Επαναφορά και εκκαθάριση"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset and clear"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restablecer y borrar"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Réinitialiser et effacer"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "रीसेट और साफ करें"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ripristina e cancella"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リセットして消去"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "재설정 및 지우기"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opnieuw instellen en wissen"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zresetuj i wyczyść"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Redefinir e limpar"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сбросить и очистить"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Återställ och rensa"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sıfırla ve temizle"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Скинути й очистити"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重置并清除"
+          }
+        }
+      }
+    },
+    "settings_personalization_reset_confirm_title": {
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "إعادة تعيين %1$@؟"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ zurücksetzen?"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Επαναφορά του «%1$@»;"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset %1$@?"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "¿Restablecer %1$@?"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Réinitialiser %1$@ ?"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ रीसेट करें?"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ripristinare %1$@?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ をリセットしますか？"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@을(를) 재설정할까요?"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ opnieuw instellen?"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zresetować %1$@?"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Redefinir %1$@?"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сбросить «%1$@»?"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Återställa %1$@?"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ sıfırlansın mı?"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Скинути «%1$@»?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重置 %1$@？"
+          }
+        }
+      }
+    },
     "settings_personalization_subtitle": {
       "extractionState": "manual",
       "localizations": {
@@ -124259,6 +126285,118 @@
           "stringUnit": {
             "state": "translated",
             "value": "Персонализация"
+          }
+        }
+      }
+    },
+    "settings_personalization_watchlist_label": {
+      "localizations": {
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "قائمة المشاهدة"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Merkliste"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Λίστα παρακολούθησης"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watchlist"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lista de seguimiento"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Liste de suivi"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "वॉचलिस्ट"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lista da vedere"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ウォッチリスト"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "관심 목록"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kijklijst"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lista do obejrzenia"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lista de interesse"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Список просмотра"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bevakningslista"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "İzleme listesi"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Список перегляду"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "想看列表"
           }
         }
       }

@@ -19,6 +19,11 @@ import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
 import com.dialbird.app.player.MediaTrackOption
+import com.dialbird.app.player.MultiViewBudget
+import com.dialbird.app.recording.ProviderQuota
+import com.dialbird.app.recording.StreamCapacity
+import com.dialbird.app.sports.GameEventItem
+import com.dialbird.app.sports.GameFeedOption
 import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.SavedSubtitleMode
@@ -326,6 +331,117 @@ class SinglePlaybackRecoveryTest {
         assertEquals("three", engine.openCalls.last().config.channelId)
         assertEquals("s2.example.com", host(engine.openCalls.last().request.url))
         assertEquals(emptySet<String>(), store.uiState.value.unhealthyChannelIds)
+    }
+
+    @Test
+    fun manualRecoveryKeepsOriginalOrderAcrossBackupsAndSkipsHiddenChannels() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val main = channel("one", 101)
+        seed(store, db, secrets, listOf(main, channel("two", 102), channel("three", 103), channel("four", 104)))
+        store.uiStateHolder.update { it.copy(channelPrefs = mapOf(
+            "one" to ChannelPrefEntity("one").withBackupChain(listOf("three", "two", "four")),
+            "three" to ChannelPrefEntity("three", backupChannelId = "two"),
+            "two" to ChannelPrefEntity("two", hidden = true),
+        )) }
+        tune(store, engine, main)
+        store.tryNextBackupFeed()
+        assertTrue(awaitCondition { engine.openCalls.size == 2 })
+        assertEquals("three", engine.openCalls.last().config.channelId)
+        store.tryNextBackupFeed()
+        assertTrue(awaitCondition { engine.openCalls.size == 3 })
+        assertEquals(listOf("one", "three", "four"), engine.openCalls.map { it.config.channelId })
+    }
+
+    @Test
+    fun livePlayerHandoffOffersOneCompanionPreservesAudioAndUsesSelectedFeed() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val main = channel("one", 101)
+        seed(store, db, secrets, listOf(main, channel("two", 102), channel("three", 103)), maxConnections = 2)
+        tune(store, engine, main)
+        val game = GameEventItem(
+            gameId = "g", title = "Home vs Away", league = "nba", isLive = true,
+            feeds = listOf(
+                GameFeedOption(channelId = "two", sourceId = "s1", title = "Home"),
+                GameFeedOption(channelId = "three", sourceId = "s1", title = "Away"),
+            ),
+            primaryChannelId = "two",
+        )
+        store.uiStateHolder.update { it.copy(
+            enabledModules = it.enabledModules.copy(iptvLive = true, sportsHub = true),
+            games = listOf(game),
+            multiViewBudget = MultiViewBudget(2, 2, 2, true, listOf("2-split")),
+            multiView = it.multiView.copy(layout = "2-split"),
+            unhealthyChannelIds = setOf("two"),
+        ) }
+        assertFalse(store.playback.addLiveChannelToMultiView("two"))
+        val recorder = Any()
+        assertTrue(StreamCapacity.device.record(recorder, ProviderQuota("s1", 2)))
+        try {
+            assertFalse(store.playback.addLiveChannelToMultiView("three"))
+            assertFalse(store.playback.startLiveMultiView())
+            assertEquals("one", store.uiState.value.singlePlayer.activeChannelId)
+            assertEquals(1, engine.openCalls.size)
+        } finally {
+            StreamCapacity.device.release(recorder)
+        }
+        assertTrue(store.uiState.value.singlePlayer.isSinglePlayerOpen)
+        val originalSection = store.uiState.value.activeSection
+        assertTrue(store.playback.startLiveMultiView())
+        assertFalse(store.uiState.value.singlePlayer.isSinglePlayerOpen)
+        assertEquals(NavSection.MULTI_VIEW, store.uiState.value.activeSection)
+        assertTrue(store.multiView.consumeLiveCompanionOffer())
+        assertFalse(store.multiView.consumeLiveCompanionOffer())
+        assertFalse(store.assignLiveMatchToTile(1, game, 0)) // Never substitute a different broadcast.
+        assertEquals(listOf("one"), store.uiState.value.multiView.tileChannels.map { it.channelId })
+        store.uiStateHolder.update { it.copy(unhealthyChannelIds = emptySet()) }
+        var added = false
+        store.pickLiveMatchToTile(1, game, 1) { added = true }
+        assertTrue(awaitCondition { added })
+        val grid = store.uiState.value.multiView
+        assertEquals(listOf("one", "three"), grid.tileChannels.map { it.channelId })
+        assertEquals(0, grid.audioPlayingTileIndex)
+        assertFalse(store.playback.addLiveChannelToMultiView("two"))
+        assertEquals(grid.tileChannels, store.uiState.value.multiView.tileChannels)
+        store.focusMultiViewTile(1)
+        assertEquals(1, store.uiState.value.multiView.audioPlayingTileIndex)
+        assertTrue(store.playback.returnFromLiveMultiView())
+        assertEquals(originalSection, store.uiState.value.activeSection)
+        assertTrue(awaitCondition { store.uiState.value.singlePlayer.isSinglePlayerOpen && engine.slots.value[0]?.channelId == "one" })
+        assertFalse(store.uiState.value.canReturnToMultiView)
+        assertFalse(store.playback.returnFromLiveMultiView())
+    }
+
+    @Test
+    fun liveGridRefusesStaleOrDisallowedReturnAndPreservesOrdinaryPromotion() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val main = channel("one", 101)
+        seed(store, db, secrets, listOf(main, channel("two", 102)), maxConnections = 2)
+        tune(store, engine, main)
+        store.uiStateHolder.update { it.copy(
+            enabledModules = it.enabledModules.copy(iptvLive = true),
+            multiViewBudget = MultiViewBudget(2, 2, 2, true, listOf("2-split")),
+            multiView = it.multiView.copy(layout = "2-split"),
+        ) }
+        assertTrue(store.playback.addLiveChannelToMultiView("two"))
+        assertFalse(store.multiView.consumeLiveCompanionOffer())
+        val grid = store.uiState.value
+        for (blocked in listOf(
+            grid.copy(catalogRevision = grid.catalogRevision + 1),
+            grid.copy(activeProfile = grid.activeProfile.copy(id = "other")),
+            grid.copy(channelPrefs = mapOf("one" to ChannelPrefEntity("one", hidden = true))),
+            grid.copy(sources = grid.sources.map { it.copy(enabled = false) }),
+        )) {
+            store.uiStateHolder.update { blocked }
+            assertFalse(store.playback.returnFromLiveMultiView())
+            assertFalse(store.uiState.value.singlePlayer.isSinglePlayerOpen)
+        }
+        store.uiStateHolder.update { grid }
+        store.promoteMultiViewTileToFullscreen(1)
+        assertTrue(awaitCondition { store.uiState.value.canReturnToMultiView })
+        assertEquals("two", store.uiState.value.singlePlayer.activeChannelId)
+        assertFalse(store.playback.returnFromLiveMultiView())
+        store.returnToMultiView()
+        assertEquals(listOf("one", "two"), store.uiState.value.multiView.tileChannels.map { it.channelId })
+        assertTrue(store.playback.returnFromLiveMultiView())
+        assertEquals("one", store.uiState.value.singlePlayer.activeChannelId)
+        assertFalse(store.uiState.value.canReturnToMultiView)
     }
 
     @Test

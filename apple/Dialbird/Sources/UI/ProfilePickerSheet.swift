@@ -2,6 +2,15 @@ import SwiftUI
 import DialbirdCore
 
 struct ProfilePickerSheet: View {
+    static func orderedGroups(buckets: [String], custom: [String], selected: Set<String>) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for groups in [buckets, custom, selected.sorted()] {
+            for group in groups where seen.insert(group).inserted { result.append(group) }
+        }
+        return result
+    }
+
     static func canEditKidsMode(editingProfileId: String?) -> Bool {
         editingProfileId != UserProfileEntity.companion.DEFAULT_ID
     }
@@ -430,10 +439,10 @@ struct ProfilePickerSheet: View {
                     #endif
                     }
 
-                    let groups = (st.buckets + st.availableCustomGroups + selectedGroups.sorted()).reduce(into: [String]()) {
-                        if !$0.contains($1) { $0.append($1) }
-                    }
-                    if isKidsProfile && !groups.isEmpty {
+                    let groups = isKidsProfile ? Self.orderedGroups(
+                        buckets: st.buckets, custom: st.availableCustomGroups, selected: selectedGroups
+                    ) : []
+                    if !groups.isEmpty {
                         Text(model.loc("profile_allowed_groups_label"))
                             .font(DialbirdTheme.font(13, weight: .semibold))
                         DialbirdShelf {

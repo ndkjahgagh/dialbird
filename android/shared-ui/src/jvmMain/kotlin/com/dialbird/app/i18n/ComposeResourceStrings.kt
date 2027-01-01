@@ -226,6 +226,16 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.JELLYFIN_TRANSCODE_FALLBACK -> Res.string.jellyfin_transcode_fallback
     VmStringKey.MODULES_AT_LEAST_ONE_REQUIRED -> Res.string.modules_at_least_one_required
     VmStringKey.MULTIVIEW_DEFAULT_PRESET_NAME -> Res.string.multiview_default_preset_name
+    VmStringKey.OFFLINE_SUBTITLE_MISSING -> Res.string.offline_subtitle_missing
+    VmStringKey.OFFLINE_SUBTITLES_MISSING -> Res.string.offline_subtitles_missing
+    VmStringKey.OFFLINE_SUBTITLE_TRACK -> Res.string.offline_subtitle_track
+    VmStringKey.OFFLINE_SUBTITLE_FORCED -> Res.string.offline_subtitle_forced
+    VmStringKey.OFFLINE_SUBTITLE_SELECTED -> Res.string.offline_subtitle_selected
+    VmStringKey.OFFLINE_SUBTITLE_REQUIRED -> Res.string.offline_subtitle_required
+    VmStringKey.OFFLINE_SUBTITLE_NO_URL -> Res.string.offline_subtitle_no_url
+    VmStringKey.OFFLINE_SUBTITLE_BLOCKED -> Res.string.offline_subtitle_blocked
+    VmStringKey.OFFLINE_SUBTITLE_UNSUPPORTED -> Res.string.offline_subtitle_unsupported
+    VmStringKey.OFFLINE_SUBTITLE_INVALID -> Res.string.offline_subtitle_invalid
     VmStringKey.PARENTAL_ACCESS_REQUIRED -> Res.string.parental_access_required
     VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL -> Res.string.parental_access_required_channel
     VmStringKey.PARENTAL_ALREADY_ENABLED -> Res.string.parental_already_enabled

@@ -11,7 +11,9 @@ import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.currentEpochMillis
 import com.dialbird.app.data.db.runInWriteTransaction
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 
 /**
  * High-level KMP repository for Dialbird's read-only user-owned local media library (G01).
@@ -109,7 +111,7 @@ class LocalMediaRepository(
             displayName = resolvedName,
             scope = LocalMediaRootEntity.SCOPE_SINGLE_FILE,
             permissionStatus = LocalMediaRootEntity.STATUS_GRANTED,
-            volumeId = existingRoot?.volumeId?.trim()?.ifBlank { probe.volumeId.trim() } ?: probe.volumeId.trim(),
+            volumeId = existingRoot?.volumeId?.trim() ?: probe.volumeId.trim(),
             lastCompleteScanEpochMs = now,
             lastScanCount = 1,
             lastSkippedCount = 0,
@@ -211,7 +213,7 @@ class LocalMediaRepository(
             existing.copy(
                 displayName = displayName.trim().ifBlank { existing.displayName },
                 permissionStatus = probe.permissionStatus.name,
-                volumeId = existing.volumeId.trim().ifBlank { probe.volumeId.trim() },
+                volumeId = existing.volumeId.trim(),
                 updatedAtEpochMs = now,
             )
         } else {
@@ -300,10 +302,49 @@ class LocalMediaRepository(
             volumeId = existing.volumeId.trim().ifBlank { probe.volumeId.trim() },
             updatedAtEpochMs = now,
         )
-        dao.upsertRoot(updated)
-
-        val scanResult = scanner.scanRoot(rootId = rootId)
-        if (!scanResult.completed) return null
+        // Defer persisting the candidate binding until finalizeCompleteScan succeeds so process death
+        // mid-scan can never leave an unverified platformAccessRef marked STATUS_GRANTED.
+        val scanResult = try {
+            scanner.scanRootWithDeferredRootUpdate(
+                rootId = rootId,
+                candidateRoot = updated.copy(permissionStatus = existing.permissionStatus),
+            )
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                runCatching {
+                    dao.upsertRoot(
+                        existing.copy(
+                            permissionStatus = LocalMediaRootEntity.STATUS_DISCONNECTED,
+                            updatedAtEpochMs = nowMs(),
+                        ),
+                    )
+                }
+            }
+            throw ce
+        } catch (_: Exception) {
+            withContext(NonCancellable) {
+                runCatching {
+                    dao.upsertRoot(
+                        existing.copy(
+                            permissionStatus = LocalMediaRootEntity.STATUS_DISCONNECTED,
+                            updatedAtEpochMs = nowMs(),
+                        ),
+                    )
+                }
+            }
+            return null
+        }
+        if (!scanResult.completed) {
+            withContext(NonCancellable) {
+                dao.upsertRoot(
+                    existing.copy(
+                        permissionStatus = LocalMediaRootEntity.STATUS_DISCONNECTED,
+                        updatedAtEpochMs = nowMs(),
+                    ),
+                )
+            }
+            return null
+        }
         return dao.getRootById(rootId)
     }
 

@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import com.dialbird.app.data.config.ModulePreferenceKeys
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
@@ -149,12 +150,32 @@ class Round2D05D07AndroidAlarmRetimeTest {
         override suspend fun updateScheduledWindow(id: String, startMs: Long, endMs: Long, prePad: Int, postPad: Int): Int {
             val cur = rows[id] ?: return 0
             if (cur.status != Recording.SCHEDULED) return 0
+            check(rows.values.none { it.id != id && it.channelId == cur.channelId && it.startMs == startMs }) {
+                "UNIQUE constraint failed on (channelId, startMs)"
+            }
             rows[id] = cur.copy(
                 startMs = startMs,
                 endMs = endMs,
                 prePaddingMinutes = prePad,
                 postPaddingMinutes = postPad,
                 alarmRevision = cur.alarmRevision + 1L,
+            )
+            return 1
+        }
+
+        override suspend fun updateScheduledEndAndPadding(
+            id: String,
+            expectedStartMs: Long,
+            endMs: Long,
+            prePad: Int,
+            postPad: Int,
+        ): Int {
+            val cur = rows[id] ?: return 0
+            if (cur.status != Recording.SCHEDULED || cur.startMs != expectedStartMs) return 0
+            rows[id] = cur.copy(
+                endMs = endMs,
+                prePaddingMinutes = prePad,
+                postPaddingMinutes = postPad,
             )
             return 1
         }
@@ -168,6 +189,9 @@ class Round2D05D07AndroidAlarmRetimeTest {
         ): Int {
             val cur = rows[id] ?: return 0
             if (cur.status != Recording.SCHEDULED || cur.userOverridden) return 0
+            check(rows.values.none { it.id != id && it.channelId == cur.channelId && it.startMs == startTimeMs }) {
+                "UNIQUE constraint failed on (channelId, startMs)"
+            }
             rows[id] = cur.copy(
                 startMs = startTimeMs,
                 endMs = endTimeMs,
@@ -338,7 +362,6 @@ class Round2D05D07AndroidAlarmRetimeTest {
         )
         dao.insert(initialRec)
 
-        val cancelledIds = CopyOnWriteArrayList<String>()
         val armedAlarms = LinkedHashMap<String, Long>()
         val freshScheduled = CopyOnWriteArrayList<Recording>()
 
@@ -362,7 +385,7 @@ class Round2D05D07AndroidAlarmRetimeTest {
             startMode = RecordingStartMode.BACKGROUND,
             scheduleFn = { item, _, _ -> freshScheduled.add(item) },
             retimeFn = { decision ->
-                val ok = RecordingScheduler.retimeScheduledRecordingWithDao(
+                val outcome = RecordingScheduler.retimeScheduledRecordingWithDao(
                     dao = dao,
                     runInWriteTx = { block -> block() },
                     recordingId = decision.recordingId,
@@ -371,13 +394,12 @@ class Round2D05D07AndroidAlarmRetimeTest {
                     newTitle = decision.newTitle,
                     programUid = decision.programUid,
                     nowMs = nowSec * 1000L,
-                    cancelOldAlarm = { cancelledIds.add(it) },
                     armFutureAlarm = { rec ->
                         armedAlarms[rec.id] = rec.startMs
                         ScheduleAlarmOutcome(scheduled = true, exact = true)
                     },
                 )
-                assertTrue("Expected ID-based retime to succeed without self-overlap error", ok)
+                assertEquals("Expected ID-based retime to succeed without self-overlap error", RecordingScheduler.RetimeOutcome.Retimed, outcome)
             },
         )
 
@@ -393,7 +415,6 @@ class Round2D05D07AndroidAlarmRetimeTest {
         assertEquals("Evening News Special", updatedEarlier.title)
         assertEquals(2L, updatedEarlier.alarmRevision)
         assertEquals(2L, updatedEarlier.appliedAlarmRevision)
-        assertEquals(listOf(initialRec.id), cancelledIds.toList())
         assertEquals(earlierStartSec * 1000L, armedAlarms[initialRec.id])
 
         // Shift later (19:40 -> 20:20) and verify re-arming updates to the later start time cleanly.
@@ -414,7 +435,7 @@ class Round2D05D07AndroidAlarmRetimeTest {
             startMode = RecordingStartMode.BACKGROUND,
             scheduleFn = { item, _, _ -> freshScheduled.add(item) },
             retimeFn = { decision ->
-                val ok = RecordingScheduler.retimeScheduledRecordingWithDao(
+                val outcome = RecordingScheduler.retimeScheduledRecordingWithDao(
                     dao = dao,
                     runInWriteTx = { block -> block() },
                     recordingId = decision.recordingId,
@@ -423,13 +444,12 @@ class Round2D05D07AndroidAlarmRetimeTest {
                     newTitle = decision.newTitle,
                     programUid = decision.programUid,
                     nowMs = nowSec * 1000L,
-                    cancelOldAlarm = { cancelledIds.add(it) },
                     armFutureAlarm = { rec ->
                         armedAlarms[rec.id] = rec.startMs
                         ScheduleAlarmOutcome(scheduled = true, exact = true)
                     },
                 )
-                assertTrue(ok)
+                assertEquals(RecordingScheduler.RetimeOutcome.Retimed, outcome)
             },
         )
         assertEquals(1, evalLater.retimedCount)
@@ -480,10 +500,9 @@ class Round2D05D07AndroidAlarmRetimeTest {
             dao.insert(manualRec)
 
             val armedTimes = LinkedHashMap<String, Long>()
-            val cancelled = ArrayList<String>()
 
             // 1. Overlapping shift against itself succeeds cleanly.
-            val selfOverlapOk = RecordingScheduler.retimeScheduledRecordingWithDao(
+            val selfOverlapOutcome = RecordingScheduler.retimeScheduledRecordingWithDao(
                 dao = dao,
                 runInWriteTx = { it() },
                 recordingId = rec1.id,
@@ -492,20 +511,19 @@ class Round2D05D07AndroidAlarmRetimeTest {
                 newTitle = "Big Game (Early)",
                 programUid = "uid-game-1",
                 nowMs = nowMs,
-                cancelOldAlarm = { cancelled.add(it) },
                 armFutureAlarm = { r ->
                     armedTimes[r.id] = r.startMs
                     ScheduleAlarmOutcome(scheduled = true, exact = true)
                 },
             )
-            assertTrue(selfOverlapOk)
+            assertEquals(RecordingScheduler.RetimeOutcome.Retimed, selfOverlapOutcome)
             assertEquals(nowMs + 2_400_000L, dao.find(rec1.id)!!.startMs)
             assertEquals(2L, dao.find(rec1.id)!!.alarmRevision)
             assertEquals(2L, dao.find(rec1.id)!!.appliedAlarmRevision)
             assertEquals(nowMs + 2_400_000L, armedTimes[rec1.id])
 
-            // 2. Overlap against a DIFFERENT recording on the same channel is still rejected.
-            val otherOverlapOk = RecordingScheduler.retimeScheduledRecordingWithDao(
+            // 2. Overlap against a DIFFERENT recording on the same channel is still rejected as Skipped.
+            val otherOverlapOutcome = RecordingScheduler.retimeScheduledRecordingWithDao(
                 dao = dao,
                 runInWriteTx = { it() },
                 recordingId = rec1.id,
@@ -514,14 +532,41 @@ class Round2D05D07AndroidAlarmRetimeTest {
                 newTitle = "Colliding Game",
                 programUid = "uid-game-1",
                 nowMs = nowMs,
-                cancelOldAlarm = { cancelled.add(it) },
                 armFutureAlarm = { ScheduleAlarmOutcome(scheduled = true, exact = true) },
             )
-            assertFalse("Retime colliding with a distinct same-channel booking must be rejected", otherOverlapOk)
+            assertTrue(
+                "Retime colliding with a distinct same-channel booking must be Skipped",
+                otherOverlapOutcome is RecordingScheduler.RetimeOutcome.Skipped,
+            )
+            assertEquals(2L, dao.find(rec1.id)!!.alarmRevision)
+
+            // 2b. Account quota overflow on a different channel is rejected as Skipped("connection_overlap").
+            val quotaOtherRec = rec1.copy(
+                id = "rec-fg-quota-other",
+                channelId = "ch-quota-other",
+                startMs = nowMs + 20_000_000L,
+                endMs = nowMs + 23_600_000L,
+                programUid = "uid-quota-other",
+            )
+            dao.insert(quotaOtherRec)
+            val quotaExceeded = RecordingScheduler.retimeScheduledRecordingWithDao(
+                dao = dao,
+                runInWriteTx = { it() },
+                recordingId = rec1.id,
+                newStartMs = quotaOtherRec.startMs,
+                newEndMs = quotaOtherRec.endMs,
+                newTitle = "Quota Collision",
+                programUid = "uid-game-1",
+                nowMs = nowMs,
+                accountGroup = { "acct-1" },
+                quotaForSource = { ProviderQuota("acct-1", 1) },
+                armFutureAlarm = { ScheduleAlarmOutcome(scheduled = true, exact = true) },
+            )
+            assertEquals(RecordingScheduler.RetimeOutcome.Skipped("connection_overlap"), quotaExceeded)
             assertEquals(2L, dao.find(rec1.id)!!.alarmRevision)
 
             // 3. User-overridden booking is NEVER retimed.
-            val overrideOk = RecordingScheduler.retimeScheduledRecordingWithDao(
+            val overrideOutcome = RecordingScheduler.retimeScheduledRecordingWithDao(
                 dao = dao,
                 runInWriteTx = { it() },
                 recordingId = manualRec.id,
@@ -530,18 +575,28 @@ class Round2D05D07AndroidAlarmRetimeTest {
                 newTitle = "Should Not Change",
                 programUid = "uid-manual",
                 nowMs = nowMs,
-                cancelOldAlarm = { cancelled.add(it) },
                 armFutureAlarm = { ScheduleAlarmOutcome(scheduled = true, exact = true) },
             )
-            assertFalse("userOverridden=true recording must not be retimed", overrideOk)
+            assertTrue(
+                "userOverridden=true recording must return Skipped",
+                overrideOutcome is RecordingScheduler.RetimeOutcome.Skipped,
+            )
             assertEquals(manualRec.startMs, dao.find(manualRec.id)!!.startMs)
             assertEquals(1L, dao.find(manualRec.id)!!.alarmRevision)
 
-            // 4. Verify AndroidDvrPlatform declares its own retimeAutoDvrRecording override (not inheriting NoOp false).
-            val overrideMethod = AndroidDvrPlatform::class.java.declaredMethods.firstOrNull {
-                it.name == "retimeAutoDvrRecording"
-            }
-            assertNotNull("AndroidDvrPlatform must override retimeAutoDvrRecording", overrideMethod)
+            // 4. Invoke real AndroidDvrPlatform.retimeAutoDvrRecording (no reflection) with DVR disabled -> Skipped maps to false.
+            val prefs = InMemorySharedPreferences()
+            prefs.edit().putBoolean(ModulePreferenceKeys.PREF_MODULE_DVR, false).apply()
+            val ctx = PrefsContext(prefs)
+            val platform = AndroidDvrPlatform(app = ctx, prefs = prefs, isAppForegroundProvider = { true })
+            val disabledResult = platform.retimeAutoDvrRecording(
+                recordingId = rec1.id,
+                newStartMs = nowMs + 2_400_000L,
+                newEndMs = nowMs + 6_000_000L,
+                newTitle = "Big Game (Early)",
+                programUid = "uid-game-1",
+            )
+            assertFalse("Disabled DVR must return Skipped -> false", disabledResult)
         }
 
     @Test
@@ -625,7 +680,6 @@ class Round2D05D07AndroidAlarmRetimeTest {
             newTitle = "Show 1 Shifted",
             programUid = "uid-1",
             nowMs = nowMs,
-            cancelOldAlarm = {},
             armFutureAlarm = {
                 RecordingScheduler.rearmWithFallback(
                     hasExactAccess = { false },
@@ -638,12 +692,33 @@ class Round2D05D07AndroidAlarmRetimeTest {
                 RecordingScheduler.markNeedsRecordingReconcile(ctx)
             },
         )
-        assertFalse(retimeFailed)
+        assertTrue(retimeFailed is RecordingScheduler.RetimeOutcome.AlarmFailed)
         assertTrue(alarmFailureMarked)
         val afterFailedRetime = dao.find("rec-d05-1")!!
         assertEquals(3L, afterFailedRetime.alarmRevision)
         assertEquals(2L, afterFailedRetime.appliedAlarmRevision)
         assertTrue(afterFailedRetime.appliedAlarmRevision < afterFailedRetime.alarmRevision)
+
+        // 3b. End-only trim preserves alarmRevision; rollbackNeighborTrimsWithDao uses committed revision & propagates alarm failure.
+        val endTrimRec = dao.find("rec-d05-3")!!
+        assertEquals(1, dao.updateScheduledEndAndPadding(endTrimRec.id, endTrimRec.startMs, endTrimRec.endMs - 300_000L, 0, 0))
+        assertEquals(endTrimRec.alarmRevision, dao.find(endTrimRec.id)!!.alarmRevision)
+
+        val origSnapshot = dao.find("rec-d05-2")!!
+        dao.updateScheduledWindow(origSnapshot.id, origSnapshot.startMs + 600_000L, origSnapshot.endMs, 0, 0)
+        var rollbackFailure = false
+        RecordingScheduler.rollbackNeighborTrimsWithDao(
+            dao = dao,
+            priorTrimSnapshots = listOf(origSnapshot),
+            trimmedStartChangedIds = setOf(origSnapshot.id),
+            nowMs = nowMs,
+            rearmRestored = { restored ->
+                assertEquals(origSnapshot.alarmRevision + 2L, restored.alarmRevision)
+                ScheduleAlarmOutcome(scheduled = false, exact = false, error = SecurityException("denied"))
+            },
+            onAlarmFailure = { rollbackFailure = true },
+        )
+        assertTrue("Rollback alarm failure must propagate to onAlarmFailure", rollbackFailure)
 
         // 4. Subsequent reconcile retry where all bookings arm clears recovery and brings appliedAlarmRevision up to date.
         val (allArmedAttempt2, _) = RecordingScheduler.reconcileFutureAlarmsWithDao(
@@ -658,6 +733,6 @@ class Round2D05D07AndroidAlarmRetimeTest {
         assertFalse(RecordingScheduler.needsRecordingReconcile(ctx))
         assertTrue(dao.pendingUnappliedAlarms().isEmpty())
         assertEquals(3L, dao.find("rec-d05-1")!!.appliedAlarmRevision)
-        assertEquals(2L, dao.find("rec-d05-2")!!.appliedAlarmRevision)
+        assertEquals(4L, dao.find("rec-d05-2")!!.appliedAlarmRevision)
     }
 }

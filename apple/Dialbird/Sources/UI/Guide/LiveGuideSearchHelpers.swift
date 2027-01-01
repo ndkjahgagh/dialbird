@@ -134,7 +134,8 @@ extension LiveGuideView {
             section: st.activeSection.name,
             favoritesOnly: st.tvGuideFavoritesOnly,
             replaysOnly: st.activeSection == .tvGuide && st.tvGuideReplaysOnly,
-            bucket: st.selectedBucket
+            bucket: st.selectedBucket,
+            hiddenUnhealthy: st.showUnhealthyFeeds ? [] : st.unhealthyChannelIds
         )
     }
 

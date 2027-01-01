@@ -43,7 +43,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,6 +90,9 @@ import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.shared.ui.generated.resources.*
+import com.dialbird.app.ui.guide.SnapshotKey
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -133,17 +138,6 @@ internal fun formatLocalizedDownloadBytes(
     }
 }
 
-internal fun formatDownloadBytes(bytes: Long, locale: Locale = Locale.getDefault()): String {
-    val numberLocale = LocaleFormatters.westernDigitLocale(locale)
-    val b = bytes.coerceAtLeast(0L)
-    return when {
-        b >= 1_073_741_824L -> String.format(numberLocale, "%.2f GB", b / 1_073_741_824.0)
-        b >= 1_048_576L -> String.format(numberLocale, "%.1f MB", b / 1_048_576.0)
-        b >= 1_024L -> String.format(numberLocale, "%.0f KB", b / 1_024.0)
-        else -> String.format(numberLocale, "%d B", b)
-    }
-}
-
 private fun parseCatchupChannelId(itemId: String): String? = runCatching {
     (Json.parseToJsonElement(itemId) as? JsonObject)
         ?.get("channelId")
@@ -151,28 +145,36 @@ private fun parseCatchupChannelId(itemId: String): String? = runCatching {
         ?.takeIf(String::isNotEmpty)
 }.getOrNull()
 
-internal fun buildCatchupDownloadChannelMap(
+/** Null while resolving a new catalog. Byte progress cannot invalidate the channel lookup. */
+@Composable
+internal fun rememberCatchupDownloadChannels(
     downloads: List<VodDownloadEntity>,
     channels: List<ChannelEntity>,
 ): Map<String, ChannelEntity>? {
-    if (downloads.isEmpty()) return null
-    var wantedSourcesById: HashMap<String, String>? = null
-    for (dl in downloads) {
-        if (dl.itemKind == com.dialbird.app.vod.VodDownloadManager.CATCHUP) {
-            val channelId = parseCatchupChannelId(dl.itemId) ?: continue
-            val map = wantedSourcesById ?: HashMap<String, String>().also { wantedSourcesById = it }
-            map.putIfAbsent(channelId, dl.sourceId)
+    val references = remember(SnapshotKey(downloads)) {
+        downloads.mapNotNull { dl ->
+            if (dl.itemKind == com.dialbird.app.vod.VodDownloadManager.CATCHUP) dl.itemId to dl.sourceId else null
+        }.toSet()
+    }
+    if (references.isEmpty()) return emptyMap()
+    var resolved by remember(references, SnapshotKey(channels)) {
+        mutableStateOf<Map<String, ChannelEntity>?>(null)
+    }
+    LaunchedEffect(references, SnapshotKey(channels)) {
+        resolved = withContext(Dispatchers.Default) {
+            val wanted = HashMap<String, String>()
+            for ((item, source) in references) {
+                parseCatchupChannelId(item)?.let { wanted.putIfAbsent(it, source) }
+            }
+            buildMap<String, ChannelEntity> {
+                if (wanted.isNotEmpty()) for (ch in channels) {
+                    if (wanted[ch.channelId] == ch.sourceId) put(ch.channelId, ch)
+                    if (size == wanted.size) break
+                }
+            }
         }
     }
-    val targets = wantedSourcesById ?: return null
-    val found = HashMap<String, ChannelEntity>(targets.size * 2)
-    for (ch in channels) {
-        if (targets[ch.channelId] == ch.sourceId) {
-            found[ch.channelId] = ch
-            if (found.size == targets.size) break
-        }
-    }
-    return found
+    return resolved
 }
 
 internal fun canMutateOfflineDownload(
@@ -240,7 +242,9 @@ internal fun VodDownloadsBody(
     downloads: List<VodDownloadEntity>,
     imageLoader: ImageLoader,
     directoryUsage: (suspend () -> Long?)? = null,
+    subtitleWarning: (VodDownloadEntity) -> String? = { com.dialbird.app.vod.VodDownloadManager.missingMandatorySubtitleWarning(it) },
     state: MainUiState? = null,
+    catchupChannelById: Map<String, ChannelEntity>? = null,
     jfImageLoader: ImageLoader? = null,
     retryGeneration: Int = 0,
     entryFocusRequester: FocusRequester? = null,
@@ -253,13 +257,6 @@ internal fun VodDownloadsBody(
     onDelete: (String) -> Unit,
 ) {
     val uniqueDownloads = remember(downloads) { downloads.distinctBy { it.downloadId } }
-    val catchupChannelById = remember(uniqueDownloads, state?.allEnabledChannels) {
-        if (state != null) {
-            buildCatchupDownloadChannelMap(uniqueDownloads, state.allEnabledChannels)
-        } else {
-            null
-        }
-    }
     var pendingDelete by remember { mutableStateOf<VodDownloadEntity?>(null) }
 
     LaunchedEffect(uniqueDownloads, state?.isMutationRestricted, state == null) {
@@ -535,6 +532,32 @@ internal fun VodDownloadsBody(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
+                    }
+                    // P04: Persist missing mandatory subtitle warning on completed offline downloads.
+                    val missingSubWarning = remember(dl.status, dl.subtitleSidecarsJson, activeLocale, subtitleWarning) {
+                        if (dl.status == VodDownloadEntity.STATUS_COMPLETED) {
+                            subtitleWarning(dl)
+                        } else {
+                            null
+                        }
+                    }
+                    if (!missingSubWarning.isNullOrBlank()) {
+                        Column(
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            DialbirdMetadataTag(
+                                text = stringResource(Res.string.vod_download_missing_subtitles_badge),
+                                tint = DialbirdGold,
+                            )
+                            Text(
+                                text = missingSubWarning,
+                                color = DialbirdGold,
+                                fontSize = 12.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),

@@ -6,7 +6,6 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
-import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.ingest.DispatcharrFailoverPolicy
 import com.dialbird.app.data.mapping.ChannelFeedKeys
@@ -19,6 +18,7 @@ import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDetailCodes
 import com.dialbird.app.recording.forSource
+import com.dialbird.app.recording.orderedRecordingPeers
 import com.dialbird.app.vm.ExternalProfilePolicy
 import com.dialbird.app.vm.ProfileController
 import java.util.Locale
@@ -134,48 +134,29 @@ internal class DvrStreamRequestResolver(
         val primary = materializeForCapture(rawReq)
 
         val enabledSources = db.playlistSourceDao().getEnabled()
-        val enabledById = enabledSources.associateBy { it.id }
         val sourceTypeBySourceId = enabledSources.associate { it.id to it.sourceType }
-        val seenPeerIds = HashSet<String>().apply { add(channel.channelId) }
-        val peers = ArrayList<Pair<ChannelEntity, PlaylistSourceEntity>>(4)
-
-        val explicitId = db.channelPrefDao().getById(channel.channelId)?.backupChannelId?.trim()
-        if (!explicitId.isNullOrEmpty() && seenPeerIds.add(explicitId)) {
-            val explicitCh = db.channelDao().getById(explicitId)
-            val explicitSrc = explicitCh?.let { enabledById[it.sourceId] }
-            if (explicitCh != null &&
-                explicitSrc != null &&
-                !DispatcharrFailoverPolicy.isRedundantHop(channel, explicitCh, sourceTypeBySourceId) &&
-                policy.allowsChannel(explicitCh)
-            ) {
-                peers.add(explicitCh to explicitSrc)
-            }
-        }
-        if (channel.canonicalKey.isNotBlank()) {
-            // Opt #2: select backup peer IDs via indexed SQL query instead of loading all 50k DedupRows.
-            val candidateIds = db.channelDao().getBackupCandidateIdsByCanonicalKey(
+        val orderedIds = db.channelPrefDao().getById(channel.channelId)?.effectiveBackupChannelIds().orEmpty()
+        val canonical = if (channel.canonicalKey.isBlank()) emptyList() else {
+            // Keep the indexed, bounded lookup. getByIds need not return results in rank order.
+            val ids = db.channelDao().getBackupCandidateIdsByCanonicalKey(
                 canonicalKey = channel.canonicalKey,
                 excludeSourceId = channel.sourceId,
                 limit = 16,
-            ).filter { it !in seenPeerIds }
-            if (candidateIds.isNotEmpty()) {
-                val candidatesById = db.channelDao().getByIds(candidateIds).associateBy { it.channelId }
-                var addedCross = 0
-                for (cid in candidateIds) {
-                    if (addedCross >= 2) break
-                    val peer = candidatesById[cid] ?: continue
-                    val peerSrc = enabledById[peer.sourceId] ?: continue
-                    if (!DispatcharrFailoverPolicy.isRedundantHop(channel, peer, sourceTypeBySourceId) &&
-                        SmartChannelMapper.networksCompatibleForSameCallSign(channel, peer) &&
-                        policy.allowsChannel(peer) &&
-                        seenPeerIds.add(peer.channelId)
-                    ) {
-                        peers.add(peer to peerSrc)
-                        addedCross++
-                    }
-                }
-            }
+            ).filterNot { it in orderedIds }
+            val rows = if (ids.isEmpty()) emptyMap() else db.channelDao().getByIds(ids).associateBy { it.channelId }
+            ids.mapNotNull(rows::get).filter { SmartChannelMapper.networksCompatibleForSameCallSign(channel, it) }
         }
+        val peers = orderedRecordingPeers(
+            primaryId = channel.channelId,
+            sources = enabledSources,
+            pinnedIds = orderedIds,
+            lookup = { db.channelDao().getById(it) },
+            canonical = canonical,
+            allows = { peer ->
+                !DispatcharrFailoverPolicy.isRedundantHop(channel, peer, sourceTypeBySourceId) &&
+                    db.channelPrefDao().getById(peer.channelId)?.hidden != true && policy.allowsChannel(peer)
+            },
+        )
 
         // H06: track sourceId per failover candidate and enforce target account quota before opening cross-source backups.
         val accountGroups = com.dialbird.app.player.MultiViewBudgetPolicy.groupAccounts(enabledSources) { srcId ->
@@ -202,6 +183,19 @@ internal class DvrStreamRequestResolver(
                 while (failoverQueue.isNotEmpty()) {
                     val spec = failoverQueue.removeFirst()
                     val targetSourceId = spec.sourceId ?: effectiveSourceId
+                    // Recording may run for hours. Check current visibility and profile at the point of use.
+                    if (spec.channelId != channel.channelId) {
+                        val allowed = kotlinx.coroutines.runBlocking {
+                            val candidate = db.channelDao().getById(spec.channelId) ?: return@runBlocking false
+                            candidate.sourceId == targetSourceId &&
+                                db.playlistSourceDao().getById(targetSourceId)?.enabled == true &&
+                                db.channelPrefDao().getById(spec.channelId)?.hidden != true &&
+                                ExternalProfilePolicy.load(
+                                    db, prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID), parental,
+                                ).allowsChannel(candidate)
+                        }
+                        if (!allowed) continue
+                    }
                     if (targetSourceId != effectiveSourceId) {
                         val (targetAccount, targetLimit) = com.dialbird.app.recording.ProviderQuota.forSource(
                             targetSourceId,

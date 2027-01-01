@@ -58,6 +58,9 @@ class G01U03P06AndroidPlatformTest {
             nowMs = 2_000L,
         )
         assertNotNull(pending)
+        assertNull(sm.onPlaybackRestart(1L, liveTimePosSec = 1.0))
+        assertNull(sm.onPlaybackRestart(1L, liveTimePosSec = null))
+        assertFalse(sm.pendingSeek!!.restartObserved)
         sm.markSeekDispatched(currentOpenGen = 1L, seekSeq = pending!!.seekSeq)
         assertEquals(30_000L, sm.confirmedPositionMs)
         assertEquals(120_000L, sm.pendingSeekPositionMs(currentOpenGen = 1L, nowMs = 2_100L))
@@ -83,6 +86,8 @@ class G01U03P06AndroidPlatformTest {
         assertNull(sm.onPlaybackRestart(1L, liveTimePosSec = 200.0))
         assertEquals(300_000L, sm.pendingSeekPositionMs(1L, 3_150L))
         sm.markSeekDispatched(1L, seek2.seekSeq)
+        assertNull(sm.onPlaybackRestart(1L, 200.0, observedSeekSeq = seek1.seekSeq))
+        assertEquals(seek2, sm.pendingSeek)
         // Restart without immediate liveTimePosSec waits for next time-pos sample.
         assertNull(sm.onPlaybackRestart(1L, liveTimePosSec = null))
         val settled2 = sm.onTimePosSample(1L, timePosSec = 299.8, nowMs = 3_250L)

@@ -944,6 +944,10 @@ class TvGuidePagingAndFocusTest {
         assertTrue(canOpenGuideLibraryHit(snapshot, benignUpdate, plexHit))
         assertTrue(canOpenGuideLibraryHit(snapshot, benignUpdate, jfHit))
         assertTrue(canOpenGuideLibraryHit(snapshot, benignUpdate, iptvHit))
+        assertFalse(canOpenGuideLibraryHit(snapshot, snapshot.copy(plex = snapshot.plex.copy(serverMachineId = "other")), plexHit))
+        assertFalse(canOpenGuideLibraryHit(snapshot, snapshot.copy(jellyfin = snapshot.jellyfin.copy(serverId = "other")), jfHit))
+        assertFalse(canOpenGuideLibraryHit(snapshot, snapshot.copy(jellyfin = snapshot.jellyfin.copy(serverUrl = "https://other.invalid")), jfHit))
+        assertFalse(canOpenGuideLibraryHit(snapshot, snapshot.copy(catalogRevision = 11L), iptvHit))
 
         // Security / access changes MUST fail closed.
         assertFalse(canOpenGuideLibraryHit(snapshot, snapshot.copy(plex = snapshot.plex.copy(homeSessionLocked = true)), plexHit))

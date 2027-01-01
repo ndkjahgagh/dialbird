@@ -535,29 +535,6 @@ internal fun PlayerChaptersModal(
 }
 
 @Composable
-internal fun JellyfinChaptersDialog(
-    chapters: List<JellyfinChapterInfo>,
-    currentPosMs: Long,
-    isRtl: Boolean,
-    onSelectChapter: (JellyfinChapterInfo) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val uniqueChapters = remember(chapters) {
-        chapters.distinctBy { ch -> "${ch.index}_${ch.startMs}_${ch.name}" }
-    }
-    val activeChapterIdx = remember(uniqueChapters, currentPosMs) {
-        uniqueChapters.indexOfLast { it.startMs <= currentPosMs }
-    }
-    JellyfinChaptersDialogContent(
-        uniqueChapters = uniqueChapters,
-        activeChapterIdx = activeChapterIdx,
-        isRtl = isRtl,
-        onSelectChapter = onSelectChapter,
-        onDismiss = onDismiss,
-    )
-}
-
-@Composable
 private fun JellyfinChaptersDialogContent(
     uniqueChapters: List<JellyfinChapterInfo>,
     activeChapterIdx: Int,

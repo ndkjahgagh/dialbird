@@ -5,6 +5,9 @@ import com.dialbird.app.data.db.LocalMediaAssetEntity
 import com.dialbird.app.data.db.LocalMediaEditionEntity
 import com.dialbird.app.data.db.LocalMediaRootEntity
 import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.player.TuneTimingBreakdown
+import com.dialbird.app.player.TuneTimingStage
+import com.dialbird.app.player.TuneTimingTracker
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -38,6 +41,14 @@ class LocalMediaLibraryRegressionTest {
         assertEquals(emptyMap<String, String>(), decodeExternalIdsJson("{}"))
         assertEquals(emptyMap<String, String>(), decodeExternalIdsJson("not valid json"))
         assertEquals(emptyMap<String, String>(), decodeExternalIdsJson("""{"imdb":null,"tmdb":""}"""))
+        // Strict JSON + reject non-string primitives (boolean/number).
+        assertEquals(emptyMap<String, String>(), decodeExternalIdsJson("""{imdb:tt1160419}"""))
+        assertEquals(emptyMap<String, String>(), decodeExternalIdsJson("""{"tmdb":true,"tvdb":393189}"""))
+        // Deterministic tie-breaking for colliding mixed-case keys.
+        assertEquals(
+            encodeExternalIdsJson(linkedMapOf("IMDB" to "TT1160419", "imdb" to "tt0000001")),
+            encodeExternalIdsJson(linkedMapOf("imdb" to "tt0000001", "IMDB" to "TT1160419")),
+        )
 
         val encoded = encodeExternalIdsJson(
             mapOf(
@@ -381,6 +392,198 @@ class LocalMediaLibraryRegressionTest {
         assertEquals(9_300_000L, resumedRequest.durationMs)
     }
 
+    @Test
+    fun g01_blankVolumeIdFailsClosed_reconnectRollsBackOnFailure_andProfileProgressIsolated() = runBlocking {
+        val fs = FakePlatformFs(deviceId = "dev-g01-blank")
+        val mountPath = "E:/Drive"
+        val altPath = "F:/Other"
+        fs.mountDirectory(
+            accessRef = mountPath,
+            volumeId = "vol-A",
+            displayName = "SSD A",
+            entries = listOf(
+                FakeFile("p1", "Movies/Dune (2021).mkv", "Dune (2021).mkv", "dune-a-bytes"),
+            ),
+        )
+        val repo = LocalMediaRepository(db = db, platformFs = fs, nowMs = ::nextClock)
+        val root = repo.addLibraryRoot(mountPath, "SSD A")
+        assertTrue(repo.scanRoot(root.rootId).completed)
+        val ed = repo.listEditionsWithDetails(UserProfileEntity.DEFAULT_ID).single()
+
+        // Multi-profile progress isolation.
+        repo.saveConfirmedProgress(UserProfileEntity.DEFAULT_ID, ed.edition.editionId, ed.parts.single().assetId, 120_000L, durationMs = 600_000L)
+        assertNull(repo.listEditionsWithDetails("kids").single().progress)
+
+        // B-H8: Blank probed volumeId against stored "vol-A" MUST fail closed on scan and playback.
+        fs.mountDirectory(
+            accessRef = mountPath,
+            volumeId = "",
+            displayName = "Unknown",
+            entries = listOf(FakeFile("p2", "Movies/Decoy.mkv", "Decoy.mkv", "decoy-bytes")),
+        )
+        assertNull(repo.resolvePlaybackRequest(ed.edition.editionId, UserProfileEntity.DEFAULT_ID))
+        val blankScan = repo.scanRoot(root.rootId)
+        assertFalse(blankScan.completed)
+        assertTrue(blankScan.volumeMismatch)
+        assertEquals(1, repo.listEditionsWithDetails(UserProfileEntity.DEFAULT_ID).size)
+
+        // B-H8: Blank stored volumeId must NOT silently adopt probed "vol-B" during background scan.
+        fs.mountDirectory(accessRef = "G:/Unbound", volumeId = "", displayName = "Unbound", entries = emptyList())
+        val unboundRoot = repo.addLibraryRoot("G:/Unbound", "Unbound")
+        fs.mountDirectory(
+            accessRef = "G:/Unbound",
+            volumeId = "vol-B",
+            displayName = "Unbound",
+            entries = listOf(FakeFile("p3", "Film.mkv", "Film.mkv", "film-bytes")),
+        )
+        assertTrue(repo.scanRoot(unboundRoot.rootId).completed)
+        assertEquals("", repo.getRoot(unboundRoot.rootId)?.volumeId)
+
+        // B-M13: reconnectRoot must roll back platformAccessRef when scanRoot fails.
+        fs.mountDirectory(accessRef = altPath, volumeId = "vol-A", displayName = "SSD A", entries = emptyList())
+        fs.failEnumerate = true
+        assertNull(repo.reconnectRoot(root.rootId, altPath))
+        val afterFailedReconnect = repo.getRoot(root.rootId)!!
+        assertEquals(mountPath, afterFailedReconnect.platformAccessRef)
+        assertEquals(LocalMediaRootEntity.STATUS_DISCONNECTED, afterFailedReconnect.permissionStatus)
+    }
+
+    @Test
+    fun g02_externalIds_unicodeNfc_dotStrip_safPercent_andConflictingMultipart() = runBlocking {
+        // Dot-separated stripping keeps Dr. Strangelove intact while collapsing ". ." artifact.
+        assertEquals(
+            "Dune.2021.1080p.mkv",
+            LocalMediaExternalIdParser.stripExternalIdTokensFromFileName("Dune.2021.{imdb-tt1160419}.1080p.mkv"),
+        )
+        assertEquals(
+            "Dr. Strangelove.1964.1080p.mkv",
+            LocalMediaExternalIdParser.stripExternalIdTokensFromFileName("Dr. Strangelove.1964.{imdb-tt0057012}.1080p.mkv"),
+        )
+
+        // SAF percent-encoded content:// URI parent folder extraction.
+        val safIds = LocalMediaExternalIdParser.extractExternalIds(
+            fileName = "Dune.mkv",
+            relativePath = "Dune.mkv",
+            fallbackAccessRef = "content://com.android.externalstorage.documents/document/primary%3AMovies%2FDune%20%5Btmdb-438631%5D%2FDune.mkv",
+        )
+        assertEquals(mapOf("tmdb" to "438631"), safIds)
+
+        // Conflicting multipart external IDs mark edition AMBIGUOUS with empty externalIds.
+        val fs = FakePlatformFs(deviceId = "dev-g02-edges")
+        fs.mountDirectory(
+            accessRef = "E:/Edges",
+            volumeId = "VOL-E",
+            displayName = "Edges",
+            entries = listOf(
+                FakeFile("mp1", "Epic/Film (2001) {imdb-tt0120737} CD1.mkv", "Film (2001) {imdb-tt0120737} CD1.mkv", "cd1-bytes"),
+                FakeFile("mp2", "Epic/Film (2001) {imdb-tt9999999} CD2.mkv", "Film (2001) {imdb-tt9999999} CD2.mkv", "cd2-bytes"),
+                FakeFile("u1", "Drama/Cafe\u0301 (2020).mkv", "Cafe\u0301 (2020).mkv", "nfd-bytes"),
+                FakeFile("u2", "drama/Caf\u00e9 (2020).mkv", "Caf\u00e9 (2020).mkv", "nfc-bytes"),
+            ),
+        )
+        val repo = LocalMediaRepository(db = db, platformFs = fs, nowMs = ::nextClock)
+        val root = repo.addLibraryRoot("E:/Edges", "Edges")
+        assertTrue(repo.scanRoot(root.rootId).completed)
+        val eds = repo.listEditionsWithDetails(UserProfileEntity.DEFAULT_ID)
+        val epic = eds.single { it.parts.size == 2 }
+        assertEquals(LocalMediaEditionEntity.CONFIDENCE_AMBIGUOUS, epic.edition.matchConfidence)
+        assertTrue(epic.externalIds.isEmpty())
+
+        // NFC NFD + case-insensitive parentDir collision must flag ambiguous assets instead of silently substituting.
+        val cafeAssets = db.localMediaDao().getAssetsForRoot(root.rootId).filter { it.providerFileId in setOf("u1", "u2") }
+        assertEquals(2, cafeAssets.size)
+        // Unique providerFileIds remain distinct; verify without providerFileId collision check catches NFD/NFC + dir casing.
+        val noProvFs = FakePlatformFs(deviceId = "dev-g02-nfc")
+        noProvFs.mountDirectory(
+            accessRef = "E:/Nfc",
+            volumeId = "VOL-NFC",
+            displayName = "Nfc",
+            entries = listOf(
+                FakeFile("", "Drama/Cafe\u0301 (2020).mkv", "Cafe\u0301 (2020).mkv", "bytes-1"),
+                FakeFile("", "drama/Caf\u00e9 (2020).mkv", "Caf\u00e9 (2020).mkv", "bytes-2"),
+            ),
+        )
+        val nfcRepo = LocalMediaRepository(db = db, platformFs = noProvFs, nowMs = ::nextClock)
+        val nfcRoot = nfcRepo.addLibraryRoot("E:/Nfc", "Nfc")
+        assertTrue(nfcRepo.scanRoot(nfcRoot.rootId).completed)
+        val nfcAssets = db.localMediaDao().getAssetsForRoot(nfcRoot.rootId)
+        assertTrue(nfcAssets.all { it.availabilityStatus == LocalMediaAssetEntity.AVAILABILITY_AMBIGUOUS })
+    }
+
+    @Test
+    fun wave0_localMediaFileUtilsAndTuneTimingTrackerContracts() {
+        assertEquals("video/x-matroska", LocalMediaFileUtils.guessMimeType("Movie.MKV"))
+        assertEquals("application/x-subrip", LocalMediaFileUtils.guessMimeType("sub.srt"))
+        assertEquals("application/ttml+xml", LocalMediaFileUtils.guessMimeType("sub.ttml"))
+        assertEquals("a_b.mp4", LocalMediaFileUtils.sanitizeDisplayName("a/b.mp4"))
+        assertEquals(".hidden.mp4", LocalMediaFileUtils.sanitizeDisplayName(".hidden.mp4"))
+        assertEquals(".._Movie_Name", LocalMediaFileUtils.sanitizeDisplayName("..\\Movie/Name\u202E\u0000."))
+        assertEquals("", LocalMediaFileUtils.sanitizeDisplayName("."))
+        assertEquals("", LocalMediaFileUtils.sanitizeDisplayName(".."))
+        assertTrue(LocalMediaFileUtils.isSafeRelativeMediaPath("Movies/Dune (2021).mkv"))
+        assertFalse(LocalMediaFileUtils.isSafeRelativeMediaPath("../escape.mkv"))
+        assertFalse(LocalMediaFileUtils.isSafeRelativeMediaPath("Movies/file.mkv:ads"))
+        assertFalse(LocalMediaFileUtils.isSafeRelativeMediaPath("Movies\\Dune.mkv"))
+        assertFalse(LocalMediaFileUtils.isSafeRelativeMediaPath("/Movies/Dune.mkv"))
+
+        val src = "0123456789abcdef".encodeToByteArray()
+        var cursor = 0
+        val out = ByteArray(10)
+        val n = LocalMediaFileUtils.readFixedPrefixFully(
+            readFn = { buf, off, len ->
+                val take = minOf(3, len, src.size - cursor)
+                if (take <= 0) -1 else {
+                    src.copyInto(buf, off, cursor, cursor + take)
+                    cursor += take
+                    take
+                }
+            },
+            buffer = out,
+        )
+        assertEquals(10, n)
+        assertEquals("0123456789", out.decodeToString())
+
+        val fp = LocalMediaFileUtils.computeBoundedHeadTailFingerprint(
+            sizeBytes = src.size.toLong(),
+            windowBytes = 4,
+            readAt = { off, dst ->
+                val start = off.toInt()
+                val take = minOf(dst.size, src.size - start)
+                src.copyInto(dst, 0, start, start + take)
+                take
+            },
+        )
+        assertEquals(
+            LocalMediaFingerprinter.buildFingerprint(src.size.toLong(), src.copyOfRange(0, 4), src.copyOfRange(12, 16)),
+            fp,
+        )
+
+        // TuneTimingBreakdown never hides negative skew as 0ms.
+        val skewed = TuneTimingBreakdown(requestStartMs = 1_000L, responseHeadersMs = 900L, firstPacketMs = 1_000L)
+        assertNull(skewed.headersLatencyMs)
+        assertEquals(0L, skewed.firstPacketLatencyMs)
+
+        // TuneTimingTracker gates by (slotId, openToken), never backfills, and requires confirmed video dims.
+        var clock = 100L
+        val tracker = TuneTimingTracker(clockNowMs = { clock })
+        tracker.start(slotId = 0, openToken = 1L)
+        clock = 150L
+        assertFalse(tracker.mark(0, openToken = 1L, TuneTimingStage.FIRST_DECODED_FRAME, hasConfirmedVideoDims = false))
+        assertTrue(tracker.mark(0, openToken = 1L, TuneTimingStage.FIRST_PACKET))
+        assertNull(tracker.snapshot(0)?.responseHeadersMs)
+        assertEquals(50L, tracker.snapshot(0)?.firstPacketLatencyMs)
+        // Stale token mark and clear are ignored.
+        tracker.start(slotId = 0, openToken = 2L)
+        clock = 200L
+        assertFalse(tracker.mark(0, openToken = 1L, TuneTimingStage.RESPONSE_HEADERS))
+        tracker.clear(slotId = 0, openToken = 1L)
+        assertEquals(150L, tracker.snapshot(0)?.requestStartMs)
+        assertTrue(tracker.mark(0, openToken = 2L, TuneTimingStage.FIRST_DECODED_FRAME, hasConfirmedVideoDims = true))
+        assertEquals(50L, tracker.snapshot(0)?.firstDecodedLatencyMs)
+        tracker.clear(slotId = 0, openToken = 2L)
+        assertNull(tracker.snapshot(0))
+    }
+
     private data class FakeFile(
         val providerFileId: String = "",
         val relativePath: String,
@@ -402,6 +605,7 @@ class LocalMediaLibraryRegressionTest {
     ) : LocalMediaPlatformFs {
         private val mounts = LinkedHashMap<String, MountedVol>()
         val enumerateCalls = AtomicInteger(0)
+        var failEnumerate: Boolean = false
 
         fun mountDirectory(
             accessRef: String,
@@ -448,6 +652,7 @@ class LocalMediaLibraryRegressionTest {
             onBatch: suspend (List<LocalMediaFsEntry>) -> Unit,
         ) {
             enumerateCalls.incrementAndGet()
+            if (failEnumerate) throw IllegalStateException("Injected enumeration failure")
             val m = mounts[platformAccessRef] ?: return
             if (m.entries.isNotEmpty()) {
                 onBatch(m.entries.map { it.toEntry() })

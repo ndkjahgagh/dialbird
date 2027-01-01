@@ -82,6 +82,30 @@ import org.junit.Test
 @OptIn(ExperimentalTestApi::class)
 class MultiViewScreenRemediationTest {
     @Test
+    fun companionHandoffWaitsForFirstMatchButFallsBackWhenRefreshIsEmpty() = runBlocking {
+        val delayed = kotlinx.coroutines.flow.flow {
+            emit(false)
+            kotlinx.coroutines.delay(30)
+            emit(true)
+        }
+        assertTrue(awaitCompanionGame(delayed, 1_000))
+        assertFalse(awaitCompanionGame(MutableStateFlow(false), 30))
+    }
+
+    @Test
+    fun tileFilterMatchesTranslatedAndProviderBucketsAndTracksLocaleChanges() {
+        val channels = listOf(
+            testChannel("sports", "One").copy(bucket = "US Sports"),
+            testChannel("raw", "Two").copy(bucket = "Community"),
+        )
+        val labels = com.dialbird.app.i18n.DialbirdStringMappers.BucketLabel.entries.map { it.name }
+        val translated = labels.map { if (it == "SPORTS") "Deportes" else it }
+        assertEquals(listOf(channels.first()), filterMultiViewOptions(channels, "deportes", translated))
+        assertTrue(filterMultiViewOptions(channels, "deportes", labels).isEmpty())
+        assertEquals(listOf(channels.last()), filterMultiViewOptions(channels, "community", labels))
+    }
+
+    @Test
     fun failedPhoneInsetOpensFullSizeRetryAndSwapOutsideTile() = runComposeUiTest {
         val channel = testChannel("inset", "Inset")
         val engine = TestPlaybackEngine()
@@ -239,7 +263,7 @@ class MultiViewScreenRemediationTest {
             ProvideAppResourceLocale(java.util.Locale.ENGLISH) {
                 DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = java.util.Locale.ENGLISH) {
                     CompositionLocalProvider(LocalIsTvDevice provides true) {
-                        LiveMatchPickerDialog(0, games, onSelectGame = { error("Unexpected game selection") }, onDismiss = { closed = true })
+                        LiveMatchPickerDialog(0, games, onSelectGame = { _, _ -> error("Unexpected game selection") }, onDismiss = { closed = true })
                     }
                 }
             }

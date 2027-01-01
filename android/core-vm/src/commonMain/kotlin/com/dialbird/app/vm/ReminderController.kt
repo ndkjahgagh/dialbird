@@ -163,8 +163,9 @@ class ReminderController(
                             // D06: Confirm the stored row has not been fired or rescheduled to a different
                             // triggerEpochSec before raising the in-app banner.
                             val stored = withContext(ioDispatcher) { store.getById(due.reminderId) }
-                            val staleInStore = stored != null &&
-                                (stored.fired || stored.triggerEpochSec != due.triggerEpochSec)
+                            val staleInStore = stored == null ||
+                                stored.fired ||
+                                stored.triggerEpochSec != due.triggerEpochSec
                             val latestUi = ui.value
                             if (!staleInStore &&
                                 latestUi.activeProfile == state.activeProfile &&
@@ -228,6 +229,10 @@ class ReminderController(
         // and OS receiver both perform the programme check on their IO dispatchers.
         if (ReminderProgrammePolicy.needsRating(reminder, st.effectiveParentRules)) return false
         if (st.activeReminderBanner?.reminder?.reminderId == reminder.reminderId) return true
+        val matchingActive = st.reminders.firstOrNull { it.reminderId == reminder.reminderId }
+        if (matchingActive != null && (matchingActive.fired || matchingActive.triggerEpochSec != reminder.triggerEpochSec)) {
+            return false
+        }
         if (reminder.fired || !host.allowsChannelId(reminder.channelId)) return false
         val restricted = st.effectiveParentRules.restricted || !st.activeProfile.allowedGroupsJson.isNullOrBlank() ||
             !st.activeProfile.countryFilterJson.isNullOrBlank()
@@ -483,21 +488,22 @@ class ReminderController(
     }
 
     private suspend fun allowsDelivery(reminder: ReminderEntity): Boolean {
-        while (true) {
+        repeat(MAX_DELIVERY_POLICY_RETRIES) {
             currentCoroutineContext().ensureActive()
             if (reminder.fired || !hasActiveFollow(reminder) || !visibleChannel(reminder)) return false
             val st = ui.value
-            if (st.isProfileSelectionRequired) return false
+            if (st.isProfileSelectionRequired || !st.enabledModules.iptvLive) return false
             val profile = st.activeProfile
             val alarmParentRules = alarms.parentRules()
             val baseParent = if (alarmParentRules.enabled) alarmParentRules else st.parent
             val externalRules = ParentalGate.forExternalLauncher(
                 ParentalGate.effectiveRules(baseParent, profile),
             )
+            val channelPref = st.channelPrefs[reminder.channelId]
             val channel = host.enabledChannel(reminder.channelId) ?: store.channelById(reminder.channelId)
             if (channel?.visibility == "hidden") return false
             val customGroup = if (channel != null) {
-                st.channelPrefs[reminder.channelId]?.customGroup ?: store.customGroupFor(reminder.channelId)
+                channelPref?.customGroup ?: store.customGroupFor(reminder.channelId)
             } else {
                 null
             }
@@ -513,10 +519,25 @@ class ReminderController(
             ) {
                 return false
             }
-            if (ui.value.activeProfile == profile) return true
-            // Active profile changed mid-evaluation: re-evaluate against the new profile
-            // rather than falsely classifying a permitted reminder as denied.
+            val latest = ui.value
+            val latestAlarmParent = alarms.parentRules()
+            val latestBaseParent = if (latestAlarmParent.enabled) latestAlarmParent else latest.parent
+            val latestExternalRules = ParentalGate.forExternalLauncher(
+                ParentalGate.effectiveRules(latestBaseParent, latest.activeProfile),
+            )
+            if (!latest.isProfileSelectionRequired &&
+                latest.enabledModules.iptvLive &&
+                latest.activeProfile == profile &&
+                latestExternalRules == externalRules &&
+                latest.channelPrefs[reminder.channelId] == channelPref &&
+                visibleChannel(reminder)
+            ) {
+                return true
+            }
+            // Policy/profile changed mid-evaluation: retry up to MAX_DELIVERY_POLICY_RETRIES times
+            // and fail closed if state continues churning.
         }
+        return false
     }
 
     private fun withdrawDelivery(reminderId: String) {
@@ -642,5 +663,9 @@ class ReminderController(
         alarms.registerForegroundEntityHandler(null)
         alarms.registerForegroundHandler(null)
         alarms.activeBannerReminderId = null
+    }
+
+    private companion object {
+        const val MAX_DELIVERY_POLICY_RETRIES = 3
     }
 }

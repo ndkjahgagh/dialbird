@@ -313,6 +313,42 @@ class OnDemandAndPlexRemediationTest {
     )
 
     @Test
+    fun catchupChannelMapIgnoresByteProgressAndTracksIdentityChanges() = runComposeUiTest {
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val row = com.dialbird.app.data.db.ChannelEntity("target", "src", "local", title = "Target")
+        val channels = object : AbstractList<com.dialbird.app.data.db.ChannelEntity>() {
+            override val size = 20_000
+            override fun get(index: Int): com.dialbird.app.data.db.ChannelEntity {
+                reads.incrementAndGet()
+                return row
+            }
+        }
+        val catchup = sampleDownload("catchup", VodDownloadEntity.STATUS_DOWNLOADING).copy(
+            sourceId = "src",
+            itemKind = com.dialbird.app.vod.VodDownloadManager.CATCHUP,
+            itemId = """{"channelId":"missing"}""",
+        )
+        val other = sampleDownload("movie", VodDownloadEntity.STATUS_DOWNLOADING)
+        var downloads by mutableStateOf(listOf(catchup, other))
+        val resolved = java.util.concurrent.atomic.AtomicReference<Set<String>?>(null)
+        setContent {
+            val matches = rememberCatchupDownloadChannels(downloads, channels)
+            androidx.compose.runtime.SideEffect { resolved.set(matches?.keys) }
+        }
+        waitUntil(timeoutMillis = 5_000L) { resolved.get() != null }
+        assertTrue(resolved.get()!!.isEmpty())
+        repeat(10) { n ->
+            runOnIdle { downloads = listOf(catchup, other.copy(bytesDownloaded = n.toLong())) }
+        }
+        runOnIdle {
+            assertEquals(20_000, reads.get())
+            downloads = listOf(catchup.copy(itemId = """{"channelId":"target"}"""))
+        }
+        waitUntil(timeoutMillis = 5_000L) { resolved.get() == setOf("target") }
+        assertEquals(20_001, reads.get())
+    }
+
+    @Test
     fun hiddenEpisodeNeverSelectsItsOwnStillBackdropOrTaglessOriginal() {
         val server = "https://jellyfin.example"
         val episode = JellyfinItem(

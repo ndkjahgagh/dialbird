@@ -611,7 +611,7 @@ object XmltvStreamParser {
                     curTargetTvgIds = targets.orEmpty()
                     curPendingChannelId = pendingChannelId
                     curStartSec = startEff
-                    curStopSec = if (attrStop.isNullOrBlank()) startEff else stopEff
+                    curStopSec = if (!hasValidExplicitStop) startEff else stopEff
                     curIsEndTimeInferred = !hasValidExplicitStop
                     curTitle.setLength(0)
                     curSubTitle.setLength(0)

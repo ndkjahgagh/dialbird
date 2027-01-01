@@ -351,8 +351,10 @@ fun DialbirdRootApp(
                             sectionRequesters.getValue(NavSection.HOME).requestFocusSafely()
                         }
                         effectiveSection != rootSection -> {
-                            pendingRootRailFocus = true
-                            viewModel.selectSection(rootSection)
+                            if (effectiveSection != NavSection.MULTI_VIEW || !viewModel.playback.returnFromLiveMultiView()) {
+                                pendingRootRailFocus = true
+                                viewModel.selectSection(rootSection)
+                            }
                         }
                     }
                 }
@@ -592,6 +594,9 @@ fun DialbirdRootApp(
             onDismiss = viewModel::dismissToast,
             modifier = Modifier.align(Alignment.BottomCenter),
         )
+        if (state.activeSection != NavSection.SETTINGS || onVideo) {
+            SessionPerformanceOverlay(state.allEnabledChannels.size, Modifier.align(Alignment.TopStart))
+        }
     }
     }
 }

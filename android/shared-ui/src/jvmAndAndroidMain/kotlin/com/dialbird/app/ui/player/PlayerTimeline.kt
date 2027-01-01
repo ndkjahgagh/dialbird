@@ -201,20 +201,20 @@ internal class CoalescedSeekController {
         } else {
             nextAccumulated
         }
-        if (isRelativeOnly && !isLiveTimeshift) {
-            // U03: While casting, never compute an absolute target from a stale local player clock.
+        if (isRelativeOnly || isLiveTimeshift) {
+            // U03 / T04: Relative-only Cast and live timeshift bursts must never drift pendingTargetMs.
             pendingTargetMs = null
             return accumulatedDeltaMs
         }
         val base = pendingTargetMs ?: currentPosMs.coerceAtLeast(0L)
         val rawNext = base + deltaMs
-        val clamped = if (!isLiveTimeshift && durationMs > 0L) {
+        val clamped = if (durationMs > 0L) {
             rawNext.coerceIn(0L, durationMs)
         } else {
             rawNext.coerceAtLeast(0L)
         }
         pendingTargetMs = clamped
-        return if (isLiveTimeshift) accumulatedDeltaMs else clamped
+        return clamped
     }
 
     fun consumeCommitTarget(): Long? {
@@ -487,7 +487,9 @@ internal fun PlayerTimelineSection(
         val maxWindowMs = liveWindow.windowMs
         val baseBehindMs = liveWindow.behindLiveMs
         var scrubFraction by remember(activeChannelId, liveTimeshiftSec) { mutableStateOf<Float?>(null) }
+        var dragWindowMs by remember(activeChannelId, liveTimeshiftSec) { mutableStateOf<Long?>(null) }
         var pendingBehindMs by remember(activeChannelId, liveTimeshiftSec) { mutableStateOf<Long?>(null) }
+        val activeWindowMs = (dragWindowMs ?: maxWindowMs).coerceAtLeast(1L)
         val reachedTarget = pendingBehindMs?.let { abs(baseBehindMs - it) <= 1_500L } == true
         LaunchedEffect(pendingBehindMs, reachedTarget, coalescedSeekTargetMs != null) {
             if (pendingBehindMs == null) return@LaunchedEffect
@@ -498,20 +500,20 @@ internal fun PlayerTimelineSection(
             if (!reachedTarget) delay(1_500L)
             pendingBehindMs = null
         }
-        val liveBehindMs = scrubFraction?.let { -liveSeekDeltaMs(0L, maxWindowMs, it) }
+        val liveBehindMs = scrubFraction?.let { -liveSeekDeltaMs(0L, activeWindowMs, it) }
             ?: if (coalescedSeekTargetMs != null) {
                 previewBehindLiveMs(baseBehindMs, maxWindowMs, coalescedSeekTargetMs)
             } else {
                 pendingBehindMs?.coerceIn(0L, maxWindowMs) ?: baseBehindMs.coerceIn(0L, maxWindowMs)
             }
-        val liveEdgeFraction = (1f - liveBehindMs.toFloat() / maxWindowMs.toFloat()).coerceIn(0f, 1f)
-        val commitFraction: (Float) -> Unit = { target ->
-            val delta = liveSeekDeltaMs(baseBehindMs, maxWindowMs, target)
+        val liveEdgeFraction = (1f - liveBehindMs.toFloat() / activeWindowMs.toFloat()).coerceIn(0f, 1f)
+        val commitFraction: (Float, Long) -> Unit = { target, windowForCommit ->
+            val delta = liveSeekDeltaMs(baseBehindMs, windowForCommit.coerceAtLeast(1L), target)
             if (delta != 0L) onSeekRelative(delta, "")
             onInteraction()
         }
         val timelineA11y = stringResource(Res.string.a11y_playback_timeline_slider)
-        val windowLabel = LocaleFormatters.formatBehindLive(maxWindowMs, isRtl)
+        val windowLabel = LocaleFormatters.formatBehindLive(activeWindowMs, isRtl)
         val edgeLabel = if (liveBehindMs >= 4_000L) {
             LocaleFormatters.formatBehindLive(liveBehindMs, isRtl)
         } else {
@@ -536,22 +538,25 @@ internal fun PlayerTimelineSection(
                         },
                         onSeekKeyUp = { onCoalescedSeekFlush?.invoke() },
                         onFocusLost = { onCoalescedSeekFlush?.invoke() },
-                        onSetFraction = commitFraction,
+                        onSetFraction = { target -> commitFraction(target, maxWindowMs) },
                         onInteraction = onInteraction,
                     )
                 } else {
                     PlayerTouchSlider(
                         value = scrubFraction ?: liveEdgeFraction,
                         onValueChange = { next ->
+                            if (dragWindowMs == null) dragWindowMs = maxWindowMs
                             pendingBehindMs = null
                             scrubFraction = next.coerceIn(0f, 1f)
                             onInteraction()
                         },
                         onValueChangeFinished = {
                             val target = scrubFraction ?: return@PlayerTouchSlider
-                            pendingBehindMs = (-liveSeekDeltaMs(0L, maxWindowMs, target)).coerceIn(0L, maxWindowMs)
+                            val committedWindowMs = (dragWindowMs ?: maxWindowMs).coerceAtLeast(1L)
+                            pendingBehindMs = (-liveSeekDeltaMs(0L, committedWindowMs, target)).coerceIn(0L, committedWindowMs)
                             scrubFraction = null
-                            commitFraction(target)
+                            dragWindowMs = null
+                            commitFraction(target, committedWindowMs)
                         },
                         timelineA11y = timelineA11y,
                     )

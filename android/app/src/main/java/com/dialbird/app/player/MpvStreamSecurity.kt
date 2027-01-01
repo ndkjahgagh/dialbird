@@ -214,8 +214,9 @@ internal object MpvStreamSecurity {
         val rawQuery = if (queryIdx >= 0) beforeFrag.substring(queryIdx + 1) else null
         val slashIdx = authorityAndPath.indexOf('/')
         if (slashIdx <= 0) return null
-        val authority = authorityAndPath.substring(0, slashIdx).trim()
-        if (authority.isEmpty() || '@' in authority || SharedMpvStreamSecurity.hasControlChars(authority)) return null
+        val rawAuthority = authorityAndPath.substring(0, slashIdx)
+        if (rawAuthority.isEmpty() || rawAuthority.any { it.isWhitespace() || it == '@' } || SharedMpvStreamSecurity.hasControlChars(rawAuthority)) return null
+        val authority = rawAuthority
         val rawPath = authorityAndPath.substring(slashIdx + 1)
         if (rawPath.isEmpty()) return null
         val rawSegments = rawPath.split('/')
@@ -225,6 +226,11 @@ internal object MpvStreamSecurity {
             val decoded = decodePercentEncodedUtf8(rawSeg) ?: return null
             if (decoded.isEmpty() || SharedMpvStreamSecurity.hasControlChars(decoded)) return null
             if (decoded.split('/', '\\').any { part -> part == ".." }) return null
+            if ('%' in decoded) {
+                val decodedTwice = decodePercentEncodedUtf8(decoded) ?: return null
+                if (decodedTwice.isEmpty() || SharedMpvStreamSecurity.hasControlChars(decodedTwice)) return null
+                if (decodedTwice.split('/', '\\').any { part -> part == ".." }) return null
+            }
             decodedSegments.add(decoded)
         }
         return ParsedContentUriStructure(
@@ -266,7 +272,8 @@ internal object MpvStreamSecurity {
                     target.rawFragment == null
                 if (!matchesTreeChild) continue
                 val childDocId = target.segments[3]
-                if (':' in treeDocId && ':' in childDocId) {
+                if (':' in treeDocId) {
+                    if (':' !in childDocId) continue
                     val treeVol = treeDocId.substringBefore(':')
                     val childVol = childDocId.substringBefore(':')
                     if (treeVol != childVol) continue

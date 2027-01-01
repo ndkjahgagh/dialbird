@@ -103,6 +103,8 @@ internal data class MiniGuideBaseChannels(
     val allChannels: List<ChannelEntity> = emptyList(),
     val favorites: List<ChannelEntity> = emptyList(),
     val activeBucket: String? = null,
+    val activeIndex: Int = 0,
+    val favoriteIndex: Int = 0,
     val isReady: Boolean = false,
 )
 
@@ -132,6 +134,7 @@ internal fun computeMiniGuideUnfilteredBaseOrNull(
     if (!showUnhealthyFeeds && unhealthyChannelIds.isNotEmpty()) return null
     if (visibleChannels.isEmpty()) return MiniGuideBaseChannels(isReady = true)
     if (positions.size != visibleChannels.size) return null
+    var favoriteIndex = 0
     val favorites = if (favoriteIds.isEmpty()) {
         emptyList()
     } else {
@@ -141,12 +144,17 @@ internal fun computeMiniGuideUnfilteredBaseOrNull(
             if (idx in visibleChannels.indices) matched.add(idx to visibleChannels[idx])
         }
         if (matched.size > 1) matched.sortBy { it.first }
-        matched.map { it.second }
+        matched.mapIndexed { i, (_, ch) ->
+            if (ch.channelId == activeChannelId) favoriteIndex = i
+            ch
+        }
     }
     val activeBucket = positions[activeChannelId]?.takeIf { it in visibleChannels.indices }?.let { visibleChannels[it].bucket }
     return MiniGuideBaseChannels(
         allChannels = visibleChannels,
         favorites = favorites,
+        activeIndex = positions[activeChannelId] ?: 0,
+        favoriteIndex = favoriteIndex,
         activeBucket = activeBucket,
         isReady = true,
     )
@@ -166,16 +174,22 @@ internal fun computeMiniGuideBaseChannels(
     }
     val favorites = ArrayList<ChannelEntity>()
     var activeBucket: String? = null
-    for (ch in navChannels) {
+    var activeIndex = 0
+    var favoriteIndex = 0
+    for ((idx, ch) in navChannels.withIndex()) {
         if (ch.channelId in favoriteIds) {
+            if (ch.channelId == activeChannelId) favoriteIndex = favorites.size
             favorites.add(ch)
         }
         if (activeBucket == null && ch.channelId == activeChannelId) {
+            activeIndex = idx
             activeBucket = ch.bucket
         }
     }
     return MiniGuideBaseChannels(
         allChannels = navChannels,
+        activeIndex = activeIndex,
+        favoriteIndex = favoriteIndex,
         favorites = favorites,
         activeBucket = activeBucket,
         isReady = true,
@@ -299,32 +313,14 @@ internal fun PlayerMiniGuide(
         baseChannels.activeBucket.takeUnless { useSideDrawer }
     }
 
-    val fastFilteredState = remember(baseChannels, favoritesOnly, effectiveSelectedGroup, activeChannelId, visiblePositions) {
-        if (!baseChannels.isReady) {
-            null
-        } else if (favoritesOnly) {
-            val activeIdx = baseChannels.favorites.indexOfFirst { it.channelId == activeChannelId }.coerceAtLeast(0)
-            MiniGuideFilteredState(
-                groupChannels = baseChannels.favorites,
-                activeIdx = activeIdx,
-                isReady = true,
-                filterKey = true to effectiveSelectedGroup,
-            )
-        } else if (effectiveSelectedGroup == null) {
-            val activeIdx = if (baseChannels.allChannels === visibleChannels) {
-                visiblePositions[activeChannelId] ?: 0
-            } else {
-                baseChannels.allChannels.indexOfFirst { it.channelId == activeChannelId }.coerceAtLeast(0)
-            }
-            MiniGuideFilteredState(
-                groupChannels = baseChannels.allChannels,
-                activeIdx = activeIdx,
-                isReady = true,
-                filterKey = false to null,
-            )
-        } else {
-            null
-        }
+    val fastFilteredState = remember(baseChannels, favoritesOnly, effectiveSelectedGroup) {
+        if (!baseChannels.isReady || (!favoritesOnly && effectiveSelectedGroup != null)) null
+        else MiniGuideFilteredState(
+            groupChannels = if (favoritesOnly) baseChannels.favorites else baseChannels.allChannels,
+            activeIdx = if (favoritesOnly) baseChannels.favoriteIndex else baseChannels.activeIndex,
+            isReady = true,
+            filterKey = favoritesOnly to effectiveSelectedGroup,
+        )
     }
     val asyncFilteredState by produceState(
         initialValue = fastFilteredState ?: MiniGuideFilteredState(isReady = false),

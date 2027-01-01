@@ -38,6 +38,7 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.CastUiDelegate
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
+import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.TabularTextStyle
@@ -49,6 +50,8 @@ import com.dialbird.shared.ui.generated.resources.player_stats_copied_toast
 import com.dialbird.shared.ui.generated.resources.player_unlock_controls
 import com.dialbird.shared.ui.generated.resources.player_waiting_previous_tuner
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 import java.util.TimeZone
@@ -511,6 +514,11 @@ internal fun BoxScope.PlayerControlsHost(
             )
         },
     ) {
+        val unavailableSubtitleNote by remember(viewModel) {
+            viewModel.playbackDiagnosticsFlow
+                .map { it.routeSummary?.unavailableSubtitleNote.orEmpty() }
+                .distinctUntilChanged()
+        }.collectAsStateMultiplatform(initial = "")
         PlayerBottomOsdBar(
             viewModel = viewModel,
             state = state,
@@ -543,6 +551,7 @@ internal fun BoxScope.PlayerControlsHost(
             osdChaptersFocus = focusRequesters.osdChapters,
             onBumpOsdTimer = uiState::bumpOsdTimer,
             onRememberFocusTarget = { flags.lastOsdFocusTarget = it },
+            unavailableSubtitleNote = unavailableSubtitleNote,
             modifier = Modifier.alpha(if (uiState.dimIdleOverlays) 0.45f else 1f),
             moreControlsExpanded = uiState.moreControlsExpanded,
             onToggleMore = { uiState.moreControlsExpanded = !uiState.moreControlsExpanded },

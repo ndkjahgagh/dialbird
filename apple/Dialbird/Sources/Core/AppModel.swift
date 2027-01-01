@@ -112,6 +112,16 @@ final class AppModel {
     private(set) var uiState: MainUiState
     /// Non-tracked snapshot for views that subscribe exclusively to a domain slice (`A-PERF-1`).
     @ObservationIgnored private var _latestUiState: MainUiState
+    @ObservationIgnored private var cachedSideGuide: [ChannelEntity]?
+
+    func sideGuideChannels() -> [ChannelEntity] {
+        if let cachedSideGuide { return cachedSideGuide }
+        let channels = container.sideGuideChannels(
+            state: _latestUiState, activeChannelId: _latestUiState.singlePlayer.activeChannelId, limit: 250
+        )
+        cachedSideGuide = channels
+        return channels
+    }
     var currentState: MainUiState { _latestUiState }
     private(set) var downloadsByItem: [String: [VodDownloadEntity]] = [:]
     private(set) var appLanguageTag: String
@@ -272,7 +282,7 @@ final class AppModel {
     private var lastAppliedLanguageTag: String?
     private var lastPlexArtworkAuthSignature: String?
     private var lastTopShelfKey: TopShelfSnapshot?
-    private var lastTopShelfSportsSyncKey: String?
+    private var didPublishShelfSports = false
     private var lastJellyfinArtworkSignature: String?
     private var lastShelfChannels: AppleTopShelfChannels?
     @ObservationIgnored private var pendingVodDeepLink: PendingVodDeepLink?
@@ -304,10 +314,9 @@ final class AppModel {
         let syncBridge = AppleUserSyncBridge()
         self.userSyncBridge = syncBridge
         let localMedia = AppleLocalMediaPlatform()
-        localMedia.bookmarkManager.restorePersistedSecurityGrants()
         self.localMediaPlatform = localMedia
 
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.9.1"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.11.0"
         #if os(tvOS)
         let dbBaseDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -463,8 +472,12 @@ final class AppModel {
         engine.onSlot0PipEnded = { [weak self] pipOwnerToken in
             Task { @MainActor [weak self] in
                 guard let self, self.isAppBackgrounded else { return }
+                let resolvedToken = Self.resolvedPipEndedToken(
+                    captured: pipOwnerToken,
+                    isSinglePlayerOpen: self.currentState.singlePlayer.isSinglePlayerOpen
+                )
                 self.container.onPictureInPictureStoppedWhileBackgrounded(
-                    generation: pipOwnerToken.map { KotlinLong(value: $0) }
+                    generation: resolvedToken.map { KotlinLong(value: $0) }
                 )
             }
         }
@@ -476,6 +489,10 @@ final class AppModel {
             }
         }
 
+        Task { @MainActor [weak self] in
+            guard let self, let refs = try? await self.container.localMediaAccessRefs() else { return }
+            self.localMediaPlatform.bookmarkManager.restorePersistedSecurityGrants(ownedRefs: Set(refs))
+        }
         startObservers()
         startNetworkMonitor()
         Self.running = self
@@ -834,6 +851,14 @@ final class AppModel {
         )
     }
 
+    /// C-M19: When a PiP session captured no saved-recording owner token (`nil`) and single player is
+    /// no longer open, return sentinel `0` so Kotlin rejects the stale event instead of wildcarding an
+    /// active saved-recording PiP session.
+    static func resolvedPipEndedToken(captured: Int64?, isSinglePlayerOpen: Bool) -> Int64? {
+        if let captured { return captured }
+        return isSinglePlayerOpen ? nil : 0
+    }
+
     @discardableResult
     func beginSavedRecordingPipSession() -> Int64 {
         let token = container.beginSavedRecordingPipSession()
@@ -892,6 +917,21 @@ final class AppModel {
     }
 
     @discardableResult
+    func repairPersonalizationPerStore(
+        repairWatchlist: Bool,
+        keepWatchlistBase: Bool,
+        repairFollowed: Bool,
+        keepFollowedBase: Bool
+    ) -> PersonalizationHealthState {
+        container.repairPersonalizationPerStore(
+            repairWatchlist: repairWatchlist,
+            keepWatchlistBase: keepWatchlistBase,
+            repairFollowed: repairFollowed,
+            keepFollowedBase: keepFollowedBase
+        )
+    }
+
+    @discardableResult
     func refreshOutboxSyncStatus() async -> OutboxSyncStatus {
         (try? await container.refreshOutboxSyncStatus()) ?? currentState.outboxSyncStatus
     }
@@ -938,29 +978,54 @@ final class AppModel {
 
     // MARK: - Local Media Library (G01)
 
+    private(set) var localMediaOperationError: String?
+
+    /// Recheck durable ownership, even after cancellation. An import can commit before
+    /// the subsequent UI refresh throws, and another root can share an existing grant.
+    private func retireUnusedBookmarks(_ candidates: [String?]) async {
+        let refs = Set(candidates.compactMap { $0 })
+        guard !refs.isEmpty else { return }
+        await Task { @MainActor in
+            guard let owned = try? await container.localMediaAccessRefs() else { return }
+            localMediaPlatform.bookmarkManager.retireUnused(
+                refs, ownedRefs: owned, playing: currentState.singlePlayer.isSinglePlayerOpen
+            )
+        }.value
+    }
+
     @discardableResult
     func openLocalMediaSingleFile(url: URL) async -> Bool {
+        var pending: String?
+        localMediaOperationError = nil
         do {
             let registered = try localMediaPlatform.bookmarkManager.registerUserPickedURL(url, isDirectory: false)
+            pending = registered.platformAccessRef
             let res = try await container.openLocalMediaSingleFile(
                 platformAccessRef: registered.platformAccessRef,
                 displayName: registered.displayName
             )
-            return dialbirdUnwrapBool(res)
-        } catch {
-            return false
-        }
+            if dialbirdUnwrapBool(res) { return true }
+        } catch { localMediaOperationError = error.localizedDescription }
+        await retireUnusedBookmarks([pending])
+        return false
     }
 
     @discardableResult
     func addLocalMediaRoot(url: URL) async -> LocalMediaRootEntity? {
+        var pending: String?
+        localMediaOperationError = nil
         do {
             let registered = try localMediaPlatform.bookmarkManager.registerUserPickedURL(url, isDirectory: true)
-            return try await container.addLocalMediaRoot(
+            pending = registered.platformAccessRef
+            let root = try await container.addLocalMediaRoot(
                 platformAccessRef: registered.platformAccessRef,
                 displayName: registered.displayName
             )
+            if root.platformAccessRef != pending { await retireUnusedBookmarks([pending]) }
+            return root
         } catch {
+            localMediaOperationError = error.localizedDescription
+            await retireUnusedBookmarks([pending])
             return nil
         }
     }
@@ -975,24 +1040,34 @@ final class AppModel {
 
     @discardableResult
     func reconnectLocalMediaRoot(rootId: String, url: URL) async -> Bool {
+        let previous = currentState.localMedia.roots.first(where: { $0.rootId == rootId })?.platformAccessRef
+        var pending: String?
+        localMediaOperationError = nil
         do {
             let registered = try localMediaPlatform.bookmarkManager.registerUserPickedURL(url, isDirectory: true)
+            pending = registered.platformAccessRef
             let res = try await container.reconnectLocalMediaRoot(
                 rootId: rootId,
                 newPlatformAccessRef: registered.platformAccessRef,
                 newDisplayName: registered.displayName
             )
+            await retireUnusedBookmarks([previous, pending])
             return dialbirdUnwrapBool(res)
         } catch {
+            localMediaOperationError = error.localizedDescription
+            await retireUnusedBookmarks([previous, pending])
             return false
         }
     }
 
     func forgetLocalMediaRoot(rootId: String, clearProgress: Bool = false) async {
         let accessRef = currentState.localMedia.roots.first(where: { $0.rootId == rootId })?.platformAccessRef
-        try? await container.forgetLocalMediaRoot(rootId: rootId, clearProgress: clearProgress)
-        if let accessRef {
-            localMediaPlatform.bookmarkManager.forgetBookmark(ref: accessRef)
+        localMediaOperationError = nil
+        do {
+            try await container.forgetLocalMediaRoot(rootId: rootId, clearProgress: clearProgress)
+            await retireUnusedBookmarks([accessRef])
+        } catch {
+            localMediaOperationError = error.localizedDescription
         }
     }
 
@@ -1512,12 +1587,15 @@ final class AppModel {
         store.setThemeDarkStartMin(minuteOfDay: Int32(minuteOfDay))
     }
 
-    func syncTopShelfSports(games: [GameEventItem]) {
+    private func syncTopShelfSports() {
         #if os(tvOS)
         let st = _latestUiState
         let spoilerSafe = st.scoreAlertsSpoilerSafe
         let restricted = ParentalGate.shared.forExternalLauncher(rules: st.effectiveParentRules).restricted
-        let entries: [TopShelfSportsEntry] = games.prefix(8).map { g in
+        let refreshed = st.lastScoresRefreshEpochSec
+        let refreshedAt = refreshed.isFinite && refreshed > 0 && refreshed < Double(Int64.max) ? Int64(refreshed) : 0
+        let games = st.enabledModules.effectiveSports && !restricted ? st.games : []
+        let entries: [TopShelfSportsEntry] = games.lazy.filter { $0.isLive }.prefix(8).map { g in
             let detail: String
             if spoilerSafe {
                 detail = g.isLive ? loc("common_live") : (g.isCompleted ? loc("sports_status_final") : "")
@@ -1536,7 +1614,8 @@ final class AppModel {
         TopShelfSportsStore.sync(
             sportsEnabled: st.enabledModules.effectiveSports,
             parentalRestricted: restricted,
-            games: entries
+            games: entries,
+            now: refreshedAt
         )
         #endif
     }
@@ -1621,6 +1700,7 @@ final class AppModel {
                 guard !Task.isCancelled, let self else { break }
                 let previousState = self._latestUiState
                 let changes = AppleScreenChanges(previous: previousState, current: state)
+                if changes.sideGuide { self.cachedSideGuide = nil }
                 self._latestUiState = state
                 self.uiState = state
                 if changes.profilePicker { self.profilePickerRevision &+= 1 }
@@ -1644,26 +1724,39 @@ final class AppModel {
                 let nextShell = AppleShellSlice(state: state)
                 if nextShell != self.shellSlice { self.shellSlice = nextShell }
                 let previousCatalog = self.catalogSlice
-                let nextCatalog = AppleCatalogSlice(state: state)
-                if nextCatalog != self.catalogSlice { self.catalogSlice = nextCatalog }
+                let nextCatalog = changes.catalogProjection ? AppleCatalogSlice(state: state) : previousCatalog
+                if changes.catalogProjection && nextCatalog != previousCatalog { self.catalogSlice = nextCatalog }
                 let nextEpg = AppleEpgSlice(state: state)
                 if nextEpg != self.epgSlice { self.epgSlice = nextEpg }
                 let nextPlayer = ApplePlayerSlice(state: state)
                 if nextPlayer.captionStyle != self.playerSlice.captionStyle { self.playbackEngine.setCaptionStyle(nextPlayer.captionStyle) }
-                if nextPlayer != self.playerSlice { self.playerSlice = nextPlayer }
-                let nextSync = AppleSyncSlice(state: state)
-                if nextSync != self.syncSlice { self.syncSlice = nextSync }
-                let nextPlex = ApplePlexSlice(state: state)
-                if nextPlex.vodDownloads != self.plexSlice.vodDownloads {
-                    self.downloadsByItem = Dictionary(grouping: nextPlex.vodDownloads, by: \.itemId)
+                if previousState.singlePlayer.isSinglePlayerOpen && !state.singlePlayer.isSinglePlayerOpen {
+                    self.localMediaPlatform.bookmarkManager.releaseAllPlaybackLeases()
                 }
-                if nextPlex != self.plexSlice { self.plexSlice = nextPlex }
-                let nextJellyfin = AppleJellyfinSlice(state: state)
-                if nextJellyfin != self.jellyfinSlice { self.jellyfinSlice = nextJellyfin }
-                let nextSettings = AppleSettingsSlice(state: state)
-                if nextSettings != self.settingsSlice { self.settingsSlice = nextSettings }
-                let nextLocalMedia = AppleLocalMediaSlice(state: state)
-                if nextLocalMedia != self.localMediaSlice { self.localMediaSlice = nextLocalMedia }
+                if nextPlayer != self.playerSlice { self.playerSlice = nextPlayer }
+                if changes.syncProjection {
+                    let nextSync = AppleSyncSlice(state: state)
+                    if nextSync != self.syncSlice { self.syncSlice = nextSync }
+                }
+                if changes.plexProjection {
+                    let nextPlex = ApplePlexSlice(state: state)
+                    if nextPlex.vodDownloads != self.plexSlice.vodDownloads {
+                        self.downloadsByItem = Dictionary(grouping: nextPlex.vodDownloads, by: \.itemId)
+                    }
+                    if nextPlex != self.plexSlice { self.plexSlice = nextPlex }
+                }
+                if changes.jellyfinProjection {
+                    let nextJellyfin = AppleJellyfinSlice(state: state)
+                    if nextJellyfin != self.jellyfinSlice { self.jellyfinSlice = nextJellyfin }
+                }
+                if changes.settingsProjection {
+                    let nextSettings = AppleSettingsSlice(state: state)
+                    if nextSettings != self.settingsSlice { self.settingsSlice = nextSettings }
+                }
+                if changes.localMediaProjection {
+                    let nextLocalMedia = AppleLocalMediaSlice(state: state)
+                    if nextLocalMedia != self.localMediaSlice { self.localMediaSlice = nextLocalMedia }
+                }
                 let syncedOfflineCapGb = Int(state.offlineMaxStorageGb)
                 if self.offlineStorageCapGb != syncedOfflineCapGb {
                     self.offlineStorageCapGb = syncedOfflineCapGb
@@ -1723,19 +1816,19 @@ final class AppModel {
                 }
                 #if os(tvOS)
                 // P36: Top Shelf extension only exists on tvOS; skip snapshot building on iOS/iPadOS.
-                let shelfChanged = previousCatalog.catalogRevision != nextCatalog.catalogRevision ||
-                    previousCatalog.favoriteOrderIds != nextCatalog.favoriteOrderIds ||
-                    previousCatalog.hiddenUnhealthy != nextCatalog.hiddenUnhealthy ||
-                    previousCatalog.activeProfileId != nextCatalog.activeProfileId ||
-                    previousCatalog.enabledModules != nextCatalog.enabledModules ||
-                    previousCatalog.effectiveParentRules != nextCatalog.effectiveParentRules
-                if shelfChanged { self.lastShelfChannels = nil }
+                if changes.catalogProjection {
+                    let shelfChanged = previousCatalog.catalogRevision != nextCatalog.catalogRevision ||
+                        previousCatalog.favoriteOrderIds != nextCatalog.favoriteOrderIds ||
+                        previousCatalog.hiddenUnhealthy != nextCatalog.hiddenUnhealthy ||
+                        previousCatalog.activeProfileId != nextCatalog.activeProfileId ||
+                        previousCatalog.enabledModules != nextCatalog.enabledModules ||
+                        previousCatalog.effectiveParentRules != nextCatalog.effectiveParentRules
+                    if shelfChanged { self.lastShelfChannels = nil }
+                }
                 self.scheduleTopShelfSnapshotUpdate(from: state)
-                let sportsSyncKey = "\(state.enabledModules.effectiveSports)|\(state.effectiveParentRules.enabled)|\(state.effectiveParentRules.restricted)|\(state.scoreAlertsSpoilerSafe)|\(state.appLanguageTag)"
-                if changes.sports || sportsSyncKey != self.lastTopShelfSportsSyncKey {
-                    self.lastTopShelfSportsSyncKey = sportsSyncKey
-                    let liveGames = state.enabledModules.effectiveSports ? state.games.filter { $0.isLive } : []
-                    self.syncTopShelfSports(games: liveGames)
+                if !self.didPublishShelfSports || changes.shelfSports {
+                    self.didPublishShelfSports = true
+                    self.syncTopShelfSports()
                 }
                 #endif
             }

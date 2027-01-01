@@ -16,7 +16,6 @@ import com.dialbird.app.data.db.LocalMediaRootEntity
 import com.dialbird.app.data.db.LocalMediaTrackEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.UserProfileEntity
-import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.ingest.DispatcharrClient
 import com.dialbird.app.data.ingest.DispatcharrIngest
 import com.dialbird.app.data.mapping.SmartChannelMapper
@@ -24,13 +23,19 @@ import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.player.api.SlotLeaseState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.localmedia.LocalMediaFsEntry
+import com.dialbird.app.localmedia.LocalMediaPlatformFs
+import com.dialbird.app.localmedia.LocalMediaRepository
+import com.dialbird.app.localmedia.readLocalDirectory
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.vm.core.LocalMediaPlatform
 import com.dialbird.app.vm.core.NoOpLocalMediaPlatform
 import com.dialbird.app.windows.desktop.player.FakeLibMpvApi
+import com.dialbird.app.windows.desktop.player.LibMpvApi
 import com.dialbird.app.windows.desktop.player.LibMpvNative
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
+import com.sun.jna.Pointer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -59,6 +64,7 @@ import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -72,6 +78,70 @@ class DesktopLocalMediaAndLiveDispatcharrTest {
     fun tearDown() {
         LibMpvNative.apiForTest = null
         StreamUrlResolver.resetConfiguredSecretsForTest()
+    }
+
+    @Test
+    fun incompleteDirectoryTraversalNeverReconcilesMissingAssets() = runBlocking {
+        val folder = Files.createTempDirectory("dialbird-depth").toFile()
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val fs = DesktopLocalMediaPlatform(InMemoryPreferencesStore(), DesktopLocalMediaAccessRegistry()).platformFs
+            val repo = LocalMediaRepository(db, fs)
+            val movie = folder.resolve("Inside.mkv").apply { writeText("fixture") }
+            assertEquals(listOf(movie), readLocalDirectory(folder, remaining = 1))
+            assertTrue(runCatching { readLocalDirectory(folder, remaining = 0) }.exceptionOrNull() is IllegalStateException)
+            val rootId = repo.addLibraryRoot(folder.absolutePath, "Test").rootId
+            assertTrue(repo.scanRoot(rootId).completed)
+            check(movie.delete())
+            var deepest = folder
+            repeat(32) { deepest = deepest.resolve("d") }
+            check(deepest.mkdirs())
+            assertFalse(repo.scanRoot(rootId).completed)
+            val prior = db.localMediaDao().getAssetsForRoot(rootId).single()
+            assertNotEquals(LocalMediaAssetEntity.AVAILABILITY_MISSING, prior.availabilityStatus)
+        } finally {
+            db.close()
+            folder.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun losingTheFolderAfterProbeDoesNotMarkMediaMissing() = runBlocking {
+        val temp = Files.createTempDirectory("dialbird-scan-loss").toFile()
+        val folder = temp.resolve("library").apply { check(mkdir()) }
+        val offline = temp.resolve("offline")
+        folder.resolve("Inside.mkv").writeText("fixture")
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val real = DesktopLocalMediaPlatform(InMemoryPreferencesStore(), DesktopLocalMediaAccessRegistry()).platformFs
+            var detach = false
+            val fs = object : LocalMediaPlatformFs by real {
+                override suspend fun enumerateDirectoryBatches(
+                    platformAccessRef: String,
+                    batchSize: Int,
+                    onBatch: suspend (List<LocalMediaFsEntry>) -> Unit,
+                ) {
+                    if (detach) check(folder.renameTo(offline))
+                    try {
+                        real.enumerateDirectoryBatches(platformAccessRef, batchSize, onBatch)
+                    } finally {
+                        if (detach) check(offline.renameTo(folder))
+                    }
+                }
+            }
+            val repo = LocalMediaRepository(db, fs)
+            val rootId = repo.addLibraryRoot(folder.absolutePath, "Test").rootId
+            assertTrue(repo.scanRoot(rootId).completed)
+            val dao = db.localMediaDao()
+            assertEquals(LocalMediaAssetEntity.AVAILABILITY_AVAILABLE, dao.getAssetsForRoot(rootId).single().availabilityStatus)
+            detach = true
+            val result = repo.scanRoot(rootId)
+            assertNotEquals(LocalMediaAssetEntity.AVAILABILITY_MISSING, dao.getAssetsForRoot(rootId).single().availabilityStatus)
+            assertFalse(result.completed)
+        } finally {
+            db.close()
+            temp.deleteRecursively()
+        }
     }
 
     @Test
@@ -128,6 +198,54 @@ class DesktopLocalMediaAndLiveDispatcharrTest {
             assertTrue("Expected non-blank fingerprint for fileA", fpA.isNotBlank())
             assertTrue("Expected non-blank fingerprint for fileB", fpB.isNotBlank())
             assertNotEquals("Different tail bytes must yield distinct fingerprints", fpA, fpB)
+
+            // B-H11 & B-M20: probeRoot/inspectSingleFile must NOT widen transientSingleFiles; reject unsafe refs & ADS.
+            assertNull(DesktopLocalMediaPlatform.resolveLocalFile("http://example.invalid/stream.ts"))
+            assertNull(DesktopLocalMediaPlatform.resolveLocalFile("file:///tmp/movie.mkv?x=1"))
+            assertNull(DesktopLocalMediaPlatform.resolveLocalFile("file://evil-host/share/movie.mkv"))
+            assertNull(DesktopLocalMediaPlatform.resolveContainedTargetFile(tempDir.absolutePath, "sample-a.mkv:hidden"))
+            assertNull(DesktopLocalMediaPlatform.resolveContainedTargetFile(tempDir.absolutePath, "sample-a\u0000.mkv"))
+
+            assertEquals(
+                com.dialbird.app.localmedia.LocalPermissionStatus.GRANTED,
+                platform.platformFs.probeRoot(fileA.absolutePath, com.dialbird.app.localmedia.LocalRootScope.SINGLE_FILE).permissionStatus,
+            )
+            assertNotNull(platform.platformFs.inspectSingleFile(fileA.absolutePath))
+            assertFalse(
+                "probeRoot/inspectSingleFile must not authorize transient single files",
+                registry.isAuthorizedTransientSingleFile(fileA),
+            )
+
+            // B-H11: DB error fails closed instead of falling back to stale cached roots.
+            val staleRegistry = DesktopLocalMediaAccessRegistry().apply {
+                updateFromEntities(
+                    listOf(
+                        LocalMediaRootEntity(
+                            rootId = "lmr-dir-cached",
+                            deviceId = platform.platformFs.deviceId,
+                            scope = LocalMediaRootEntity.SCOPE_DIRECTORY,
+                            platformAccessRef = tempDir.absolutePath,
+                            displayName = "Temp",
+                            permissionStatus = LocalMediaRootEntity.STATUS_GRANTED,
+                        ),
+                    ),
+                )
+            }
+            val failingDbPlatform = DesktopLocalMediaPlatform(
+                prefs = prefs,
+                accessRegistry = staleRegistry,
+                dbProvider = { throw IllegalStateException("DB unavailable") },
+            )
+            val assetA = LocalMediaAssetEntity(
+                assetId = "lma-a",
+                rootId = "lmr-dir-cached",
+                relativePath = fileA.name,
+                fileName = fileA.name,
+            )
+            assertNull(
+                "resolvePlayableUri must fail closed when DB verification throws",
+                failingDbPlatform.platformFs.resolvePlayableUri(tempDir.absolutePath, assetA),
+            )
         } finally {
             tempDir.deleteRecursively()
         }
@@ -173,7 +291,23 @@ class DesktopLocalMediaAndLiveDispatcharrTest {
             // ---------- Session 1: Signed-out Open-Once, Add-Folder, Playback, and Confirmed Progress ----------
             run {
                 val mpv1 = FakeLibMpvApi()
-                LibMpvNative.apiForTest = mpv1
+                val dimsReady = AtomicBoolean(false)
+                val mpv1Api = object : LibMpvApi by mpv1 {
+                    override fun mpv_get_property(ctx: Pointer, name: String, format: Int, data: Pointer): Int {
+                        if (dimsReady.get() && format == LibMpvNative.MPV_FORMAT_INT64) {
+                            if (name == "width") {
+                                data.setLong(0, 1920L)
+                                return 0
+                            }
+                            if (name == "height") {
+                                data.setLong(0, 1080L)
+                                return 0
+                            }
+                        }
+                        return mpv1.mpv_get_property(ctx, name, format, data)
+                    }
+                }
+                LibMpvNative.apiForTest = mpv1Api
                 val db1 = DialbirdDatabase.buildJvmDatabase(dbFile)
                 val scope1 = CoroutineScope(SupervisorJob() + main)
                 val registry1 = DesktopLocalMediaAccessRegistry()
@@ -188,7 +322,6 @@ class DesktopLocalMediaAndLiveDispatcharrTest {
                     useCustomGlRender = false,
                     audioEndpointMonitor = null,
                     extraAllowedLocalRootsProvider = registry1::allowedLocalRoots,
-                    desktopOsProvider = { DesktopOs.LINUX },
                 )
                 val leases1 = DesktopViewerCapacityLeases(StreamCapacity(), main)
                 val engine1 = DesktopPlaybackEngine(rawEngine1, leases1)
@@ -236,13 +369,27 @@ class DesktopLocalMediaAndLiveDispatcharrTest {
                     assertTrue("requestStartMs must be recorded", initialTiming!!.requestStartMs > 0L)
                     mpv1.deliver(LibMpvNative.MPV_EVENT_START_FILE)
                     mpv1.deliver(LibMpvNative.MPV_EVENT_FILE_LOADED)
+                    val loadedTiming = slot0.tuneTimingBreakdown()
+                    assertNotNull(loadedTiming)
+                    assertNotNull("MPV_EVENT_FILE_LOADED should record responseHeadersMs", loadedTiming!!.responseHeadersMs)
+                    assertNotNull("MPV_EVENT_FILE_LOADED should record firstPacketMs", loadedTiming.firstPacketMs)
+                    assertNull("Without confirmed video dims, firstKeyframeMs must stay null", loadedTiming.firstKeyframeMs)
+                    assertNull("Without confirmed video dims, firstDecodedFrameMs must stay null", loadedTiming.firstDecodedFrameMs)
+
                     mpv1.deliver(LibMpvNative.MPV_EVENT_PLAYBACK_RESTART)
-                    val progressedTiming = slot0.tuneTimingBreakdown()
-                    assertNotNull(progressedTiming)
-                    assertNotNull("MPV_EVENT_FILE_LOADED should record responseHeadersMs", progressedTiming!!.responseHeadersMs)
-                    assertNotNull("MPV_EVENT_FILE_LOADED should record firstPacketMs", progressedTiming.firstPacketMs)
-                    assertNotNull("MPV_EVENT_PLAYBACK_RESTART should record firstKeyframeMs", progressedTiming.firstKeyframeMs)
-                    assertNotNull("MPV_EVENT_PLAYBACK_RESTART should record firstDecodedFrameMs", progressedTiming.firstDecodedFrameMs)
+                    val restartNoDims = slot0.tuneTimingBreakdown()!!
+                    assertNull("PLAYBACK_RESTART without confirmed video dims must not fabricate firstKeyframeMs", restartNoDims.firstKeyframeMs)
+                    assertNull("PLAYBACK_RESTART without confirmed video dims must not fabricate firstDecodedFrameMs", restartNoDims.firstDecodedFrameMs)
+
+                    dimsReady.set(true)
+                    mpv1.deliver(LibMpvNative.MPV_EVENT_VIDEO_RECONFIG)
+                    val progressedTiming = slot0.tuneTimingBreakdown()!!
+                    assertNotNull("Confirmed video dims should record firstKeyframeMs", progressedTiming.firstKeyframeMs)
+                    assertNotNull("Confirmed video dims should record firstDecodedFrameMs", progressedTiming.firstDecodedFrameMs)
+                    assertTrue(progressedTiming.requestStartMs <= progressedTiming.responseHeadersMs!!)
+                    assertTrue(progressedTiming.responseHeadersMs!! <= progressedTiming.firstPacketMs!!)
+                    assertTrue(progressedTiming.firstPacketMs!! <= progressedTiming.firstKeyframeMs!!)
+                    assertTrue(progressedTiming.firstKeyframeMs!! <= progressedTiming.firstDecodedFrameMs!!)
 
                     // 2. Add library folder root: discovers movie + sidecar subtitle with durable volumeId.
                     val addedRoot = store1.addLocalMediaRoot(
@@ -309,7 +456,6 @@ class DesktopLocalMediaAndLiveDispatcharrTest {
                     useCustomGlRender = false,
                     audioEndpointMonitor = null,
                     extraAllowedLocalRootsProvider = registry2::allowedLocalRoots,
-                    desktopOsProvider = { DesktopOs.LINUX },
                 )
                 val leases2 = DesktopViewerCapacityLeases(StreamCapacity(), main)
                 val engine2 = DesktopPlaybackEngine(rawEngine2, leases2)
@@ -457,7 +603,6 @@ class DesktopLocalMediaAndLiveDispatcharrTest {
             paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories(),
             useCustomGlRender = false,
             audioEndpointMonitor = null,
-            desktopOsProvider = { DesktopOs.LINUX },
         )
         val desktopEngine = DesktopPlaybackEngine(rawEngine, leases)
         try {
@@ -606,10 +751,20 @@ class DesktopLocalMediaAndLiveDispatcharrTest {
                 assertNotNull("Expected rendered surface frame on channel ${channel.channelNumber}", renderedFrame)
                 assertNotNull("Expected TuneTimingBreakdown on channel ${channel.channelNumber}", timing)
                 assertTrue("Expected positive requestStartMs", timing!!.requestStartMs > 0L)
+                assertNotNull("Expected responseHeadersMs to be recorded", timing.responseHeadersMs)
+                assertNotNull("Expected firstPacketMs to be recorded", timing.firstPacketMs)
+                assertNotNull("Expected firstKeyframeMs to be recorded", timing.firstKeyframeMs)
+                assertNotNull("Expected firstDecodedFrameMs to be recorded", timing.firstDecodedFrameMs)
                 assertNotNull("Expected firstRenderedFrameMs to be recorded", timing.firstRenderedFrameMs)
+                assertTrue(timing.requestStartMs <= timing.responseHeadersMs!!)
+                assertTrue(timing.responseHeadersMs!! <= timing.firstPacketMs!!)
+                assertTrue(timing.firstPacketMs!! <= timing.firstKeyframeMs!!)
+                assertTrue(timing.firstKeyframeMs!! <= timing.firstDecodedFrameMs!!)
+                assertTrue(timing.firstDecodedFrameMs!! <= timing.firstRenderedFrameMs!!)
             }
 
             slot.stop()
+            assertNull("TuneTimingBreakdown must clear after stop()", slot.tuneTimingBreakdown())
             engine.releaseSlot(0)
             assertNull("Surface frame should clear after stop + releaseSlot", surface.value)
         } finally {

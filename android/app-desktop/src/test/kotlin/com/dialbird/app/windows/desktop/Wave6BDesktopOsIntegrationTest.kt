@@ -44,6 +44,32 @@ import java.util.concurrent.atomic.AtomicInteger
 class Wave6BDesktopOsIntegrationTest {
 
     @Test
+    fun activePlaybackReacquiresAnExitedPowerHelper() {
+        var alive = false
+        var calls = 0
+        val backend = object : DesktopPowerInhibitor.PowerInhibitorBackend {
+            override fun isAlive() = alive
+            override fun acquire(): Boolean {
+                calls++
+                alive = true
+                return true
+            }
+            override fun release() { alive = false }
+        }
+        val inhibitor = DesktopPowerInhibitor(os = DesktopOs.LINUX, backend = backend)
+        try {
+            inhibitor.setPlaybackActive(true)
+            inhibitor.setPlaybackActive(true)
+            assertEquals(1, calls)
+            alive = false
+            inhibitor.setPlaybackActive(true)
+            assertEquals(2, calls)
+        } finally {
+            inhibitor.close()
+        }
+    }
+
+    @Test
     fun desktopHostsReportSupportsJellyfinFfmpegAudioTrueAndGateEspnClient() = runTest {
         val tempDir = Files.createTempDirectory("dialbird-wave6b-hosts-").toFile()
         try {

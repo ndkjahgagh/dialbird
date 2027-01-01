@@ -8,13 +8,12 @@ import com.sun.jna.WString
 import com.sun.jna.ptr.IntByReference
 import com.sun.jna.win32.StdCallLibrary
 import java.io.File
-import java.io.RandomAccessFile
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
-import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Durable desktop storage volume identification distinct from mutable Windows drive letters (G01).
@@ -237,54 +236,6 @@ object DesktopLocalVolumeIdentity {
 }
 
 /**
- * Lightweight read-only head/tail content fingerprint helper for matching relocated local media
- * files across drive-letter or folder renames without hashing multi-gigabyte video payloads (G01).
- */
-object DesktopLocalContentFingerprint {
-    const val DEFAULT_SAMPLE_BYTES: Int = 65_536
-
-    fun computeHeadTailFingerprint(
-        file: File,
-        sampleBytes: Int = DEFAULT_SAMPLE_BYTES,
-    ): String? {
-        if (!file.isFile || !file.canRead()) return null
-        val sampleSize = sampleBytes.coerceIn(1_024, 1_048_576)
-        return runCatching {
-            RandomAccessFile(file, "r").use { raf ->
-                val length = raf.length()
-                if (length < 0L) return@runCatching null
-                val digest = MessageDigest.getInstance("SHA-256")
-                digest.update("dialbird-local-fp-v1:$length:".toByteArray(Charsets.UTF_8))
-                val buf = ByteArray(sampleSize)
-                if (length > 0L) {
-                    val headLen = minOf(length, sampleSize.toLong()).toInt()
-                    raf.seek(0L)
-                    readFullyBounded(raf, buf, headLen)
-                    digest.update(buf, 0, headLen)
-                    if (length > sampleSize.toLong()) {
-                        val tailLen = minOf(length, sampleSize.toLong()).toInt()
-                        raf.seek(length - tailLen.toLong())
-                        readFullyBounded(raf, buf, tailLen)
-                        digest.update(buf, 0, tailLen)
-                    }
-                }
-                val hex = digest.digest().joinToString("") { "%02x".format(it) }
-                "v1:$length:$hex"
-            }
-        }.getOrNull()
-    }
-
-    private fun readFullyBounded(raf: RandomAccessFile, buf: ByteArray, length: Int) {
-        var offset = 0
-        while (offset < length) {
-            val n = raf.read(buf, offset, length - offset)
-            if (n <= 0) break
-            offset += n
-        }
-    }
-}
-
-/**
  * Thread-safe desktop allowlist of user-authorized Local Media roots and explicitly opened single
  * files wired into [com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine] via
  * `extraAllowedLocalRootsProvider` (G01).
@@ -299,13 +250,23 @@ object DesktopLocalContentFingerprint {
 class DesktopLocalMediaAccessRegistry {
     @Volatile
     private var persistedRoots: List<File> = emptyList()
+    @Volatile
+    private var persistedRootStates: Map<String, LocalMediaRootEntity> = emptyMap()
+    private val hasLoadedPersistedRoots = AtomicBoolean(false)
     private val transientSingleFiles = ConcurrentHashMap<String, File>()
 
     fun updateFromEntities(entities: List<LocalMediaRootEntity>) {
         val next = LinkedHashMap<String, File>()
+        val states = LinkedHashMap<String, LocalMediaRootEntity>(entities.size)
         for (entity in entities) {
-            if (entity.permissionStatus != LocalMediaRootEntity.STATUS_GRANTED) continue
             val resolved = resolveLocalFile(entity.platformAccessRef) ?: continue
+            states[resolved.path] = entity
+            if (entity.permissionStatus != LocalMediaRootEntity.STATUS_GRANTED) {
+                if (entity.scope == LocalMediaRootEntity.SCOPE_SINGLE_FILE) {
+                    transientSingleFiles.remove(resolved.path)
+                }
+                continue
+            }
             val accepted = when (entity.scope) {
                 LocalMediaRootEntity.SCOPE_SINGLE_FILE -> resolved.isFile
                 LocalMediaRootEntity.SCOPE_DIRECTORY -> resolved.isDirectory
@@ -315,7 +276,27 @@ class DesktopLocalMediaAccessRegistry {
                 next[resolved.path] = resolved
             }
         }
+        persistedRootStates = states
         persistedRoots = next.values.toList()
+        hasLoadedPersistedRoots.set(true)
+    }
+
+    fun clearPersistedRoots() {
+        persistedRoots = emptyList()
+        persistedRootStates = emptyMap()
+        hasLoadedPersistedRoots.set(false)
+    }
+
+    fun persistedRootStateFor(file: File): LocalMediaRootEntity? {
+        val canonical = runCatching { file.canonicalFile }.getOrNull() ?: return null
+        return persistedRootStates[canonical.path]
+    }
+
+    fun hasLoadedPersistedRoots(): Boolean = hasLoadedPersistedRoots.get()
+
+    fun isAuthorizedTransientSingleFile(file: File): Boolean {
+        val canonical = runCatching { file.canonicalFile }.getOrNull() ?: return false
+        return transientSingleFiles.containsKey(canonical.path)
     }
 
     fun authorizeSingleFile(file: File): File? {
@@ -352,12 +333,42 @@ class DesktopLocalMediaAccessRegistry {
         )
 
     companion object {
+        /** Detects symlinks AND Windows NTFS directory junctions (reparse points). */
+        internal fun isUnlinkedEntry(file: File): Boolean = runCatching {
+            val path = file.toPath().toAbsolutePath()
+            val parentReal = path.parent?.toRealPath() ?: return@runCatching false
+            !Files.isSymbolicLink(path) && path.toRealPath() == parentReal.resolve(path.fileName)
+        }.getOrDefault(false)
+
         internal fun resolveLocalFile(uriOrPath: String): File? {
             val trimmed = uriOrPath.trim()
-            if (trimmed.isEmpty()) return null
+            if (trimmed.isEmpty() || trimmed.any { it.code < 0x20 || it == '\u007F' }) return null
             val candidate = if (trimmed.startsWith("file:", ignoreCase = true)) {
-                runCatching { File(URI(trimmed)) }.getOrNull() ?: return null
+                val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+                if (!uri.scheme.equals("file", ignoreCase = true) ||
+                    uri.rawQuery != null ||
+                    uri.rawFragment != null ||
+                    !uri.isAbsolute ||
+                    uri.isOpaque
+                ) {
+                    return null
+                }
+                val auth = uri.authority
+                if (!auth.isNullOrEmpty() && !auth.equals("localhost", ignoreCase = true)) {
+                    return null
+                }
+                val normalizedUri = if (auth.isNullOrEmpty()) uri else runCatching {
+                    URI("file", null, uri.path, null)
+                }.getOrNull() ?: return null
+                runCatching { File(normalizedUri) }.getOrNull() ?: return null
+            } else if (trimmed.contains("://")) {
+                return null
             } else {
+                // Reject NTFS alternate data streams (any ':' outside a Windows drive prefix like C:\).
+                val isDrivePrefix = trimmed.length >= 2 && trimmed[0].isLetter() && trimmed[1] == ':'
+                if (if (isDrivePrefix) trimmed.indexOf(':', 2) >= 0 else ':' in trimmed) {
+                    return null
+                }
                 File(trimmed)
             }
             return runCatching { candidate.canonicalFile }.getOrNull()

@@ -130,9 +130,14 @@ internal fun shouldResetReplaysTab(
     return hasLoadedCatalog && hasLoadedScoresOnce && !isSyncing
 }
 
+internal fun GameEventItem.canAddLiveGame(state: MainUiState): Boolean =
+    isLive && !isCompleted && state.enabledModules.effectiveSports && state.enabledModules.iptvLive &&
+        !state.isProfileSelectionRequired && !state.effectiveParentRules.restricted &&
+        state.multiViewBudget.isMultiViewSupported && !state.cast.isConnectingOrConnected &&
+        feeds.any { it.channelId !in state.unhealthyChannelIds && state.channelPrefs[it.channelId]?.hidden != true }
+
 internal fun GameEventItem.hasTvMultiViewAction(state: MainUiState): Boolean =
-    state.isTvDevice && isLive && state.multiViewBudget.isMultiViewSupported &&
-        !state.cast.isConnectingOrConnected && feeds.any { it.channelId !in state.unhealthyChannelIds }
+    state.isTvDevice && canAddLiveGame(state)
 
 @Composable
 internal fun restoredSportsFocus(restore: Boolean, viewModel: DialbirdStore): Modifier {

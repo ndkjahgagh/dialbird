@@ -25,6 +25,7 @@
         "versionCode",
         "commitSha",
         "generatedAtUtc",
+        "mediaFixtureVersion",
         "mediaFixtureManifestSha256"
       ],
       "properties": {
@@ -314,6 +315,10 @@
         "properties": {
           "passed": {
             "const": false
+          },
+          "notes": {
+            "type": "string",
+            "pattern": "\\S"
           }
         }
       }
@@ -389,7 +394,20 @@
         "properties": {
           "limitations": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "checks": {
+            "items": {
+              "properties": {
+                "evidenceLevel": {
+                  "const": "unavailable_env"
+                },
+                "passed": {
+                  "const": false
+                }
+              }
+            }
           }
         }
       }
@@ -441,9 +459,14 @@
         "required": ["evidenceLevel"]
       },
       "then": {
+        "required": ["notes"],
         "properties": {
           "passed": {
             "const": false
+          },
+          "notes": {
+            "type": "string",
+            "pattern": "\\S"
           }
         }
       }

@@ -310,12 +310,17 @@ class P06T04G01DesktopEngineTest {
             bytes[bytes.lastIndex] = 0x22
             writeBytes(bytes)
         }
-        val fpA = DesktopLocalContentFingerprint.computeHeadTailFingerprint(fileA, sampleBytes = 4_096)
-        val fpB = DesktopLocalContentFingerprint.computeHeadTailFingerprint(fileB, sampleBytes = 4_096)
-        assertNotNull(fpA)
-        assertNotNull(fpB)
-        assertNotEquals(fpA, fpB)
-        assertEquals(fpA, DesktopLocalContentFingerprint.computeHeadTailFingerprint(fileA, sampleBytes = 4_096))
+        val fs = DesktopLocalMediaPlatform(
+            com.dialbird.app.data.config.InMemoryPreferencesStore(),
+            DesktopLocalMediaAccessRegistry(),
+        ).platformFs
+        fun fingerprint(file: File) = runBlocking {
+            fs.computeLightweightFingerprint(tempDir.absolutePath, file.name, "", file.length())
+        }
+        val fpA = fingerprint(fileA)
+        assertTrue(fpA.isNotEmpty())
+        assertNotEquals(fpA, fingerprint(fileB))
+        assertEquals(fpA, fingerprint(fileA))
 
         // File dialog options clear FOS_PICKFOLDERS and enforce FOS_FILEMUSTEXIST.
         val fileOpts = Win32WindowStyle.requiredFileDialogOptions(Win32WindowStyle.FOS_PICKFOLDERS)

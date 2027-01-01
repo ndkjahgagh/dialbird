@@ -311,13 +311,6 @@ class AndroidCastBridge(
     override fun stopCastPlaybackIfMatches(predicate: (ActivePlaybackTarget?) -> Boolean) =
         controller.stopCastPlaybackIfMatches(predicate)
 
-    override fun clearActiveCastState() {
-        controller.updateActiveCastTarget(null, null)
-        controller.pendingCastTarget = null
-        controller.pendingCastStartPosMs = 0L
-        controller.pendingResumedCastRef = null
-    }
-
     override fun castAccountForTarget(target: ActivePlaybackTarget?): String? =
         controller.castAccountForTarget(target)
 
@@ -336,16 +329,6 @@ class AndroidCastBridge(
         } else {
             ops.isTargetAllowedByRules(target, rules)
         }
-
-    override fun onCastChannelClick(rawChannel: ChannelEntity, allowed: Boolean) {
-        if (!allowed) {
-            ops.selectSection(NavSection.SETTINGS)
-            return
-        }
-        if (ops.ui.value.cast.isConnected) {
-            ops.openChannelInSinglePlayer(rawChannel, emptyList(), 0, null, null)
-        }
-    }
 
     fun showCastPicker(activity: FragmentActivity, isDarkPalette: Boolean) =
         controller.showCastPicker(activity, isDarkPalette)

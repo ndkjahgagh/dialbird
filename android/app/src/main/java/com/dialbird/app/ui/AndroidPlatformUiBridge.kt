@@ -159,34 +159,6 @@ class AndroidPlatformUiBridge(
         }.getOrDefault(false)
     }
 
-    /** G01: Opens the read-only SAF directory picker for Local Media (separate from writable DVR SAF). */
-    fun launchLocalMediaFolderPicker(onResult: (String?) -> Unit) {
-        val act = hostActivity as? MainActivity
-        if (act == null || act.isDestroyed || act.isFinishing) {
-            onResult(null)
-            return
-        }
-        act.launchLocalMediaFolderPicker(onResult)
-    }
-
-    /** G01: Opens the read-only SAF single-file picker for Local Media (no sibling or write grant). */
-    fun launchLocalMediaFilePicker(onResult: (String?) -> Unit) {
-        val act = hostActivity as? MainActivity
-        if (act == null || act.isDestroyed || act.isFinishing) {
-            onResult(null)
-            return
-        }
-        act.launchLocalMediaFilePicker(onResult)
-    }
-
-    /** G01: True iff [uriString] is authorized by a persisted read-only SAF tree or exact file grant. */
-    fun hasGrantedLocalMediaReadUri(uriString: String): Boolean =
-        com.dialbird.app.player.MpvStreamSecurity.isGrantedSafReadUri(appContext, uriString)
-
-    /** G01: Persists a strictly read-only SAF URI grant for Local Media. */
-    fun takeReadOnlyLocalMediaPermission(uriString: String): Boolean =
-        com.dialbird.app.player.MpvStreamSecurity.takeReadOnlySafPermission(appContext, uriString)
-
     override fun sharePlainText(title: String, text: String): Boolean {
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"

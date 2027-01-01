@@ -105,6 +105,25 @@ class GuideSearchPolicyTest {
     }
 
     @Test
+    fun flaggedAdultItemIsBlockedEvenUnderAnInnocentCategory() = runBlocking {
+        val item = com.dialbird.app.vod.VodCatalogItem(
+            "id", "src", com.dialbird.app.vod.VodKind.MOVIE, "City Lights", "cat", "Family", rating = "PG",
+        )
+        val state = MainUiState(
+            parent = ParentRules(enabled = true, blockAdult = true),
+            enabledModules = EnabledAppModules(iptvVod = true),
+            iptvVodEnabled = true,
+            sources = listOf(com.dialbird.app.data.db.PlaylistSourceEntity(
+                id = "src", name = "Source", sourceType = "XTREAM", classificationMode = "RAW_PROVIDER_SMART_FILTER", enabled = true,
+            )),
+            iptvVod = com.dialbird.app.IptvVodUiState(
+                selectedSourceId = "src", items = listOf(item, item.copy(id = "adult", isAdult = true)),
+            ),
+        )
+        assertEquals(listOf("iptv:src:MOVIE:id"), searchGuideLibrary(state, "city").map { it.key })
+    }
+
+    @Test
     fun librarySearchDeduplicatesWithinSourceAndExcludesLockedSessionsAndCategories() = runBlocking {
         val item = JellyfinItem("1", "City Lights", "Movie", libraryViewName = "Movies", officialRating = "PG")
         val plex = PlexMediaItem("1", "key", type = "movie", title = "City Lights",

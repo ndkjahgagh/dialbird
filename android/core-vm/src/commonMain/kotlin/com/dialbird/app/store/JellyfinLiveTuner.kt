@@ -490,7 +490,9 @@ internal class JellyfinLiveTuner(
             "serialization",
             "unexpected json",
             "invalid json",
-            "json",
+            "malformed json",
+            "json decode",
+            "json parse",
             "parse error",
             "failed to parse",
             "blank url",
@@ -501,6 +503,8 @@ internal class JellyfinLiveTuner(
             "no stream url",
             "protocol error",
             "unexpected eof",
+            "rate limit",
+            "rate-limit",
         )
         private val POSITIVE_CAPACITY_TOKENS = listOf(
             "quota",
@@ -514,7 +518,6 @@ internal class JellyfinLiveTuner(
             "tuner quota",
             "tuner exhausted",
             "tuner capacity",
-            "tuner unavailable",
             "tuner in use",
             "no available tuner",
             "no free tuner",
@@ -531,8 +534,9 @@ internal class JellyfinLiveTuner(
             "capacity exceeded",
             "capacity exhausted",
             "capacity reached",
-            "no available stream",
-            "limit reached",
+            "stream limit reached",
+            "tuner limit reached",
+            "connection limit reached",
         )
         private val CAPACITY_HTTP_STATUS_TOKENS = listOf(
             "http 409",
@@ -562,23 +566,6 @@ internal class JellyfinLiveTuner(
             (current.enabled || !opened.enabled) &&
                 sameAccount(opened, current) &&
                 opened.accessToken == current.accessToken
-
-        internal fun isAuthOrClientNotFoundError(failure: Throwable): Boolean {
-            var cur: Throwable? = failure
-            var depth = 0
-            while (cur != null && depth < 6) {
-                val msg = cur.message.orEmpty()
-                if (msg.contains("(401)") || msg.contains("HTTP 401", ignoreCase = true) ||
-                    msg.contains("(403)") || msg.contains("HTTP 403", ignoreCase = true) ||
-                    msg.contains("(404)") || msg.contains("HTTP 404", ignoreCase = true)
-                ) {
-                    return true
-                }
-                cur = cur.cause
-                depth++
-            }
-            return false
-        }
 
         /**
          * T03: Returns `true` ONLY for positive tuner-quota / capacity exhaustion signals.
@@ -616,8 +603,5 @@ internal class JellyfinLiveTuner(
             }
             return false
         }
-
-        internal fun isTunerCapacityError(failure: Throwable): Boolean =
-            isPositiveTunerCapacityError(failure)
     }
 }

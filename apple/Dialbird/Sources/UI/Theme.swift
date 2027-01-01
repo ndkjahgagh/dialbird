@@ -916,6 +916,9 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
               ApplePlexArtworkAuthStore.isSafeImageUrl(url, attachMediaServerAuth: attachMediaServerAuth) else {
             loadedImage = nil
             attemptedKey = ""
+            if !attachMediaServerAuth && !trimmed.isEmpty {
+                onLoadFailed?()
+            }
             return
         }
         if attemptedKey == taskKey && loadedImage != nil {
@@ -1034,6 +1037,11 @@ struct ChannelLogoBadge: View {
                 Text(monogram)
                     .font(DialbirdTheme.font(size * 0.34, weight: .bold))
                     .foregroundStyle(theme.accentText)
+                    .task(id: logoUrl) {
+                        if !logoUrl.isEmpty, URL(string: logoUrl) == nil {
+                            onLoadFailed?()
+                        }
+                    }
             }
         }
         .frame(width: size, height: size)

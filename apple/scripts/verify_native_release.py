@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path, PurePosixPath
 import plistlib
@@ -243,6 +244,39 @@ def macho_identity(binary, members, bundle, tool_runner=run_apple_tool):
         )
         require(system or embedded, f"Unexpected Mach-O dependency {dependency!r}")
     return uuids, dependencies
+
+
+def verify_gc_helper_binary(binary, *, debug):
+    # Also catch a linked helper that was hidden from the public ObjC header or export table.
+    with binary.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        require(image.find(b"DialbirdAppleContainer") >= 0, f"Missing DialbirdCore class metadata in {binary}")
+        require((image.find(b"AppleRuntimeGcHelper") >= 0) == debug,
+                f"Unexpected AppleRuntimeGcHelper presence in {binary} (expected {debug})")
+
+
+def verify_core_framework(path, configuration, tool_runner=run_apple_tool):
+    """Check both CI simulator Debug or device Release slices before Xcode consumes them."""
+    require(configuration in ("debug", "release"), "Expected debug or release")
+    debug = configuration == "debug"
+    variant = "simulator" if debug else ""
+    libraries = plistlib.loads((path / "Info.plist").read_bytes())["AvailableLibraries"]
+    require(len(libraries) == 2 and {lib["SupportedPlatform"] for lib in libraries} == set(PLATFORMS),
+            "Expected exactly one iOS and one tvOS slice")
+    for lib in libraries:
+        platform = lib["SupportedPlatform"]
+        identifier = f"{platform}-arm64" + ("-simulator" if debug else "")
+        require(lib["LibraryIdentifier"] == identifier and lib["LibraryPath"] == "DialbirdCore.framework"
+                and lib["SupportedArchitectures"] == ["arm64"] and lib.get("SupportedPlatformVariant", "") == variant,
+                f"Unexpected {configuration} slice for {platform}: {lib}")
+        framework = path / identifier / "DialbirdCore.framework"
+        binary = framework / "DialbirdCore"
+        verify_gc_helper_binary(binary, debug=debug)
+        header = (framework / "Headers/DialbirdCore.h").read_text(encoding="utf-8")
+        exports = tool_runner("nm", "-gU", binary)
+        for source, contents in (("header", header), ("exports", exports)):
+            require("DialbirdAppleContainer" in contents, f"Missing DialbirdAppleContainer in {identifier} {source}")
+            require(("AppleRuntimeGcHelper" in contents) == debug,
+                    f"Unexpected AppleRuntimeGcHelper presence in {identifier} {source} (expected {debug})")
 
 
 def _extract_xcstrings_texts(loc_obj):
@@ -612,6 +646,8 @@ def verify_ipa(path, platform, archive_app, resource_dir, inventory, identity=ma
                     and ".." not in relative.split("/"), "Invalid executable member path")
             binary = Path(tmp) / str(index)
             binary.write_bytes(archive.read(f"{bundle}/{relative}"))
+            if relative == "Frameworks/DialbirdCore.framework/DialbirdCore":
+                verify_gc_helper_binary(binary, debug=False)
             require(identity(binary, members, bundle) == identity(archive_app / relative, members, bundle),
                     f"IPA executable differs from inspected archive: {relative}")
 
@@ -623,6 +659,9 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     static = modes.add_parser("static")
     static.add_argument("--apple-root", type=Path, default=apple_root)
+    framework = modes.add_parser("framework")
+    framework.add_argument("configuration", choices=("debug", "release"))
+    framework.add_argument("xcframework", type=Path)
     materials = modes.add_parser("materials")
     for field in ("revision", "sha256", "url"):
         materials.add_argument(f"--{field}", required=True)
@@ -633,6 +672,10 @@ def main():
         ipa.add_argument(field, type=Path)
     args = parser.parse_args()
     try:
+        if args.mode == "framework":
+            verify_core_framework(args.xcframework, args.configuration)
+            print(f"Verified DialbirdCore {args.configuration} GC helper policy for iOS and tvOS.")
+            return
         if args.mode == "static":
             summary = verify_static(args.apple_root)
             print(

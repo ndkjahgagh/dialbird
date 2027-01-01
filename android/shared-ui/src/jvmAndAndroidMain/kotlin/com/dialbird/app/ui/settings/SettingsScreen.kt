@@ -101,6 +101,7 @@ import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.ui.theme.resolveDisplayTimeZone
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.shared.ui.generated.resources.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -506,7 +507,11 @@ fun SettingsScreen(
             // S01 / S03 / S04 / P03: Refresh personalization health and offline outbox status when Settings is active.
             LaunchedEffect(
                 state.activeProfile.id,
+                state.plex.sessionRevision,
                 state.plex.serverMachineId,
+                state.plex.activeHomeUserUuid,
+                state.plex.homeSessionLocked,
+                state.plex.accountScope,
                 state.jellyfin.sessionRevision,
                 state.jellyfin.serverId,
                 state.jellyfin.userId,
@@ -715,6 +720,30 @@ fun SettingsScreen(
                         )
                     }
                     item(key = SettingsCardId.USER_SYNC.gridKey) {
+                        var inFlightOutboxKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+                        val outboxActionError = stringResource(
+                            Res.string.common_error_prefix,
+                            stringResource(Res.string.settings_outbox_title),
+                        )
+                        fun runOutboxAction(
+                            entry: com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity,
+                            action: suspend () -> Unit,
+                        ) {
+                            val opKey = "${entry.plexUserUuid}|${entry.serverMachineId}|${entry.ratingKey}"
+                            if (opKey in inFlightOutboxKeys) return
+                            inFlightOutboxKeys = inFlightOutboxKeys + opKey
+                            jumpScope.launch {
+                                try {
+                                    action()
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    viewModel.showToast(outboxActionError)
+                                } finally {
+                                    inFlightOutboxKeys = inFlightOutboxKeys - opKey
+                                }
+                            }
+                        }
                         UserSyncSettingsCard(
                             scope = jumpScope,
                             drafts = syncDrafts,
@@ -753,13 +782,13 @@ fun SettingsScreen(
                                 )
                             },
                             onResolveOutboxUseLocal = { entry ->
-                                jumpScope.launch { viewModel.resolveOutboxConflictUseLocal(entry) }
+                                runOutboxAction(entry) { viewModel.resolveOutboxConflictUseLocal(entry) }
                             },
                             onResolveOutboxUseServer = { entry ->
-                                jumpScope.launch { viewModel.resolveOutboxConflictUseServer(entry) }
+                                runOutboxAction(entry) { viewModel.resolveOutboxConflictUseServer(entry) }
                             },
                             onRetryBlockedOutbox = { entry ->
-                                jumpScope.launch { viewModel.retryBlockedOutboxEntry(entry) }
+                                runOutboxAction(entry) { viewModel.retryBlockedOutboxEntry(entry) }
                             },
                         )
                     }

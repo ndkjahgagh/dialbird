@@ -330,9 +330,6 @@ struct WatchNowHomeView: View {
                 }
             }
         }
-        .task(id: "\(showSports)-\(st.effectiveParentRules.enabled)-\(st.effectiveParentRules.restricted)-\(spoilerSafe)-\(liveGames.map { "\($0.gameId):\($0.statusDetail)" }.joined(separator: ","))") {
-            model.syncTopShelfSports(games: liveGames)
-        }
         .task(id: "\(showPlex)-\(st.plex.isConfigured)-\(st.plex.activeHomeUserUuid)") {
             if showPlex && st.plex.isConfigured && st.plex.hubs.isEmpty && !st.plex.isLoadingHome {
                 model.loadPlexHomeHubs(forceRefresh: false)
@@ -791,6 +788,15 @@ struct WorkCopyChooserSheet: View {
     let onDismiss: () -> Void
     @State private var showLinkPicker = false
 
+    /// G02: Normalize `isolated:...` group keys into `manual:...` when persisting manual links
+    /// (matching Compose `WorkCopyChooserDialog`).
+    static func normalizedManualTargetGroupId(_ groupKey: String) -> String {
+        if groupKey.hasPrefix("isolated:") {
+            return "manual:" + groupKey.dropFirst("isolated:".count)
+        }
+        return groupKey
+    }
+
     private var activeGroup: UnifiedWorkCopyGroup {
         model.catalogSlice.unifiedWorkCopyGroups.first(where: { $0.workGroupKey == group.workGroupKey }) ?? group
     }
@@ -835,7 +841,8 @@ struct WorkCopyChooserSheet: View {
                                 Button {
                                     Task {
                                         let allKeys = Array(Set(currentGroup.copies.map(\.copyKey) + [item.copy.copyKey]))
-                                        await model.groupWorkCopies(allKeys, targetGroupId: currentGroup.workGroupKey)
+                                        let targetId = Self.normalizedManualTargetGroupId(currentGroup.workGroupKey)
+                                        await model.groupWorkCopies(allKeys, targetGroupId: targetId)
                                         _ = await model.refreshUnifiedWorkCopyGroups()
                                         showLinkPicker = false
                                     }

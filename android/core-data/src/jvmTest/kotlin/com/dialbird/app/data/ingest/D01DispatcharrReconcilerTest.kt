@@ -1,11 +1,23 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.closeForTest
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
+import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.runBlocking
+import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 /**
@@ -36,7 +48,7 @@ class D01DispatcharrReconcilerTest {
         assertEquals(lan1, lan3)
 
         val sub1 = DispatcharrDvrClient.computeDestinationBindingKey("https://a.example.com/dispatcharr/")
-        val sub2 = DispatcharrDvrClient.computeDestinationBindingKey("https://A.example.com:443/dispatcharr")
+        val sub2 = DispatcharrDvrClient.computeDestinationBindingKey("https://A.example.com:443/Dispatcharr")
         val sub3 = DispatcharrDvrClient.computeDestinationBindingKey("https://a.example.com/dispatcharr/output/epg")
         assertEquals(sub1, sub2)
         assertEquals(sub1, sub3)
@@ -111,13 +123,6 @@ class D01DispatcharrReconcilerTest {
         assertTrue(sha256HexRe.matches(clean))
         assertEquals("Userinfo, query tokens, and fragments must not affect binding key", clean, withCredsAndQuery)
         assertEquals("Rotating credentials or query tokens must not alter binding key", clean, withDifferentPassword)
-
-        // Binding key is an opaque SHA-256 hex digest and never embeds credentials or host strings in plaintext.
-        assertFalse(withCredsAndQuery.contains("TopSecretPassword99", ignoreCase = true))
-        assertFalse(withCredsAndQuery.contains("embeddedUser", ignoreCase = true))
-        assertFalse(withCredsAndQuery.contains("leak_me", ignoreCase = true))
-        assertFalse(withCredsAndQuery.contains("eyJhbGci", ignoreCase = true))
-        assertFalse(withCredsAndQuery.contains("example.com", ignoreCase = true))
     }
 
     @Test
@@ -146,7 +151,9 @@ class D01DispatcharrReconcilerTest {
 
             val xc = cfg.copy(username = "fixture", password = "fixture")
             assertEquals("$base/get.php", DispatcharrUrls.playlistUrl(xc).substringBefore('?'))
+            assertTrue(DispatcharrUrls.playlistUrl(xc).contains("username=fixture"))
             assertEquals("$base/xmltv.php", DispatcharrUrls.epgUrl(xc).substringBefore('?'))
+            assertTrue(DispatcharrUrls.epgUrl(xc).contains("username=fixture"))
             assertTrue("LAN IP $host must be recognized as private LAN", StreamUrlResolver.isPrivateLanHostString(host))
             assertTrue(
                 "Strict HTTPS credentials mode must block HTTP XC credentials on $base",
@@ -191,5 +198,137 @@ class D01DispatcharrReconcilerTest {
             secrets = secrets,
         )
         assertTrue("Auth header must NEVER leak to a different host", crossOriginHeaders.isEmpty())
+    }
+
+    @Test
+    fun reconciler_threeTierMatchingAndAmbiguity() {
+        val base = 1_800_000_000L
+        val r1 = DispatcharrServerRecording(
+            id = 1L,
+            channelId = 7,
+            channelName = "Ch 7",
+            title = "Evening News",
+            startEpochSec = base,
+            endEpochSec = base + 3600L,
+            status = DispatcharrRecordingStatus.SCHEDULED,
+            clientRequestId = "req-1",
+        )
+        val r2 = r1.copy(id = 2L, clientRequestId = "req-2", startEpochSec = base + 20L)
+
+        // Tier 1: exact clientRequestId wins even when multiple recordings exist.
+        val t1 = DispatcharrDvrReconciler.reconcileActiveRecording(
+            listOf(r1, r2), channelId = 7, startEpochSec = base + 5L, endEpochSec = base + 3600L, title = "Renamed", clientRequestId = "req-2",
+        )
+        assertTrue(t1 is DispatcharrDvrReconciler.ReconcileResult.Matched && t1.tier == 1 && t1.recording.id == 2L)
+
+        // Tier 2: exact window match preserves renamed title.
+        val t2 = DispatcharrDvrReconciler.reconcileActiveRecording(
+            listOf(r1), channelId = 7, startEpochSec = base, endEpochSec = base + 3600L, title = "Renamed",
+        )
+        assertTrue(t2 is DispatcharrDvrReconciler.ReconcileResult.Matched && t2.tier == 2 && t2.recording.id == 1L)
+
+        // Tier 3: bounded -15s..+30s drift/clamp matches; -16s and +31s are rejected.
+        val t3Ok = DispatcharrDvrReconciler.reconcileActiveRecording(
+            listOf(r1.copy(startEpochSec = base + 30L)),
+            channelId = 7, startEpochSec = base, endEpochSec = base + 3600L, title = "evening news",
+        )
+        assertTrue(t3Ok is DispatcharrDvrReconciler.ReconcileResult.Matched && t3Ok.tier == 3)
+        val t3TooLate = DispatcharrDvrReconciler.reconcileActiveRecording(
+            listOf(r1.copy(startEpochSec = base + 31L)),
+            channelId = 7, startEpochSec = base, endEpochSec = base + 3600L, title = "evening news",
+        )
+        assertEquals(DispatcharrDvrReconciler.ReconcileResult.NotFound, t3TooLate)
+        val t3TooEarly = DispatcharrDvrReconciler.reconcileActiveRecording(
+            listOf(r1.copy(startEpochSec = base - 16L)),
+            channelId = 7, startEpochSec = base, endEpochSec = base + 3600L, title = "evening news",
+        )
+        assertEquals(DispatcharrDvrReconciler.ReconcileResult.NotFound, t3TooEarly)
+
+        // Ambiguity when two recordings match the same clientRequestId.
+        val amb = DispatcharrDvrReconciler.reconcileActiveRecording(
+            listOf(r1, r2.copy(clientRequestId = "req-1")),
+            channelId = 7, startEpochSec = base, endEpochSec = base + 3600L, title = "Evening News", clientRequestId = "req-1",
+        )
+        assertTrue(amb is DispatcharrDvrReconciler.ReconcileResult.Ambiguous && amb.candidates.size == 2)
+    }
+
+    @Test
+    fun httpClient_handlesPagination401RefreshEviction500AndHtmlLoginPage() = runBlocking {
+        val dns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> =
+                listOf(InetAddress.getByName("203.0.113.42"))
+        }
+        val tokenCalls = AtomicInteger(0)
+        var failMode = ""
+        val ok = OkHttpClient.Builder()
+            .dns(dns)
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                val page = req.url.queryParameter("page")
+                val auth = req.header("Authorization").orEmpty()
+                val (code, body) = when {
+                    path.endsWith("/api/accounts/token/") -> {
+                        val n = tokenCalls.incrementAndGet()
+                        200 to """{"access":"fresh-tok-$n"}"""
+                    }
+                    failMode == "500" -> 500 to """{"error":"boom"}"""
+                    failMode == "html_post" && req.method == "POST" -> 200 to "<html><body>Login</body></html>"
+                    path.endsWith("/api/channels/recordings/") -> when {
+                        auth != "Bearer fresh-tok-1" && auth != "Bearer fresh-tok-2" -> 401 to "{}"
+                        page == "2" -> 200 to """{"results":[{"id":2,"channel":7,"channel_name":"Ch 7","title":"P2","start_time":1800003600,"end_time":1800007200,"status":"scheduled"}],"next":null}"""
+                        else -> 200 to """{"results":[{"id":1,"channel":7,"channel_name":"Ch 7","title":"P1","start_time":1800000000,"end_time":1800003600,"status":"scheduled"}],"next":"https://dvr.example.com/api/channels/recordings/?page=2"}"""
+                    }
+                    else -> 200 to "{}"
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        try {
+            val client = DispatcharrDvrClient(IptvHttpClient(ok))
+            val cfg = DispatcharrConfig(baseUrl = "https://dvr.example.com")
+            val secrets = SourceSecrets(
+                dispatcharrUrl = cfg.baseUrl,
+                dispatcharrApiToken = "stale-tok",
+                dispatcharrApiUsername = "u",
+                dispatcharrApiPassword = "p",
+            )
+            var refreshed = ""
+            val recs = client.listRecordings(cfg, secrets, onTokenRefreshed = { refreshed = it })
+            assertEquals(listOf(1L, 2L), recs.map { it.id })
+            assertEquals("fresh-tok-1", refreshed)
+            assertEquals(1, tokenCalls.get())
+
+            // Evicting with default port + export suffix must clear cached login for canonical origin.
+            client.evictCachedLogins("https://DVR.example.com:443/output/m3u")
+            client.listRecordings(cfg, secrets)
+            assertEquals(2, tokenCalls.get())
+
+            // 500 error propagates as DispatcharrHttpException(500).
+            failMode = "500"
+            try {
+                client.listRecordings(cfg, secrets.copy(dispatcharrApiToken = "fresh-tok-2"))
+                fail("Expected DispatcharrHttpException on 500")
+            } catch (e: DispatcharrHttpException) {
+                assertEquals(500, e.code)
+            }
+
+            // HTML login page on POST mutation fails closed instead of acknowledging stop.
+            failMode = "html_post"
+            try {
+                client.stopRecording(cfg, secrets.copy(dispatcharrApiToken = "fresh-tok-2"), recordingId = 1L)
+                fail("Expected IOException when proxy returns HTML login page on POST")
+            } catch (_: IOException) {
+                // Expected.
+            }
+        } finally {
+            ok.closeForTest()
+        }
     }
 }

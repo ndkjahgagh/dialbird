@@ -73,6 +73,7 @@ import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.ClubhouseTextField
+import com.dialbird.app.ui.guide.SnapshotKey
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
@@ -96,7 +97,41 @@ import org.jetbrains.compose.resources.stringResource
 import java.util.TimeZone
 
 /** Channels for one filter [key], with each channel's position in that same list. A null key means not filtered yet. */
-private class DirectoryResult(val channels: List<ChannelEntity>, val positions: Map<String, Int>, val key: DirectoryFilterKey?)
+internal class DirectoryResult(val channels: List<ChannelEntity>, val positions: Map<String, Int>, val key: DirectoryFilterKey?)
+
+// The store has already merged direct, preference and indexed hits. Null means still searching.
+internal fun filterDirectoryChannels(
+    filterKey: DirectoryFilterKey,
+    positions: Map<String, Int>,
+    checkActive: () -> Unit = {},
+): DirectoryResult? {
+    val hits = filterKey.ftsSearchChannelIds
+    if (filterKey.query.isNotBlank() && hits == null) return null
+    val base = filterKey.baseChannels
+
+    val channels = ArrayList<ChannelEntity>()
+    val resultPositions = HashMap<String, Int>()
+    fun append(channel: ChannelEntity) {
+        val id = channel.channelId
+        if (filterKey.favoritesOnly && id !in filterKey.favoriteIds) return
+        if (!filterKey.showUnhealthyFeeds && id in filterKey.unhealthyChannelIds) return
+        resultPositions[id] = channels.size
+        channels.add(channel)
+    }
+    if (hits != null && hits.size < base.size / 8) {
+        val indices = hits.mapNotNull { positions[it] }.sorted()
+        for (i in indices) {
+            checkActive()
+            append(base[i])
+        }
+    } else {
+        for ((i, ch) in base.withIndex()) {
+            if (i % 256 == 0) checkActive()
+            if (hits == null || ch.channelId in hits) append(ch)
+        }
+    }
+    return DirectoryResult(channels, resultPositions, filterKey)
+}
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
@@ -120,7 +155,7 @@ fun AllChannelsScreen(
     val groupsBtnFocus = remember { FocusRequester() }
     val overlayFocusRestore = rememberTvFocusRestoreScope()
     val allowCatchup = !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays)
-    LaunchedEffect(state.isMutationRestricted, state.enabledModules.effectiveDvr, state.visibleChannels) {
+    LaunchedEffect(state.isMutationRestricted, state.enabledModules.effectiveDvr, SnapshotKey(state.visibleChannels)) {
         if (state.isMutationRestricted) {
             showGroupsDialog = false
             reorderGroupName = null
@@ -141,13 +176,12 @@ fun AllChannelsScreen(
     }
 
     val filterKey = remember(
-        state.visibleChannels,
+        SnapshotKey(state.visibleChannels),
         state.directorySearchQuery,
-        state.ftsSearchChannelIds,
-        state.favoriteChannelIds,
+        SnapshotKey(state.ftsSearchChannelIds),
+        SnapshotKey(state.favoriteChannelIds),
         state.directoryFavoritesOnly,
-        state.channelPrefs,
-        state.unhealthyChannelIds,
+        SnapshotKey(state.unhealthyChannelIds),
         state.showUnhealthyFeeds,
     ) {
         DirectoryFilterKey(
@@ -156,7 +190,6 @@ fun AllChannelsScreen(
             ftsSearchChannelIds = state.ftsSearchChannelIds,
             favoriteIds = state.favoriteChannelIds,
             favoritesOnly = state.directoryFavoritesOnly,
-            channelPrefs = state.channelPrefs,
             unhealthyChannelIds = state.unhealthyChannelIds,
             showUnhealthyFeeds = state.showUnhealthyFeeds,
         )
@@ -175,35 +208,9 @@ fun AllChannelsScreen(
             filterState = unfiltered()
             return@LaunchedEffect
         }
-        // A null result during a query means the store is still computing its direct + FTS union.
-        val hits = filterKey.ftsSearchChannelIds
-        if (filterKey.query.isNotBlank() && hits == null) return@LaunchedEffect
         filterState = withContext(Dispatchers.Default) {
-            val base = filterKey.baseChannels
-            val positions = viewModel.visiblePositions(base)
-            val channels = ArrayList<ChannelEntity>()
-            val resultPositions = HashMap<String, Int>()
-            fun append(channel: ChannelEntity) {
-                val id = channel.channelId
-                if (filterKey.favoritesOnly && id !in filterKey.favoriteIds) return
-                if (!filterKey.showUnhealthyFeeds && id in filterKey.unhealthyChannelIds) return
-                resultPositions[id] = channels.size
-                channels.add(channel)
-            }
-            if (hits != null && hits.size < base.size / 8) {
-                val indices = hits.mapNotNull { positions[it] }.sorted()
-                for (i in indices) {
-                    ensureActive()
-                    append(base[i])
-                }
-            } else {
-                for ((i, ch) in base.withIndex()) {
-                    if (i % 256 == 0) ensureActive()
-                    if (hits == null || ch.channelId in hits) append(ch)
-                }
-            }
-            DirectoryResult(channels, resultPositions, filterKey)
-        }
+            filterDirectoryChannels(filterKey, viewModel.visiblePositions(filterKey.baseChannels)) { ensureActive() }
+        } ?: return@LaunchedEffect
     }
     val activeFilterState = if (noFilterNeeded) remember(filterKey, viewModel) { unfiltered() } else filterState
     val filtered = activeFilterState.channels

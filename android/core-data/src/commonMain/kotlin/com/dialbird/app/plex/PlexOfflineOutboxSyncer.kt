@@ -245,9 +245,8 @@ object PlexOfflineOutboxSyncer {
             tokenFor = { row ->
                 val userMatches = row.plexUserUuid.trim().equals(activeUserId, ignoreCase = true)
                 val serverMatches = when {
-                    row.providerServerId.isBlank() -> true
-                    verifiedServerId.isEmpty() -> false
-                    else -> row.providerServerId.equals(verifiedServerId, ignoreCase = true)
+                    verifiedServerId.isEmpty() -> row.providerServerId.isBlank()
+                    else -> row.providerServerId.isNotBlank() && row.providerServerId.equals(verifiedServerId, ignoreCase = true)
                 }
                 if (userMatches && serverMatches) config.accessToken else ""
             },
@@ -327,11 +326,14 @@ object PlexOfflineOutboxSyncer {
         val rows = db.plexOfflineProgressOutboxDao()
             .listActionableForProfileAndServers(cleanProfileId, cleanServerIds)
         if (allowedUsersByServer == null) return rows
+        val normalizedAllowedUsers = allowedUsersByServer.entries.associate { (serverKey, users) ->
+            serverKey.trim().lowercase() to users
+        }
         return rows.filter { row ->
-            val allowedUsers = allowedUsersByServer[row.serverMachineId.trim()] ?: return@filter false
+            val allowedUsers = normalizedAllowedUsers[row.serverMachineId.trim().lowercase()] ?: return@filter false
             if (allowedUsers.isEmpty()) return@filter false
             val rowUser = row.plexUserUuid.trim()
-            allowedUsers.any { it.equals(rowUser, ignoreCase = true) }
+            allowedUsers.any { it.trim().equals(rowUser, ignoreCase = true) }
         }
     }
 
@@ -443,7 +445,9 @@ object PlexOfflineOutboxSyncer {
             .groupBy { OutboxTargetKey(it.plexUserUuid.trim(), it.serverMachineId.trim(), it.ratingKey.trim()) }
             .values
             .map { group ->
-                val ordered = group.sortedBy { it.updatedAtEpochMs }
+                val ordered = group.sortedWith(
+                    compareBy<PlexOfflineProgressOutboxEntity> { it.updatedAtEpochMs }.thenBy { it.queueRevision },
+                )
                 val latest = ordered.last()
                 val mergedWatched = ordered.any { it.updatedAtEpochMs == latest.updatedAtEpochMs && it.markedWatched }
                 ordered to latest.copy(markedWatched = mergedWatched)
@@ -480,13 +484,14 @@ object PlexOfflineOutboxSyncer {
             if (ownerKey in unauthorizedOwners) continue
             val token = tokenFor(entry)
             if (token.isBlank()) continue
+            var activeMembers = groupMembers
             val failure = runSuspendCatching {
                 // S03: If step 1 (timeline progress) already succeeded on an earlier attempt for a watched item,
                 // resume directly at OP_MARK_WATCHED without duplicating the timeline call or self-conflicting.
                 if (entry.syncState == PlexOfflineProgressOutboxEntity.SYNC_STATE_TIMELINE_SENT && entry.markedWatched) {
                     runSuspendCatching { sendWatched(entry, token) }
                         .getOrElse { throw OutboxOperationException(PlexOfflineProgressOutboxEntity.OP_MARK_WATCHED, it) }
-                    dao.markSynced(groupMembers, nowEpochMs())
+                    dao.markSynced(activeMembers, nowEpochMs())
                     flushedCount++
                     consecutiveServerErrors = 0
                     return@runSuspendCatching
@@ -497,7 +502,7 @@ object PlexOfflineOutboxSyncer {
                     .getOrElse { throw OutboxOperationException(PlexOfflineProgressOutboxEntity.OP_FETCH_METADATA, it) }
                 if (server == null) {
                     // Confirmed empty Plex metadata container: item deleted on server.
-                    if (groupMembers.any { it.markedWatched }) {
+                    if (activeMembers.any { it.markedWatched }) {
                         dao.retireAllForItem(
                             entry.plexUserUuid,
                             entry.serverMachineId,
@@ -506,7 +511,7 @@ object PlexOfflineOutboxSyncer {
                             nowEpochMs(),
                         )
                     } else {
-                        dao.markSynced(groupMembers, nowEpochMs())
+                        dao.markSynced(activeMembers, nowEpochMs())
                     }
                     flushedCount++
                     consecutiveServerErrors = 0
@@ -517,7 +522,7 @@ object PlexOfflineOutboxSyncer {
                     ConflictResolution.CONFLICT -> {
                         // S04: Retain visible conflict snapshot; never write to server or falsely mark synced.
                         dao.markConflict(
-                            members = groupMembers,
+                            members = activeMembers,
                             server = server,
                             errorMsg = "Remote playback position diverged without a reliable timestamp order.",
                         )
@@ -525,7 +530,7 @@ object PlexOfflineOutboxSyncer {
                         consecutiveServerErrors = 0
                     }
                     ConflictResolution.SERVER_WINS -> {
-                        if (!server.watched && groupMembers.any { it.markedWatched }) {
+                        if (!server.watched && activeMembers.any { it.markedWatched }) {
                             // Suppress stale completion markers used by smart-download pruning.
                             dao.retireAllForItem(
                                 entry.plexUserUuid,
@@ -535,7 +540,7 @@ object PlexOfflineOutboxSyncer {
                                 nowEpochMs(),
                             )
                         } else {
-                            dao.markSynced(groupMembers, nowEpochMs())
+                            dao.markSynced(activeMembers, nowEpochMs())
                         }
                         flushedCount++
                         consecutiveServerErrors = 0
@@ -544,7 +549,7 @@ object PlexOfflineOutboxSyncer {
                         if (!entry.markedWatched) {
                             runSuspendCatching { sendProgress(entry, token, server) }
                                 .getOrElse { throw OutboxOperationException(PlexOfflineProgressOutboxEntity.OP_REPORT_PROGRESS, it) }
-                            if (groupMembers.any { it.markedWatched }) {
+                            if (activeMembers.any { it.markedWatched }) {
                                 dao.retireAllForItem(
                                     entry.plexUserUuid,
                                     entry.serverMachineId,
@@ -553,18 +558,20 @@ object PlexOfflineOutboxSyncer {
                                     nowEpochMs(),
                                 )
                             } else {
-                                dao.markSynced(groupMembers, nowEpochMs())
+                                dao.markSynced(activeMembers, nowEpochMs())
                             }
                         } else {
                             if (sendProgressBeforeWatched) {
                                 runSuspendCatching { sendProgress(entry, token, server) }
                                     .getOrElse { throw OutboxOperationException(PlexOfflineProgressOutboxEntity.OP_REPORT_PROGRESS, it) }
-                                // S03: Immediately persist TIMELINE_SENT so a scrobble failure retries only OP_MARK_WATCHED.
-                                dao.markTimelineSynced(groupMembers, nowEpochMs())
+                                // S03: Immediately persist TIMELINE_SENT and advance in-memory queueRevision
+                                // so subsequent markSynced or scrobble-failure updates match the new revision.
+                                activeMembers = dao.markTimelineSynced(activeMembers, nowEpochMs())
+                                if (activeMembers.isEmpty()) return@runSuspendCatching
                             }
                             runSuspendCatching { sendWatched(entry, token) }
                                 .getOrElse { throw OutboxOperationException(PlexOfflineProgressOutboxEntity.OP_MARK_WATCHED, it) }
-                            dao.markSynced(groupMembers, nowEpochMs())
+                            dao.markSynced(activeMembers, nowEpochMs())
                         }
                         flushedCount++
                         consecutiveServerErrors = 0
@@ -585,12 +592,12 @@ object PlexOfflineOutboxSyncer {
                 // A 404/410 on a progress/watched write MUST stay pending (or become BLOCKED after max retries).
                 !isWriteOp && isPermanentNotFoundError(rootFailure) -> {
                     consecutiveServerErrors = 0
-                    runSuspendCatching { dao.markSynced(groupMembers, nowEpochMs()) }
+                    runSuspendCatching { dao.markSynced(activeMembers, nowEpochMs()) }
                 }
                 isWriteOp && isPermanentNotFoundError(rootFailure) -> {
                     consecutiveServerErrors = 0
-                    dao.markRetryableFailure(groupMembers, failedOp, httpStatus ?: 404, message, incrementRetry = true)
-                    val exhausted = groupMembers.filter { it.retryCount + 1 >= MAX_RETRY_ATTEMPTS }
+                    val updated = dao.markRetryableFailure(activeMembers, failedOp, httpStatus ?: 404, message, incrementRetry = true)
+                    val exhausted = updated.filter { it.retryCount + 1 >= MAX_RETRY_ATTEMPTS }
                     if (exhausted.isNotEmpty()) {
                         dao.markBlocked(exhausted, failedOp, httpStatus ?: 404, message)
                     }
@@ -599,8 +606,8 @@ object PlexOfflineOutboxSyncer {
                 isTransportFailure(rootFailure) -> break
                 isPermanentClientRejection(rootFailure) -> {
                     consecutiveServerErrors = 0
-                    dao.markRetryableFailure(groupMembers, failedOp, httpStatus ?: 0, message, incrementRetry = true)
-                    val exhausted = groupMembers.filter { it.retryCount + 1 >= MAX_RETRY_ATTEMPTS }
+                    val updated = dao.markRetryableFailure(activeMembers, failedOp, httpStatus ?: 0, message, incrementRetry = true)
+                    val exhausted = updated.filter { it.retryCount + 1 >= MAX_RETRY_ATTEMPTS }
                     if (exhausted.isNotEmpty()) {
                         dao.markBlocked(exhausted, failedOp, httpStatus ?: 0, message)
                     }
@@ -612,52 +619,77 @@ object PlexOfflineOutboxSyncer {
                 // Short-circuit batch/owner to avoid hammering rate-limited, overloaded, or unauthorized servers.
                 httpStatus == 401 || httpStatus == 403 -> {
                     consecutiveServerErrors = 0
-                    val ageAnchorMs = maxOf(entry.updatedAtEpochMs, entry.lastAttemptEpochMs)
-                    if (ageAnchorMs > 0L && nowEpochMs() - ageAnchorMs >= MAX_TRANSIENT_AGE_MS) {
-                        dao.abandon(groupMembers)
+                    if (isTransientRetryExpired(entry, nowEpochMs())) {
+                        dao.abandon(activeMembers)
                     } else {
-                        dao.markRetryableFailure(groupMembers, failedOp, httpStatus, message, incrementRetry = false)
+                        dao.markRetryableFailure(activeMembers, failedOp, httpStatus, message, incrementRetry = false)
                     }
                     unauthorizedOwners.add(ownerKey)
                 }
                 httpStatus == 429 || httpStatus == 502 || httpStatus == 503 || httpStatus == 504 -> {
-                    val ageAnchorMs = maxOf(entry.updatedAtEpochMs, entry.lastAttemptEpochMs)
-                    if (ageAnchorMs > 0L && nowEpochMs() - ageAnchorMs >= MAX_TRANSIENT_AGE_MS) {
-                        dao.abandon(groupMembers)
+                    if (isTransientRetryExpired(entry, nowEpochMs())) {
+                        dao.abandon(activeMembers)
                     } else {
-                        dao.markRetryableFailure(groupMembers, failedOp, httpStatus, message, incrementRetry = false)
+                        dao.markRetryableFailure(activeMembers, failedOp, httpStatus, message, incrementRetry = false)
                     }
                     break
                 }
                 httpStatus != null && httpStatus in 500..599 -> {
-                    val ageAnchorMs = maxOf(entry.updatedAtEpochMs, entry.lastAttemptEpochMs)
-                    if (ageAnchorMs > 0L && nowEpochMs() - ageAnchorMs >= MAX_TRANSIENT_AGE_MS) {
-                        dao.abandon(groupMembers)
+                    if (isTransientRetryExpired(entry, nowEpochMs())) {
+                        dao.abandon(activeMembers)
                     } else {
-                        dao.markRetryableFailure(groupMembers, failedOp, httpStatus, message, incrementRetry = false)
+                        dao.markRetryableFailure(activeMembers, failedOp, httpStatus, message, incrementRetry = false)
                     }
                     if (++consecutiveServerErrors >= MAX_CONSECUTIVE_SERVER_ERRORS) break
                 }
-                maxOf(entry.updatedAtEpochMs, entry.lastAttemptEpochMs) > 0L &&
-                    nowEpochMs() - maxOf(entry.updatedAtEpochMs, entry.lastAttemptEpochMs) >= MAX_TRANSIENT_AGE_MS ->
-                    dao.abandon(groupMembers)
+                isTransientRetryExpired(entry, nowEpochMs()) ->
+                    dao.abandon(activeMembers)
                 else ->
-                    dao.markRetryableFailure(groupMembers, failedOp, httpStatus ?: 0, message, incrementRetry = false)
+                    dao.markRetryableFailure(activeMembers, failedOp, httpStatus ?: 0, message, incrementRetry = false)
             }
         }
         return flushedCount
     }
 
+    private fun isTransientRetryExpired(entry: PlexOfflineProgressOutboxEntity, nowMs: Long): Boolean {
+        val ageAnchorMs = maxOf(entry.updatedAtEpochMs, entry.lastAttemptEpochMs)
+        return ageAnchorMs > 0L && nowMs - ageAnchorMs >= MAX_TRANSIENT_AGE_MS
+    }
+
     private suspend fun PlexOfflineProgressOutboxDao.markSynced(members: List<PlexOfflineProgressOutboxEntity>, atMs: Long) {
         for (it in members) {
-            markSyncedIfRevisionMatches(it.profileId, it.plexUserUuid, it.serverMachineId, it.ratingKey, it.updatedAtEpochMs, atMs)
+            markSyncedIfRevisionMatches(
+                profileId = it.profileId,
+                plexUserUuid = it.plexUserUuid,
+                serverMachineId = it.serverMachineId,
+                ratingKey = it.ratingKey,
+                expectedUpdatedAtEpochMs = it.updatedAtEpochMs,
+                expectedQueueRevision = it.queueRevision,
+                syncedAtEpochMs = atMs,
+            )
         }
     }
 
-    private suspend fun PlexOfflineProgressOutboxDao.markTimelineSynced(members: List<PlexOfflineProgressOutboxEntity>, atMs: Long) {
+    private suspend fun PlexOfflineProgressOutboxDao.markTimelineSynced(
+        members: List<PlexOfflineProgressOutboxEntity>,
+        atMs: Long,
+    ): List<PlexOfflineProgressOutboxEntity> {
+        val updated = ArrayList<PlexOfflineProgressOutboxEntity>(members.size)
         for (it in members) {
-            markTimelineSyncedIfRevisionMatches(it.profileId, it.plexUserUuid, it.serverMachineId, it.ratingKey, it.updatedAtEpochMs, atMs)
+            val rowsChanged = markTimelineSyncedIfRevisionMatches(
+                profileId = it.profileId,
+                plexUserUuid = it.plexUserUuid,
+                serverMachineId = it.serverMachineId,
+                ratingKey = it.ratingKey,
+                expectedUpdatedAtEpochMs = it.updatedAtEpochMs,
+                expectedQueueRevision = it.queueRevision,
+                timelineSyncedAtEpochMs = atMs,
+            )
+            if (rowsChanged > 0) {
+                updated.add(it.copy(queueRevision = it.queueRevision + 1L))
+            }
         }
+        return updated
     }
 
     private suspend fun PlexOfflineProgressOutboxDao.markRetryableFailure(
@@ -666,22 +698,28 @@ object PlexOfflineOutboxSyncer {
         lastHttpStatus: Int,
         lastError: String,
         incrementRetry: Boolean,
-    ) {
+    ): List<PlexOfflineProgressOutboxEntity> {
+        val updated = ArrayList<PlexOfflineProgressOutboxEntity>(members.size)
         for (it in members) {
-            runSuspendCatching {
+            val rowsChanged = runSuspendCatching {
                 markRetryableFailureIfRevisionMatches(
                     profileId = it.profileId,
                     plexUserUuid = it.plexUserUuid,
                     serverMachineId = it.serverMachineId,
                     ratingKey = it.ratingKey,
                     expectedUpdatedAtEpochMs = it.updatedAtEpochMs,
+                    expectedQueueRevision = it.queueRevision,
                     failedOperation = failedOperation,
                     lastHttpStatus = lastHttpStatus,
                     lastError = lastError,
                     incrementRetry = incrementRetry,
                 )
+            }.getOrDefault(0)
+            if (rowsChanged > 0) {
+                updated.add(it.copy(queueRevision = it.queueRevision + 1L))
             }
         }
+        return updated
     }
 
     private suspend fun PlexOfflineProgressOutboxDao.markBlocked(
@@ -698,6 +736,7 @@ object PlexOfflineOutboxSyncer {
                     serverMachineId = it.serverMachineId,
                     ratingKey = it.ratingKey,
                     expectedUpdatedAtEpochMs = it.updatedAtEpochMs,
+                    expectedQueueRevision = it.queueRevision,
                     failedOperation = failedOperation,
                     lastHttpStatus = lastHttpStatus,
                     lastError = lastError,
@@ -719,6 +758,7 @@ object PlexOfflineOutboxSyncer {
                     serverMachineId = it.serverMachineId,
                     ratingKey = it.ratingKey,
                     expectedUpdatedAtEpochMs = it.updatedAtEpochMs,
+                    expectedQueueRevision = it.queueRevision,
                     remoteWatched = server.watched,
                     remotePositionMs = server.positionMs,
                     remoteLastPlayedMs = server.lastPlayedMs,
@@ -731,7 +771,14 @@ object PlexOfflineOutboxSyncer {
     private suspend fun PlexOfflineProgressOutboxDao.abandon(members: List<PlexOfflineProgressOutboxEntity>) {
         for (it in members) {
             runSuspendCatching {
-                abandonIfRevisionMatches(it.profileId, it.plexUserUuid, it.serverMachineId, it.ratingKey, it.updatedAtEpochMs)
+                abandonIfRevisionMatches(
+                    profileId = it.profileId,
+                    plexUserUuid = it.plexUserUuid,
+                    serverMachineId = it.serverMachineId,
+                    ratingKey = it.ratingKey,
+                    expectedUpdatedAtEpochMs = it.updatedAtEpochMs,
+                    expectedQueueRevision = it.queueRevision,
+                )
             }
         }
     }

@@ -144,6 +144,12 @@ class T02CatchupDisabledRegressionTest {
             assertFalse(restored.catchupDisabled, "Removing catchup-days=\"0\" must persist catchupDisabled=false")
             assertTrue(CatchupTemplateEngine.canUseSourceCatchupFallback(restored))
             assertTrue(SyncRepository.catalogRevision.value > revBeforeRestore)
+
+            // 4. Unchanged refresh MUST still hit the fast path without bumping catalogRevision.
+            val revBeforeUnchanged = SyncRepository.catalogRevision.value
+            val unchanged = refresh("")
+            assertEquals(initial.channelId, unchanged.channelId)
+            assertEquals(revBeforeUnchanged, SyncRepository.catalogRevision.value)
         } finally {
             db.close()
         }
@@ -171,6 +177,7 @@ class T02CatchupDisabledRegressionTest {
                 )
             }
             var includeExplicitZeroDuration = false
+            var streamListReads = 0
             val ok = OkHttpClient.Builder()
                 .dns(fakeDns())
                 .addInterceptor { chain ->
@@ -185,6 +192,7 @@ class T02CatchupDisabledRegressionTest {
                             .build()
                     }
                     val action = req.url.queryParameter("action").orEmpty()
+                    if (action == "get_live_streams") streamListReads++
                     val jsonBody = when (action) {
                         "" -> """{"user_info":{"auth":1,"status":"Active","max_connections":"2","exp_date":null},"server_info":{"timezone":"UTC"}}"""
                         "get_live_categories" -> """[{"category_id":"1","category_name":"News"}]"""
@@ -210,21 +218,52 @@ class T02CatchupDisabledRegressionTest {
             val repo = SyncRepository(db = db, secretProvider = secrets, httpClient = IptvHttpClient(ok))
 
             includeExplicitZeroDuration = false
+            val reads0 = streamListReads
             assertEquals(1, repo.syncAllEnabledSources().syncedSources)
+            assertTrue(streamListReads > reads0)
             val chInitial = db.channelDao().getBySource(source.id).single { it.tvgIdLower == "news1" }
             assertFalse(chInitial.catchupDisabled)
+            assertTrue(db.channelDao().getBySource(source.id).single { it.tvgIdLower == "sports1" }.hasCatchup)
 
             includeExplicitZeroDuration = true
+            val reads1 = streamListReads
+            val rev1 = SyncRepository.catalogRevision.value
             assertEquals(1, repo.syncAllEnabledSources().syncedSources)
+            assertTrue(streamListReads > reads1)
             val chDisabled = db.channelDao().getBySource(source.id).single { it.tvgIdLower == "news1" }
             assertEquals(chInitial.channelId, chDisabled.channelId)
             assertTrue(chDisabled.catchupDisabled, "Xtream archive-only tv_archive_duration=0 must persist catchupDisabled=true")
+            assertTrue(SyncRepository.catalogRevision.value > rev1)
+            assertTrue(db.channelDao().getBySource(source.id).single { it.tvgIdLower == "sports1" }.hasCatchup)
+            assertNull(
+                StreamUrlResolver.resolveCatchupPlayback(
+                    channel = chDisabled,
+                    program = EpgProgramEntity(
+                        sourceId = source.id,
+                        tvgIdLower = "news1",
+                        startEpochSec = 1_796_400_000L,
+                        endEpochSec = 1_796_403_600L,
+                        title = "Past",
+                    ),
+                    source = source,
+                    secrets = secrets.getSecrets(source.id),
+                    nowEpochSec = 1_796_410_000L,
+                ),
+            )
 
             includeExplicitZeroDuration = false
+            val reads2 = streamListReads
+            val rev2 = SyncRepository.catalogRevision.value
             assertEquals(1, repo.syncAllEnabledSources().syncedSources)
+            assertTrue(streamListReads > reads2)
             val chRestored = db.channelDao().getBySource(source.id).single { it.tvgIdLower == "news1" }
             assertEquals(chInitial.channelId, chRestored.channelId)
             assertFalse(chRestored.catchupDisabled, "Xtream reverting to omitted duration must persist catchupDisabled=false")
+            assertTrue(SyncRepository.catalogRevision.value > rev2)
+
+            val revUnchanged = SyncRepository.catalogRevision.value
+            assertEquals(1, repo.syncAllEnabledSources().syncedSources)
+            assertEquals(revUnchanged, SyncRepository.catalogRevision.value)
         } finally {
             db.close()
         }
@@ -245,18 +284,21 @@ class T02CatchupDisabledRegressionTest {
                 setSecrets(source.id, SourceSecrets(dispatcharrUrl = "https://dsp.example.com"))
             }
             var attrs = ""
+            var m3uReads = 0
             val ok = OkHttpClient.Builder()
                 .dns(fakeDns())
                 .addInterceptor { chain ->
                     val req = chain.request()
                     val path = req.url.encodedPath
                     val body = when {
-                        path.endsWith("/output/m3u") ->
+                        path.endsWith("/output/m3u") -> {
+                            m3uReads++
                             "#EXTM3U\n" +
                                 "#EXTINF:-1 tvg-id=\"ch1\" tvg-chno=\"1\" group-title=\"News\" $attrs,News 1\n" +
                                 "https://dsp.example.com/proxy/ts/stream/uuid-1\n" +
                                 "#EXTINF:-1 tvg-id=\"ch2\" tvg-chno=\"2\" group-title=\"Sports\" catchup=\"shift\" catchup-days=\"7\",Sports 2\n" +
                                 "https://dsp.example.com/proxy/ts/stream/uuid-2\n"
+                        }
                         else -> "<tv></tv>"
                     }
                     Response.Builder()
@@ -272,21 +314,52 @@ class T02CatchupDisabledRegressionTest {
             val repo = SyncRepository(db = db, secretProvider = secrets, httpClient = IptvHttpClient(ok))
 
             attrs = ""
+            val r0 = m3uReads
             assertEquals(1, repo.syncAllEnabledSources().syncedSources)
+            assertTrue(m3uReads > r0)
             val initial = db.channelDao().getBySource(source.id).single { it.tvgIdLower == "ch1" }
             assertFalse(initial.catchupDisabled)
+            assertTrue(db.channelDao().getBySource(source.id).single { it.tvgIdLower == "ch2" }.hasCatchup)
 
             attrs = """catchup-days="0""""
+            val r1 = m3uReads
+            val rev1 = SyncRepository.catalogRevision.value
             assertEquals(1, repo.syncAllEnabledSources().syncedSources)
+            assertTrue(m3uReads > r1)
             val disabled = db.channelDao().getBySource(source.id).single { it.tvgIdLower == "ch1" }
             assertEquals(initial.channelId, disabled.channelId)
             assertTrue(disabled.catchupDisabled, "Dispatcharr archive-only catchup-days=\"0\" must persist catchupDisabled=true")
+            assertTrue(SyncRepository.catalogRevision.value > rev1)
+            assertTrue(db.channelDao().getBySource(source.id).single { it.tvgIdLower == "ch2" }.hasCatchup)
+            assertNull(
+                StreamUrlResolver.resolveCatchupPlayback(
+                    channel = disabled,
+                    program = EpgProgramEntity(
+                        sourceId = source.id,
+                        tvgIdLower = "ch1",
+                        startEpochSec = 1_796_400_000L,
+                        endEpochSec = 1_796_403_600L,
+                        title = "Past",
+                    ),
+                    source = source,
+                    secrets = secrets.getSecrets(source.id),
+                    nowEpochSec = 1_796_410_000L,
+                ),
+            )
 
             attrs = ""
+            val r2 = m3uReads
+            val rev2 = SyncRepository.catalogRevision.value
             assertEquals(1, repo.syncAllEnabledSources().syncedSources)
+            assertTrue(m3uReads > r2)
             val restored = db.channelDao().getBySource(source.id).single { it.tvgIdLower == "ch1" }
             assertEquals(initial.channelId, restored.channelId)
             assertFalse(restored.catchupDisabled)
+            assertTrue(SyncRepository.catalogRevision.value > rev2)
+
+            val revUnchanged = SyncRepository.catalogRevision.value
+            assertEquals(1, repo.syncAllEnabledSources().syncedSources)
+            assertEquals(revUnchanged, SyncRepository.catalogRevision.value)
         } finally {
             db.close()
         }

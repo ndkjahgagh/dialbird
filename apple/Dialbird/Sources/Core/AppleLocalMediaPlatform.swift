@@ -18,6 +18,7 @@ final class AppleLocalMediaBookmarkManager: @unchecked Sendable {
 
     private let defaults: UserDefaults
     private let lock = NSLock()
+    private var retiredLeases: Set<String> = []
     private var playbackLeases: [String: (url: URL, scoped: Bool)] = [:]
 
     let deviceId: String
@@ -39,19 +40,44 @@ final class AppleLocalMediaBookmarkManager: @unchecked Sendable {
 
     /// Re-registers persisted user-granted bookmarks with `AppleStreamSecurity` on launch so previously
     /// indexed roots remain authorized for playback without re-prompting.
-    func restorePersistedSecurityGrants() {
-        let map = loadBookmarkMap()
-        let scopes = loadScopeMap()
-        for (ref, _) in map {
-            guard let resolved = resolveURL(forRef: ref) else { continue }
-            let isDir = scopes[ref] != LocalMediaRootEntity.companion.SCOPE_SINGLE_FILE
-            if isDir {
-                AppleStreamSecurity.registerGrantedLocalMediaRoot(id: ref, url: resolved.url)
-            } else {
+    func restorePersistedSecurityGrants(ownedRefs: Set<String>) {
+        #if !os(tvOS)
+        lock.lock()
+        defer { lock.unlock() }
+        var map = (defaults.dictionary(forKey: Self.bookmarksDefaultsKey) as? [String: String]) ?? [:]
+        let scopes = (defaults.dictionary(forKey: Self.scopesDefaultsKey) as? [String: String]) ?? [:]
+        var changed = false
+        for (ref, encoded) in map where ownedRefs.contains(ref) {
+            guard let resolved = Self.resolveBookmark(encoded) else { continue }
+            if let refreshed = resolved.refreshed {
+                map[ref] = refreshed.base64EncodedString()
+                changed = true
+            }
+            if scopes[ref] == LocalMediaRootEntity.companion.SCOPE_SINGLE_FILE {
                 AppleStreamSecurity.registerGrantedLocalMediaFile(id: ref, url: resolved.url)
+            } else {
+                AppleStreamSecurity.registerGrantedLocalMediaRoot(id: ref, url: resolved.url)
             }
         }
+        if changed { defaults.set(map, forKey: Self.bookmarksDefaultsKey) }
+        #endif
     }
+
+    #if !os(tvOS)
+    private static func resolveBookmark(_ encoded: String) -> (url: URL, refreshed: Data?)? {
+        guard let data = Data(base64Encoded: encoded) else { return nil }
+        var stale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale
+        ) else { return nil }
+        guard stale else { return (url, nil) }
+        let started = url.startAccessingSecurityScopedResource()
+        defer { if started { url.stopAccessingSecurityScopedResource() } }
+        return (url, try? url.bookmarkData(
+            options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil
+        ))
+    }
+    #endif
 
     /// Persists a read-only bookmark for a user-picked URL from SwiftUI `.fileImporter` and registers
     /// it with `AppleStreamSecurity` (`allowedRoots` for directories; exact file grant for single files).
@@ -88,12 +114,23 @@ final class AppleLocalMediaBookmarkManager: @unchecked Sendable {
         #endif
     }
 
+    /// A failed or cancelled mutation can leave either reference in the catalog.
+    func retireUnused(_ candidates: Set<String>, ownedRefs: [String], playing: Bool) {
+        for ref in candidates.subtracting(ownedRefs) {
+            forgetBookmark(ref: ref)
+            if !playing { releasePlaybackLease(forRef: ref) }
+        }
+    }
+
     /// Removes persisted bookmark metadata and revokes playback grants without touching user files on disk.
     func forgetBookmark(ref: String) {
-        releasePlaybackLease(forRef: ref)
-        AppleStreamSecurity.unregisterGrantedLocalMediaRoot(id: ref)
-        AppleStreamSecurity.unregisterGrantedLocalMediaFile(id: ref)
         lock.lock()
+        if playbackLeases[ref] != nil {
+            // The bookmark is no longer durable, but a playing item still owns the live grant.
+            retiredLeases.insert(ref)
+        } else {
+            Self.revokeGrant(ref)
+        }
         var map = (defaults.dictionary(forKey: Self.bookmarksDefaultsKey) as? [String: String]) ?? [:]
         map.removeValue(forKey: ref)
         defaults.set(map, forKey: Self.bookmarksDefaultsKey)
@@ -120,40 +157,40 @@ final class AppleLocalMediaBookmarkManager: @unchecked Sendable {
     func acquirePlaybackURL(forRef ref: String, isDirectory: Bool) -> URL? {
         guard let resolved = resolveURL(forRef: ref) else { return nil }
         let url = resolved.url
-        if isDirectory {
-            AppleStreamSecurity.registerGrantedLocalMediaRoot(id: ref, url: url)
-        } else {
-            AppleStreamSecurity.registerGrantedLocalMediaFile(id: ref, url: url)
-        }
         lock.lock()
+        defer { lock.unlock() }
+        // Resolution can overlap a successful forget. Never regrant an already retired reference.
+        if ref.hasPrefix(Self.bookmarkRefPrefix),
+           (defaults.dictionary(forKey: Self.bookmarksDefaultsKey) ?? [:])[ref] == nil { return nil }
         if let existing = playbackLeases[ref] {
-            let same = existing.url.standardizedFileURL.path == url.standardizedFileURL.path
-            if same {
-                lock.unlock()
-                return existing.url
-            }
-            playbackLeases.removeValue(forKey: ref)
-            lock.unlock()
+            if existing.url.standardizedFileURL.path == url.standardizedFileURL.path { return existing.url }
             #if !os(tvOS)
             if existing.scoped { existing.url.stopAccessingSecurityScopedResource() }
             #endif
-        } else {
-            lock.unlock()
         }
         #if !os(tvOS)
         let scoped = url.startAccessingSecurityScopedResource()
         #else
         let scoped = false
         #endif
-        lock.lock()
+        if isDirectory {
+            AppleStreamSecurity.registerGrantedLocalMediaRoot(id: ref, url: url)
+        } else {
+            AppleStreamSecurity.registerGrantedLocalMediaFile(id: ref, url: url)
+        }
         playbackLeases[ref] = (url: url, scoped: scoped)
-        lock.unlock()
         return url
+    }
+
+    private static func revokeGrant(_ ref: String) {
+        AppleStreamSecurity.unregisterGrantedLocalMediaRoot(id: ref)
+        AppleStreamSecurity.unregisterGrantedLocalMediaFile(id: ref)
     }
 
     func releasePlaybackLease(forRef ref: String) {
         lock.lock()
         let existing = playbackLeases.removeValue(forKey: ref)
+        if retiredLeases.remove(ref) != nil { Self.revokeGrant(ref) }
         lock.unlock()
         #if !os(tvOS)
         if let existing, existing.scoped {
@@ -168,6 +205,8 @@ final class AppleLocalMediaBookmarkManager: @unchecked Sendable {
         lock.lock()
         let all = Array(playbackLeases.values)
         playbackLeases.removeAll()
+        retiredLeases.forEach(Self.revokeGrant)
+        retiredLeases.removeAll()
         lock.unlock()
         #if !os(tvOS)
         for lease in all where lease.scoped {
@@ -185,31 +224,12 @@ final class AppleLocalMediaBookmarkManager: @unchecked Sendable {
         if trimmed.hasPrefix(Self.bookmarkRefPrefix) {
             #if !os(tvOS)
             guard let b64 = loadBookmarkMap()[trimmed],
-                  let data = Data(base64Encoded: b64) else {
-                return nil
-            }
-            var isStale = false
-            guard let url = try? URL(
-                resolvingBookmarkData: data,
-                options: [],
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            ) else {
-                return nil
-            }
+                  let resolved = Self.resolveBookmark(b64) else { return nil }
             let isDir = loadScopeMap()[trimmed] != LocalMediaRootEntity.companion.SCOPE_SINGLE_FILE
-            if isStale {
-                let started = url.startAccessingSecurityScopedResource()
-                if let refreshed = try? url.bookmarkData(
-                    options: .minimalBookmark,
-                    includingResourceValuesForKeys: nil,
-                    relativeTo: nil
-                ) {
-                    saveBookmarkData(refreshed, isDirectory: isDir, forRef: trimmed)
-                }
-                if started { url.stopAccessingSecurityScopedResource() }
+            if let data = resolved.refreshed {
+                saveBookmarkData(data, isDirectory: isDir, forRef: trimmed, replacing: b64)
             }
-            return (url, isDir)
+            return (resolved.url, isDir)
             #else
             return nil
             #endif
@@ -244,14 +264,6 @@ final class AppleLocalMediaBookmarkManager: @unchecked Sendable {
         return ""
     }
 
-    static func fileIdentifier(for url: URL) -> String {
-        let values = try? url.resourceValues(forKeys: [.fileResourceIdentifierKey])
-        if let id = values?.fileResourceIdentifier {
-            return String(describing: id)
-        }
-        return ""
-    }
-
     static func resolveSafeChildURL(rootURL: URL, relativePath: String) -> URL? {
         let clean = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty,
@@ -282,24 +294,34 @@ final class AppleLocalMediaBookmarkManager: @unchecked Sendable {
               let sizeNum = attrs[.size] as? NSNumber else {
             return ""
         }
-        let sizeBytes = sizeNum.int64Value
+        return fingerprint(
+            sizeBytes: sizeNum.int64Value,
+            read: { try handle.read(upToCount: $0) },
+            seek: { try handle.seek(toOffset: $0) }
+        )
+    }
+
+    static func fingerprint(
+        sizeBytes: Int64, read: (Int) throws -> Data?, seek: (UInt64) throws -> Void
+    ) -> String {
         guard sizeBytes >= 0 else { return "" }
         let sampleSize = Int(LocalMediaFingerprinter.shared.SAMPLE_WINDOW_BYTES)
-        let headCount = min(Int(clamping: sizeBytes), sampleSize)
-        let headData: Data
-        if headCount > 0 {
-            headData = (try? handle.read(upToCount: headCount)) ?? Data()
-        } else {
-            headData = Data()
+        func sample(_ count: Int) throws -> Data? {
+            var bytes = Data()
+            while bytes.count < count {
+                guard let chunk = try read(count - bytes.count), !chunk.isEmpty else { return nil }
+                bytes.append(chunk)
+            }
+            return bytes
         }
+        guard let headData = try? sample(min(Int(clamping: sizeBytes), sampleSize)) else { return "" }
         let tailData: Data
         if sizeBytes > Int64(sampleSize) {
-            let tailOffset = UInt64(max(0, sizeBytes - Int64(sampleSize)))
-            if (try? handle.seek(toOffset: tailOffset)) != nil {
-                tailData = (try? handle.read(upToCount: sampleSize)) ?? Data()
-            } else {
-                tailData = Data()
-            }
+            do {
+                try seek(UInt64(sizeBytes - Int64(sampleSize)))
+                guard let tail = try sample(sampleSize) else { return "" }
+                tailData = tail
+            } catch { return "" }
         } else {
             tailData = headData
         }
@@ -322,9 +344,13 @@ final class AppleLocalMediaBookmarkManager: @unchecked Sendable {
         return (defaults.dictionary(forKey: Self.scopesDefaultsKey) as? [String: String]) ?? [:]
     }
 
-    private func saveBookmarkData(_ data: Data, isDirectory: Bool, forRef ref: String) {
+    private func saveBookmarkData(_ data: Data, isDirectory: Bool, forRef ref: String, replacing old: String? = nil) {
         lock.lock()
         var map = (defaults.dictionary(forKey: Self.bookmarksDefaultsKey) as? [String: String]) ?? [:]
+        if let old, map[ref] != old {
+            lock.unlock()
+            return
+        }
         map[ref] = data.base64EncodedString()
         defaults.set(map, forKey: Self.bookmarksDefaultsKey)
         var scopes = (defaults.dictionary(forKey: Self.scopesDefaultsKey) as? [String: String]) ?? [:]
@@ -388,73 +414,11 @@ final class AppleLocalMediaPlatform: NSObject, AppleLocalMediaDelegate, @uncheck
         } ?? LocalRootProbeResult(permissionStatus: .disconnected, volumeId: "", displayName: "")
     }
 
-    func enumerateDirectoryEntries(platformAccessRef: String) -> [LocalMediaFsEntry] {
-        bookmarkManager.withScopedAccess(ref: platformAccessRef) { rootURL in
-            let rootResolved = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
-            let rootPrefix = rootResolved.hasSuffix("/") ? rootResolved : "\(rootResolved)/"
-            let keys: [URLResourceKey] = [
-                .isDirectoryKey,
-                .fileSizeKey,
-                .contentModificationDateKey,
-                .isReadableKey,
-                .fileResourceIdentifierKey,
-                .contentTypeKey,
-            ]
-            var results: [LocalMediaFsEntry] = []
-
-            let enumerator = FileManager.default.enumerator(
-                at: rootURL,
-                includingPropertiesForKeys: keys,
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) { failedURL, err in
-                let failedResolved = failedURL.resolvingSymlinksInPath().standardizedFileURL.path
-                let rel = failedResolved.hasPrefix(rootPrefix)
-                    ? String(failedResolved.dropFirst(rootPrefix.count))
-                    : failedURL.lastPathComponent
-                results.append(
-                    LocalMediaFsEntry(
-                        providerFileId: "",
-                        relativePath: rel,
-                        fileName: failedURL.lastPathComponent,
-                        isDirectory: true,
-                        sizeBytes: 0,
-                        modifiedEpochMs: 0,
-                        mimeType: "",
-                        accessible: false,
-                        inaccessibleReason: err.localizedDescription
-                    )
-                )
-                return true
-            }
-
-            while let item = enumerator?.nextObject() as? URL {
-                let itemResolved = item.resolvingSymlinksInPath().standardizedFileURL.path
-                guard itemResolved.hasPrefix(rootPrefix) else { continue }
-                let rel = String(itemResolved.dropFirst(rootPrefix.count))
-                guard !rel.isEmpty else { continue }
-                let vals = try? item.resourceValues(forKeys: Set(keys))
-                let isDir = vals?.isDirectory ?? false
-                let readable = vals?.isReadable ?? FileManager.default.isReadableFile(atPath: item.path)
-                let size = Int64(vals?.fileSize ?? 0)
-                let modMs = Int64(((vals?.contentModificationDate?.timeIntervalSince1970) ?? 0) * 1000.0)
-                let mime = vals?.contentType?.preferredMIMEType ?? ""
-                let fileId = vals?.fileResourceIdentifier.map { String(describing: $0) } ?? ""
-                results.append(
-                    LocalMediaFsEntry(
-                        providerFileId: fileId,
-                        relativePath: rel,
-                        fileName: item.lastPathComponent,
-                        isDirectory: isDir,
-                        sizeBytes: size,
-                        modifiedEpochMs: modMs,
-                        mimeType: mime,
-                        accessible: readable,
-                        inaccessibleReason: readable ? "" : "Permission denied"
-                    )
-                )
-            }
-            return results
-        } ?? []
+    func openDirectory(platformAccessRef: String) -> AppleLocalMediaDirectoryCursor? {
+        guard let resolved = bookmarkManager.resolveURL(forRef: platformAccessRef), resolved.isDirectory else {
+            return nil
+        }
+        return LocalMediaDirectoryCursor(root: resolved.url)
     }
 
     func inspectSingleFile(platformAccessRef: String) -> LocalMediaFsEntry? {
@@ -537,4 +501,81 @@ final class AppleLocalMediaPlatform: NSObject, AppleLocalMediaDelegate, @uncheck
         }
         return targetURL.absoluteString
     }
+}
+
+/// Used serially by the Kotlin scanner. The scope lasts only until completion or cancellation.
+final class LocalMediaDirectoryCursor: NSObject, AppleLocalMediaDirectoryCursor {
+    private static let keys: Set<URLResourceKey> = [
+        .isDirectoryKey, .fileSizeKey, .contentModificationDateKey,
+        .isReadableKey, .fileResourceIdentifierKey, .contentTypeKey
+    ]
+    private let root: URL
+    private var enumerator: FileManager.DirectoryEnumerator?
+    private var scoped = false
+    private var failed = false
+    private var rootPrefix = ""
+
+    init?(root: URL) {
+        self.root = root
+        super.init()
+        #if !os(tvOS)
+        scoped = root.startAccessingSecurityScopedResource()
+        #endif
+        guard rootIsAvailable else { return nil }
+        let path = root.resolvingSymlinksInPath().standardizedFileURL.path
+        rootPrefix = path.hasSuffix("/") ? path : path + "/"
+        enumerator = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: Array(Self.keys),
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) { [weak self] _, _ in
+            self?.failed = true
+            return false
+        }
+        guard enumerator != nil, !failed else { return nil }
+    }
+
+    private var rootIsAvailable: Bool {
+        var directory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: root.path, isDirectory: &directory)
+            && directory.boolValue && FileManager.default.isReadableFile(atPath: root.path)
+    }
+
+    func readBatch(limit: Int32) -> [LocalMediaFsEntry]? {
+        guard let enumerator, !failed, limit > 0 else { return nil }
+        var entries: [LocalMediaFsEntry] = []
+        while entries.count < Int(limit) {
+            guard let value = enumerator.nextObject() else {
+                return !failed && rootIsAvailable ? entries : nil
+            }
+            guard !failed, let item = value as? URL else { return nil }
+            let path = item.resolvingSymlinksInPath().standardizedFileURL.path
+            guard path.hasPrefix(rootPrefix), path.count > rootPrefix.count else { continue }
+            guard let attrs = try? item.resourceValues(forKeys: Self.keys),
+                  let isDirectory = attrs.isDirectory else { return nil }
+            let readable = attrs.isReadable ?? FileManager.default.isReadableFile(atPath: item.path)
+            if isDirectory && !readable { return nil }
+            entries.append(LocalMediaFsEntry(
+                providerFileId: attrs.fileResourceIdentifier.map { String(describing: $0) } ?? "",
+                relativePath: String(path.dropFirst(rootPrefix.count)),
+                fileName: item.lastPathComponent,
+                isDirectory: isDirectory,
+                sizeBytes: Int64(attrs.fileSize ?? 0),
+                modifiedEpochMs: Int64((attrs.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000),
+                mimeType: attrs.contentType?.preferredMIMEType ?? "",
+                accessible: readable,
+                inaccessibleReason: readable ? "" : "Permission denied"
+            ))
+        }
+        return entries
+    }
+
+    func close() {
+        enumerator = nil
+        #if !os(tvOS)
+        if scoped { root.stopAccessingSecurityScopedResource() }
+        #endif
+        scoped = false
+    }
+
+    deinit { close() }
 }

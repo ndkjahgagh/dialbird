@@ -30,7 +30,14 @@ class DialogInsetsDeviceTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
     @Test
-    fun lateVisibleBarsOnFirstFocusedDrawAreHiddenWithoutFightingLaterChanges() {
+    fun lateVisibleBarsOnFirstFocusedDrawAreHiddenWithoutFightingLaterChanges() =
+        verifyBarTransfer(restoreDelayMs = 0)
+
+    @Test
+    fun fullBarRestoreAfterAnInitiallyHiddenFrameIsRecovered() =
+        verifyBarTransfer(restoreDelayMs = 420)
+
+    private fun verifyBarTransfer(restoreDelayMs: Long) {
         val status = WindowInsetsCompat.Type.statusBars()
         val navigation = WindowInsetsCompat.Type.navigationBars()
         val keepAwake = mutableStateOf(false)
@@ -52,11 +59,17 @@ class DialogInsetsDeviceTest {
                 DisposableEffect(decor, focused) {
                     // Reproduce a late visibility change after focus without surrendering
                     // control of the bars. The IME can arrive without granting new bar bits.
+                    val restore = Runnable {
+                        checkNotNull(ViewCompat.getWindowInsetsController(decor)).show(status or navigation)
+                        decor.postOnAnimation { restored = decor }
+                    }
                     val pending = if (focused && restored == null) decor.doOnPreDraw {
-                        checkNotNull(ViewCompat.getWindowInsetsController(it)).show(status or navigation)
-                        it.postOnAnimation { restored = it }
+                        if (restoreDelayMs == 0L) restore.run() else decor.postDelayed(restore, restoreDelayMs)
                     } else null
-                    onDispose { pending?.removeListener() }
+                    onDispose {
+                        pending?.removeListener()
+                        decor.removeCallbacks(restore)
+                    }
                 }
             }
         }

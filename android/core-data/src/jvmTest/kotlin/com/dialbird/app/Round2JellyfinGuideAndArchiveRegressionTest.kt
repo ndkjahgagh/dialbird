@@ -283,9 +283,9 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
 
     @Test
     fun recheckP02AndP04_rejectsConflictingInnerUrlAndPreservesUnavailableForcedSubtitle() = runBlocking {
-        // P02: Conflicting inner MediaSourceId=A when pinned to B on forced transcode must throw IllegalStateException.
+        // P02: Conflicting inner MediaSourceId=A when pinned to B on forced transcode must throw IOException subclass.
         val conflictingJson = """{"PlaySessionId":"s","MediaSources":[{"Id":"B","Bitrate":4000000,"Container":"mkv","SupportsDirectPlay":true,"TranscodingUrl":"/Videos/film/master.m3u8?MediaSourceId=A","DefaultSubtitleStreamIndex":4,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"hevc"},{"Index":4,"Type":"Subtitle","IsExternal":true,"DeliveryUrl":"/subs/4.srt","IsDefault":true,"Codec":"srt"},{"Index":5,"Type":"Subtitle","IsExternal":true,"IsForced":true,"Codec":"srt"}]}]}"""
-        assertFailsWith<IllegalStateException> {
+        val conflictErr = assertFailsWith<JellyfinClient.ConflictingMediaSourceIdException> {
             JellyfinClient.parsePlaybackInfoResponse(
                 serverUrl = "https://jf.example.com",
                 itemId = "film",
@@ -297,6 +297,7 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
                 preferredMediaSourceId = "B",
             )
         }
+        assertTrue(conflictErr is IOException)
 
         // P04: External default track 4 (with DeliveryUrl) + forced track 5 (missing DeliveryUrl)
         val validSourceJson = """{"PlaySessionId":"s","MediaSources":[{"Id":"B","Bitrate":4000000,"Container":"mkv","SupportsDirectPlay":true,"TranscodingUrl":"/Videos/film/master.m3u8?MediaSourceId=B&VideoCodec=h264","DefaultSubtitleStreamIndex":4,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"hevc"},{"Index":4,"Type":"Subtitle","IsExternal":true,"DeliveryUrl":"/subs/4.srt","IsDefault":true,"Language":"eng","DisplayTitle":"English Default","Codec":"srt"},{"Index":5,"Type":"Subtitle","IsExternal":true,"IsForced":true,"Language":"eng","DisplayTitle":"English Forced","Codec":"srt"}]}]}"""
@@ -329,7 +330,8 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
 
         val warning = VodDownloadManager.missingMandatorySubtitleWarning(sidecars)
         assertNotNull(warning)
-        assertTrue("English Forced" in warning && "forced" in warning, "Unexpected warning: $warning")
+        assertTrue("English Forced" in warning && "forced" in warning && "server provided no download URL" in warning, "Unexpected warning: $warning")
+        assertFalse("English Default" in warning, "Optional default track must not appear in warning: $warning")
 
         // Distinct readiness policy: an optional default track failing alone does NOT emit a mandatory warning,
         // whereas explicitly selecting that same track DOES trigger a mandatory warning.
@@ -429,10 +431,12 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
         val base = 1_798_671_600L // 2026-12-30 23:00:00 UTC
         val xml = """
             <tv>
+              <channel id="ch181clip"><display-name>Clip Alias</display-name></channel>
               <programme channel="ch181" start="${xmltvUtc(base)}" stop="${xmltvUtc(base)}"><title>Zero Duration Show</title></programme>
               <programme channel="ch181" start="${xmltvUtc(base + 7_200L)}" stop="${xmltvUtc(base + 10_800L)}"><title>After Two Hour Gap</title></programme>
               <programme channel="ch181clip" start="${xmltvUtc(base)}" stop="${xmltvUtc(base)}"><title>Clipped Zero Duration</title></programme>
-              <programme channel="ch181clip" start="${xmltvUtc(base + 1_800L)}" stop="${xmltvUtc(base + 5_400L)}"><title>Thirty Min Later</title></programme>
+              <programme channel="Clip Alias" start="${xmltvUtc(base + 1_800L)}" stop="${xmltvUtc(base + 5_400L)}"><title>Thirty Min Later Alias</title></programme>
+              <programme channel="chinverted" start="${xmltvUtc(base)}" stop="${xmltvUtc(base - 1_800L)}"><title>Inverted Stop Show</title></programme>
               <programme channel="chmissing" start="${xmltvUtc(base)}"><title>Missing Stop Before Gap</title></programme>
               <programme channel="chmissing" start="${xmltvUtc(base + 7_200L)}" stop="${xmltvUtc(base + 10_800L)}"><title>Next After Gap</title></programme>
             </tv>
@@ -441,9 +445,10 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
         XmltvStreamParser.parseAndStreamBatches(
             source = Buffer().writeUtf8(xml),
             sourceId = "dsp",
-            activeTvgIdsLower = setOf("ch181", "ch181clip", "chmissing"),
+            activeTvgIdsLower = setOf("ch181", "ch181clip", "chinverted", "chmissing"),
             windowStartEpochSec = base - 3_600L,
             windowEndEpochSec = base + 86_400L,
+            displayNameToTvgIdLower = mapOf("clip alias" to "ch181clip"),
         ) { rows.addAll(it) }
 
         // Ch 181: 23:00..23:00 -> inferred 1h (23:00..00:00), NOT stretched to 01:00; 01:00..02:00 is explicit.
@@ -456,10 +461,18 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
         assertEquals(base + 10_800L, ch181Second.endEpochSec)
         assertFalse(ch181Second.isEndTimeInferred)
 
-        // Clipped case: equal start/stop followed 30m later clips to 30m while keeping isEndTimeInferred=true.
+        // B-M11: Equal start/stop followed 30m later by an alias-spelled successor clips to 30m and keeps successor!
         val clipped = rows.single { it.tvgIdLower == "ch181clip" && it.title == "Clipped Zero Duration" }
+        val aliasSuccessor = rows.single { it.tvgIdLower == "ch181clip" && it.title == "Thirty Min Later Alias" }
         assertEquals(base + 1_800L, clipped.endEpochSec)
         assertTrue(clipped.isEndTimeInferred)
+        assertEquals(base + 1_800L, aliasSuccessor.startEpochSec)
+        assertFalse(aliasSuccessor.isEndTimeInferred)
+
+        // Inverted stop (< start) is marked inferred with 1h fallback.
+        val inverted = rows.single { it.tvgIdLower == "chinverted" }
+        assertEquals(base + 3_600L, inverted.endEpochSec)
+        assertTrue(inverted.isEndTimeInferred)
 
         // Missing stop followed by 2h gap: capped at 1h fallback without stretching across the gap.
         val missing = rows.single { it.tvgIdLower == "chmissing" && it.title == "Missing Stop Before Gap" }
@@ -490,14 +503,24 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
         for (h in 0 until 18) {
             rows += EpgProgramDepthRow("short18", now + h * 3_600L, now + (h + 1) * 3_600L, false)
         }
+        // 6) 61s gap MUST NOT bridge seam.
+        rows += EpgProgramDepthRow("gap61", now, now + 3_539L, false)
+        rows += EpgProgramDepthRow("gap61", now + 3_600L, now + 7_200L, false)
+        // 7) B-M12: Single 1h show, 12h Daytime/Overnight multi-row station, and 12h marathon on a 7-day station
+        //    must NOT be miscounted as singleBlockStationCount.
+        rows += EpgProgramDepthRow("onehour", now, now + 3_600L, false)
+        rows += EpgProgramDepthRow("daynight", now, now + 12L * 3_600L, false)
+        rows += EpgProgramDepthRow("daynight", now + 12L * 3_600L, now + 24L * 3_600L, false)
+        rows += EpgProgramDepthRow("marathon", now, now + 12L * 3_600L, false)
+        rows += EpgProgramDepthRow("marathon", now + 12L * 3_600L, now + 13L * 3_600L, false)
 
         val metrics = SyncRepository.computeGuideDepthMetrics(rows, now)
         assertEquals(
             GuideDepthMetrics(
-                onNowCount = 5, // normal, ch35, ch181, ch68, short18
-                hasImmediateNextCount = 3, // normal, ch35 (60s seam bridged!), short18 (NOT ch181 1h gap, NOT ch68 single-block)
-                continuous24hCount = 3, // normal, ch35 (60s seam bridged!), ch68 (33h block covers 24h)
-                singleBlockStationCount = 1, // ch68 only
+                onNowCount = 9, // normal, ch35, ch181, ch68, short18, gap61, onehour, daynight, marathon
+                hasImmediateNextCount = 5, // normal, ch35, short18, daynight, marathon (NOT ch181, ch68, gap61, onehour)
+                continuous24hCount = 4, // normal, ch35, ch68, daynight
+                singleBlockStationCount = 1, // ch68 ONLY
                 inferredEndCount = 1, // ch181 inferred row
             ),
             metrics,
@@ -603,7 +626,12 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
             assertEquals(entry1.logoDiagnostics, summary.logoDiagnostics)
 
             // Preserve runtime artwork load failure count when upstream playlist fixes 1 missing logo.
-            health.recordLogoDiagnostics(source.id, source.name, entry1.logoDiagnostics.copy(logoLoadFailureCount = 2))
+            health.recordLogoDiagnostics(
+                source.id,
+                source.name,
+                entry1.logoDiagnostics.copy(logoLoadFailureCount = 2),
+                nowMs = now * 1000L,
+            )
             m3uBody = buildM3u(logoMaxIdx = 7)
             assertEquals(1, repo.syncAllEnabledSources().syncedSources)
             assertEquals(
@@ -613,6 +641,8 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
 
             // Horizon shrink: all 10 stations stay present, but future rows collapse to 1h -> MUST BE HELD!
             val rowsBeforeShrink = db.epgProgramDao().countForSource(source.id)
+            val depthBeforeShrink = health.snapshot()[source.id]?.depthMetrics
+            val etagBeforeShrink = db.playlistSourceDao().getById(source.id)?.epgEtag
             epgEtag = "\"shrunk-1h\""
             epgBody = buildString {
                 append("<tv>")
@@ -625,8 +655,62 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
             assertEquals(1, shrinkSummary.failedSources)
             assertTrue(health.snapshot()[source.id]?.hasHeldGuideFeed == true)
             assertEquals(rowsBeforeShrink, db.epgProgramDao().countForSource(source.id))
+            assertEquals(etagBeforeShrink, db.playlistSourceDao().getById(source.id)?.epgEtag)
+            assertEquals(depthBeforeShrink, health.snapshot()[source.id]?.depthMetrics)
         } finally {
             db.close()
         }
+    }
+
+    @Test
+    fun p04_crossOriginAndUnsupportedSubtitlesPreservedAndDecodeRejectsTraversalOrRelativeUrls() {
+        // B-H7: Cross-origin forced subtitle and unsupported external codec must be preserved as unavailable.
+        val raw = """{"PlaySessionId":"s","MediaSources":[{"Id":"B","Bitrate":4000000,"Container":"mkv","SupportsDirectPlay":true,"MediaStreams":[
+            {"Index":0,"Type":"Video","Codec":"hevc"},
+            {"Index":4,"Type":"Subtitle","IsExternal":true,"IsForced":true,"Language":"eng","DisplayTitle":"Cross Origin Forced","Codec":"srt","DeliveryUrl":"https://evil.cdn.example/forced.srt"},
+            {"Index":5,"Type":"Subtitle","IsExternal":true,"IsForced":true,"Language":"eng","DisplayTitle":"PGS Forced","Codec":"pgssub","DeliveryUrl":"/subs/5.sup"},
+            {"Index":6,"Type":"Subtitle","IsExternal":true,"IsForced":true,"Language":"eng","DisplayTitle":"Missing URL Forced","Codec":"srt"}
+        ]}]}"""
+        val plan = JellyfinClient.parsePlaybackInfoResponse(
+            serverUrl = "https://jf.example.com",
+            itemId = "film",
+            rawJson = raw,
+            maxBitrateBps = 8_000_000,
+            authHeaderValue = "",
+            allowPrivateLan = false,
+            preferredMediaSourceId = "B",
+        )
+        assertEquals(3, plan.externalSubtitles.size)
+        assertEquals("unsafe_or_cross_origin_delivery_url", plan.externalSubtitles.single { it.index == 4 }.unavailableReason)
+        assertEquals("unsupported_subtitle_codec", plan.externalSubtitles.single { it.index == 5 }.unavailableReason)
+        assertEquals("missing_delivery_url", plan.externalSubtitles.single { it.index == 6 }.unavailableReason)
+
+        val sidecars = OfflineSidecarCodec.decode(OfflineSidecarCodec.encodeJellyfinSubtitles(plan.externalSubtitles))
+        assertEquals(OfflineSubtitleReadiness.INCOMPLETE_MANDATORY, OfflineSidecarCodec.evaluateReadiness(sidecars))
+        val warning = assertNotNull(OfflineSidecarCodec.missingMandatorySubtitleWarning(sidecars))
+        assertTrue("Cross Origin Forced (forced) — server download URL blocked" in warning, warning)
+        assertTrue("PGS Forced (forced) — unsupported subtitle format" in warning, warning)
+        assertTrue("Missing URL Forced (forced) — server provided no download URL" in warning, warning)
+
+        // B-M10: Relative server path, non-HTTP scheme, and traversal path must never promote to STATE_ACQUIRED.
+        val suspiciousJson = """[
+            {"streamId":1,"url":"/subs/4.srt","acquisitionState":"PENDING","isMandatory":true},
+            {"streamId":2,"url":"ftp://host/sub.srt","acquisitionState":"PENDING","isMandatory":true},
+            {"streamId":3,"url":"../../secret.srt","acquisitionState":"PENDING","isMandatory":true},
+            {"streamId":4,"url":"sub_ok.srt","acquisitionState":"PENDING","isMandatory":true}
+        ]"""
+        val decoded = OfflineSidecarCodec.decode(suspiciousJson)
+        assertEquals(OfflineSubtitleSidecar.STATE_MISSING, decoded.single { it.streamId == 1L }.acquisitionState)
+        assertEquals(OfflineSubtitleSidecar.STATE_MISSING, decoded.single { it.streamId == 2L }.acquisitionState)
+        assertEquals(OfflineSubtitleSidecar.STATE_MISSING, decoded.single { it.streamId == 3L }.acquisitionState)
+        assertEquals(OfflineSubtitleSidecar.STATE_ACQUIRED, decoded.single { it.streamId == 4L }.acquisitionState)
+        assertEquals(1, OfflineSidecarCodec.acquiredSidecars(suspiciousJson).size)
+
+        // Corrupted envelope JSON starting with '{' must be preserved verbatim by withSidecarStatus.
+        val corruptEnvelope = "{broken-json-keep-me"
+        assertEquals(
+            corruptEnvelope,
+            OfflineDownloadMetadataCodec.withSidecarStatus(corruptEnvelope, hasFailedMandatorySidecars = true, failedSidecarCount = 1),
+        )
     }
 }

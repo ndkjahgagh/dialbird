@@ -1,6 +1,7 @@
 package com.dialbird.app.localmedia
 
 import com.dialbird.app.data.config.PlatformCrypto
+import com.dialbird.app.data.platformNormalizeNfc
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.LocalMediaAssetEntity
 import com.dialbird.app.data.db.LocalMediaEditionEntity
@@ -46,16 +47,42 @@ class LocalMediaScanner(
         batchSize: Int = DEFAULT_BATCH_SIZE,
         onProgress: (LocalMediaScanProgress) -> Unit = {},
     ): LocalMediaScanProgress = mutexForRoot(rootId).withLock {
-        scanRootLocked(rootId = rootId, batchSize = batchSize.coerceIn(1, MAX_BATCH_SIZE), onProgress = onProgress)
+        scanRootLocked(
+            rootId = rootId,
+            batchSize = batchSize.coerceIn(1, MAX_BATCH_SIZE),
+            onProgress = onProgress,
+            candidateRoot = null,
+        )
+    }
+
+    /**
+     * Scans [rootId] against an unpersisted [candidateRoot] binding (used by `reconnectRoot`) so
+     * the new `platformAccessRef` and `STATUS_GRANTED` are persisted only when `finalizeCompleteScan`
+     * commits atomically — preventing process death mid-scan from stranding an unverified binding.
+     */
+    internal suspend fun scanRootWithDeferredRootUpdate(
+        rootId: String,
+        candidateRoot: LocalMediaRootEntity,
+        batchSize: Int = DEFAULT_BATCH_SIZE,
+        onProgress: (LocalMediaScanProgress) -> Unit = {},
+    ): LocalMediaScanProgress = mutexForRoot(rootId).withLock {
+        scanRootLocked(
+            rootId = rootId,
+            batchSize = batchSize.coerceIn(1, MAX_BATCH_SIZE),
+            onProgress = onProgress,
+            candidateRoot = candidateRoot,
+        )
     }
 
     private suspend fun scanRootLocked(
         rootId: String,
         batchSize: Int,
         onProgress: (LocalMediaScanProgress) -> Unit,
+        candidateRoot: LocalMediaRootEntity?,
     ): LocalMediaScanProgress {
         val dao = db.localMediaDao()
-        val initialRoot = dao.getRootById(rootId)
+        val deferRootCommit = candidateRoot != null
+        val initialRoot = candidateRoot ?: dao.getRootById(rootId)
             ?: return LocalMediaScanProgress(
                 rootId = rootId,
                 isRunning = false,
@@ -117,14 +144,16 @@ class LocalMediaScanner(
             ).also(onProgress)
         }
 
-        val effectiveVolumeId = initialRoot.volumeId.trim().ifBlank { probe.volumeId.trim() }
+        val effectiveVolumeId = initialRoot.volumeId.trim()
         val activeRoot = initialRoot.copy(
             permissionStatus = LocalMediaRootEntity.STATUS_GRANTED,
             volumeId = effectiveVolumeId,
             displayName = initialRoot.displayName.ifBlank { probe.displayName.ifBlank { initialRoot.platformAccessRef } },
             updatedAtEpochMs = nowMs(),
         )
-        dao.upsertRoot(activeRoot)
+        if (!deferRootCommit) {
+            dao.upsertRoot(activeRoot)
+        }
 
         val existingAssets = dao.getAssetsForRoot(rootId)
         val existingEditions = dao.getEditionsForRoot(rootId)
@@ -142,6 +171,7 @@ class LocalMediaScanner(
             existingAssets = existingAssets,
             existingEditions = existingEditions,
             existingTracksByEdition = existingTracksByEdition,
+            deferRootCommit = deferRootCommit,
         )
 
         try {
@@ -205,14 +235,16 @@ class LocalMediaScanner(
                 isCanceled = true,
                 completed = false,
             )
-            withContext(NonCancellable) {
-                dao.upsertRoot(
-                    activeRoot.copy(
-                        lastScanCount = state.scannedCount,
-                        lastSkippedCount = state.skippedEntries.size,
-                        updatedAtEpochMs = nowMs(),
-                    ),
-                )
+            if (!deferRootCommit) {
+                withContext(NonCancellable) {
+                    dao.upsertRoot(
+                        activeRoot.copy(
+                            lastScanCount = state.scannedCount,
+                            lastSkippedCount = state.skippedEntries.size,
+                            updatedAtEpochMs = nowMs(),
+                        ),
+                    )
+                }
             }
             onProgress(canceled)
             throw ce
@@ -256,10 +288,12 @@ class LocalMediaScanner(
 
         for (entry in rawBatch) {
             currentCoroutineContext().ensureActive()
-            val normPath = LocalMediaPathUtils.normalizeRelativePath(
-                entry.relativePath.ifBlank { entry.fileName },
+            val normPath = platformNormalizeNfc(
+                LocalMediaPathUtils.normalizeRelativePath(
+                    entry.relativePath.ifBlank { entry.fileName },
+                ),
             )
-            val fileName = entry.fileName.ifBlank { LocalMediaPathUtils.fileNameOf(normPath) }
+            val fileName = platformNormalizeNfc(entry.fileName.ifBlank { LocalMediaPathUtils.fileNameOf(normPath) })
             if (!entry.accessible) {
                 state.skippedEntries.add(
                     LocalSkippedEntry(
@@ -301,6 +335,7 @@ class LocalMediaScanner(
                     providerFileId = entry.providerFileId.trim(),
                     relativePath = normPath,
                     parentDir = parentDir,
+                    parentDirLower = parentDir.lowercase(),
                     fileName = fileName,
                     fileNameLower = fileName.lowercase(),
                     sizeBytes = entry.sizeBytes.coerceAtLeast(0L),
@@ -328,8 +363,7 @@ class LocalMediaScanner(
             val resolution = reconcileCandidate(state, cand, now)
             for (asset in resolution.assetsToUpsert) {
                 batchAssetsToUpsert[asset.assetId] = asset
-                state.workingAssetsById[asset.assetId] = asset
-                state.lastBatchDirs.add(LocalMediaPathUtils.parentDirectoryOf(asset.relativePath))
+                state.recordAsset(asset)
             }
         }
 
@@ -349,7 +383,7 @@ class LocalMediaScanner(
         val prov = providerFileId.trim()
         val candidate = when {
             prov.isNotEmpty() -> state.existingByProviderId[prov]?.singleOrNull()
-            else -> state.existingByRelPath[normPath]?.singleOrNull()
+            else -> state.existingByRelPath[normPath.lowercase()]?.singleOrNull()
         } ?: return null
         if (candidate.availabilityStatus != LocalMediaAssetEntity.AVAILABILITY_AVAILABLE) return null
         if (candidate.contentFingerprint.isBlank()) return null
@@ -426,7 +460,7 @@ class LocalMediaScanner(
         // From here on, candidate has NO unique providerFileId.
         // Detect collisions on (1) same directory + same filename, (2) same non-blank fingerprint,
         // or (3) same filename across directories when fingerprints cannot disambiguate.
-        val sameDirNameAll = state.incomingByDirAndFileName[cand.parentDir to cand.fileNameLower].orEmpty()
+        val sameDirNameAll = state.incomingByDirAndFileName[cand.parentDirLower to cand.fileNameLower].orEmpty()
         val sameDirNameColliders = if (sameDirNameAll.size > 1) {
             sameDirNameAll.filter { it.providerFileId.isEmpty() }
         } else {
@@ -479,7 +513,7 @@ class LocalMediaScanner(
 
         // Priority 2: Exact relativePath match (when unique among existing assets, not ambiguous on fingerprint,
         // and the original asset's fingerprint has not relocated to another incoming file in this scan).
-        val existingAtPath = state.existingByRelPath[cand.relativePath]?.singleOrNull()
+        val existingAtPath = state.existingByRelPath[cand.relativePath.lowercase()]?.singleOrNull()
         if (existingAtPath != null && existingAtPath.assetId !in state.claimedExistingIds) {
             val fpConflictWithMultipleExisting = cand.contentFingerprint.isNotEmpty() &&
                 (state.existingByFingerprint[cand.contentFingerprint]?.size ?: 0) > 1 &&
@@ -671,9 +705,11 @@ class LocalMediaScanner(
         val tracksByEdition = LinkedHashMap<String, List<LocalMediaTrackEntity>>()
 
         for (dir in directories) {
-            val dirAssets = state.workingAssetsById.values.filter {
-                LocalMediaPathUtils.parentDirectoryOf(it.relativePath) == dir &&
-                    it.availabilityStatus != LocalMediaAssetEntity.AVAILABILITY_MISSING
+            currentCoroutineContext().ensureActive()
+            val dirAssets = state.assetsByDirectory[dir].orEmpty().mapNotNull { id ->
+                state.workingAssetsById[id]?.takeUnless {
+                    it.availabilityStatus == LocalMediaAssetEntity.AVAILABILITY_MISSING
+                }
             }
             val (editions, tracksMap) = buildDirectoryEditionsAndTracks(state, dirAssets, now)
             editionsToUpsert.addAll(editions)
@@ -691,13 +727,15 @@ class LocalMediaScanner(
                     dao.upsertTracks(tracks)
                 }
             }
-            dao.upsertRoot(
-                state.root.copy(
-                    lastScanCount = state.scannedCount,
-                    lastSkippedCount = state.skippedEntries.size,
-                    updatedAtEpochMs = now,
-                ),
-            )
+            if (!state.deferRootCommit) {
+                dao.upsertRoot(
+                    state.root.copy(
+                        lastScanCount = state.scannedCount,
+                        lastSkippedCount = state.skippedEntries.size,
+                        updatedAtEpochMs = now,
+                    ),
+                )
+            }
         }
     }
 
@@ -712,15 +750,17 @@ class LocalMediaScanner(
 
         val skippedPaths = state.skippedEntries
             .map { LocalMediaPathUtils.normalizeRelativePath(it.relativePath) }
-            .filter { it.isNotEmpty() }
+            .filterTo(HashSet()) { it.isNotEmpty() }
 
         // Mark unclaimed existing assets as MISSING unless flagged AMBIGUOUS or located beneath an inaccessible skipped path.
         for (existing in state.existingAssets) {
             if (existing.assetId in state.claimedExistingIds) continue
             val existingNormPath = LocalMediaPathUtils.normalizeRelativePath(existing.relativePath)
-            val underSkippedPath = skippedPaths.any { skipped ->
-                existingNormPath == skipped || existingNormPath.startsWith("$skipped/")
+            var path = if (skippedPaths.isEmpty()) "" else existingNormPath
+            while (path.isNotEmpty() && path !in skippedPaths) {
+                path = path.substringBeforeLast('/', "")
             }
+            val underSkippedPath = path.isNotEmpty()
             val targetStatus = when {
                 existing.assetId in state.ambiguousExistingIds -> LocalMediaAssetEntity.AVAILABILITY_AMBIGUOUS
                 underSkippedPath -> LocalMediaAssetEntity.AVAILABILITY_DISCONNECTED
@@ -841,7 +881,9 @@ class LocalMediaScanner(
             val assigned = state.assignEditionId(partIds)
             val prevEdition = state.existingEditionsById[assigned]
             val originalParts = partIds.mapNotNull { videosById[it] }
-            val externalIds = LocalMediaExternalIdParser.extractExternalIdsForParts(originalParts)
+            val hasIdConflict = LocalMediaExternalIdParser.hasConflictingExternalIds(originalParts)
+            val externalIds = if (hasIdConflict) emptyMap() else LocalMediaExternalIdParser.extractExternalIdsForParts(originalParts)
+            val effectiveConfidence = if (hasIdConflict) LocalMediaEditionEntity.CONFIDENCE_AMBIGUOUS else resolved.matchConfidence
             val entity = LocalMediaEditionEntity(
                 editionId = assigned,
                 rootId = state.root.rootId,
@@ -851,7 +893,7 @@ class LocalMediaScanner(
                 year = resolved.year,
                 durationMs = prevEdition?.durationMs ?: 0L,
                 orderedPartAssetIdsJson = LocalMultipartResolver.encodePartAssetIds(partIds),
-                matchConfidence = resolved.matchConfidence,
+                matchConfidence = effectiveConfidence,
                 availabilityStatus = resolved.availabilityStatus,
                 updatedAtEpochMs = now,
                 externalIdsJson = encodeExternalIdsJson(externalIds),
@@ -907,6 +949,7 @@ class LocalMediaScanner(
         val providerFileId: String,
         val relativePath: String,
         val parentDir: String,
+        val parentDirLower: String,
         val fileName: String,
         val fileNameLower: String,
         val sizeBytes: Long,
@@ -929,26 +972,57 @@ class LocalMediaScanner(
         val existingAssets: List<LocalMediaAssetEntity>,
         val existingEditions: List<LocalMediaEditionEntity>,
         val existingTracksByEdition: Map<String, List<LocalMediaTrackEntity>>,
+        val deferRootCommit: Boolean = false,
     ) {
         val existingByProviderId: Map<String, List<LocalMediaAssetEntity>> =
             existingAssets.filter { it.providerFileId.isNotBlank() }.groupBy { it.providerFileId.trim() }
         val existingByRelPath: Map<String, List<LocalMediaAssetEntity>> =
-            existingAssets.groupBy { LocalMediaPathUtils.normalizeRelativePath(it.relativePath) }
+            existingAssets.groupBy { platformNormalizeNfc(LocalMediaPathUtils.normalizeRelativePath(it.relativePath)).lowercase() }
         val existingByFingerprint: Map<String, List<LocalMediaAssetEntity>> =
             existingAssets.filter { it.sizeBytes > 0L && it.contentFingerprint.isNotBlank() }
                 .groupBy { it.contentFingerprint.trim() }
         val existingByFileName: Map<String, List<LocalMediaAssetEntity>> =
-            existingAssets.groupBy { it.fileName.lowercase() }
+            existingAssets.groupBy { platformNormalizeNfc(it.fileName).lowercase() }
 
         val existingEditionsById: Map<String, LocalMediaEditionEntity> =
             existingEditions.associateBy { it.editionId }
         private val existingEditionParts: List<Pair<String, List<String>>> =
             existingEditions.map { it.editionId to LocalMultipartResolver.decodePartAssetIds(it.orderedPartAssetIdsJson) }
 
+        // Only editions sharing a part can match. Preserve the original order for overlap ties.
+        private val editionIndicesByPart = buildMap<String, MutableList<Int>> {
+            existingEditionParts.forEachIndexed { index, (_, parts) ->
+                for (id in parts) getOrPut(id) { ArrayList() }.add(index)
+            }
+        }
+
         val workingAssetsById: LinkedHashMap<String, LocalMediaAssetEntity> =
             LinkedHashMap<String, LocalMediaAssetEntity>(existingAssets.size).apply {
                 for (a in existingAssets) put(a.assetId, a)
             }
+
+        val assetsByDirectory = HashMap<String, MutableSet<String>>()
+
+        init {
+            for (asset in existingAssets) {
+                val dir = LocalMediaPathUtils.parentDirectoryOf(asset.relativePath)
+                assetsByDirectory.getOrPut(dir) { LinkedHashSet() }.add(asset.assetId)
+            }
+        }
+
+        fun recordAsset(asset: LocalMediaAssetEntity) {
+            val prior = workingAssetsById.put(asset.assetId, asset)
+            val dir = LocalMediaPathUtils.parentDirectoryOf(asset.relativePath)
+            if (prior != null && prior.relativePath != asset.relativePath) {
+                val oldDir = LocalMediaPathUtils.parentDirectoryOf(prior.relativePath)
+                if (oldDir != dir) {
+                    assetsByDirectory[oldDir]?.remove(asset.assetId)
+                    lastBatchDirs.add(oldDir)
+                }
+            }
+            assetsByDirectory.getOrPut(dir) { LinkedHashSet() }.add(asset.assetId)
+            lastBatchDirs.add(dir)
+        }
 
         val claimedExistingIds = HashSet<String>()
         val ambiguousExistingIds = HashSet<String>()
@@ -973,7 +1047,7 @@ class LocalMediaScanner(
                 incomingProviderCounts[cand.providerFileId] = (incomingProviderCounts[cand.providerFileId] ?: 0) + 1
                 incomingByProviderId.getOrPut(cand.providerFileId) { ArrayList() }.add(cand)
             }
-            incomingByDirAndFileName.getOrPut(cand.parentDir to cand.fileNameLower) { ArrayList() }.add(cand)
+            incomingByDirAndFileName.getOrPut(cand.parentDirLower to cand.fileNameLower) { ArrayList() }.add(cand)
             if (cand.contentFingerprint.isNotEmpty()) {
                 incomingByFingerprint.getOrPut(cand.contentFingerprint) { ArrayList() }.add(cand)
             }
@@ -985,8 +1059,13 @@ class LocalMediaScanner(
         }
 
         fun assignEditionId(partIds: List<String>): String {
+            val candidates = if (partIds.size == 1) {
+                editionIndicesByPart[partIds.first()].orEmpty()
+            } else {
+                partIds.flatMap { editionIndicesByPart[it].orEmpty() }.distinct().sorted()
+            }.map { existingEditionParts[it] }
             // 1. Exact ordered part match against existing persisted editions (preserves progress across rename/reconnect).
-            val exact = existingEditionParts.firstOrNull { (edId, parts) ->
+            val exact = candidates.firstOrNull { (edId, parts) ->
                 edId !in assignedEditionIdsThisPass && parts == partIds
             }
             if (exact != null) {
@@ -997,7 +1076,7 @@ class LocalMediaScanner(
 
             // 2. Same part set (reordered).
             val partSet = partIds.toSet()
-            val sameSet = existingEditionParts.firstOrNull { (edId, parts) ->
+            val sameSet = candidates.firstOrNull { (edId, parts) ->
                 edId !in assignedEditionIdsThisPass && parts.isNotEmpty() && parts.toSet() == partSet
             }
             if (sameSet != null) {
@@ -1009,7 +1088,7 @@ class LocalMediaScanner(
             // 3. Best overlapping existing edition (e.g., single-part grew into verified multipart stack).
             var bestOverlapId: String? = null
             var bestOverlapCount = 0
-            for ((edId, parts) in existingEditionParts) {
+            for ((edId, parts) in candidates) {
                 if (edId in assignedEditionIdsThisPass) continue
                 val overlap = parts.count { it in partSet }
                 if (overlap > bestOverlapCount) {
@@ -1058,6 +1137,8 @@ object LocalMediaExternalIdParser {
     private val NUMERIC_ID_RE = Regex("""^[1-9]\d*$""")
     private val MULTI_SPACE_RE = Regex("""\s+""")
     private val REPEATED_DASH_RE = Regex("""\s*-\s+-\s*""")
+    private val DOT_SPACE_DOT_RE = Regex("""\.\s+\.""")
+    private val TRAILING_DOT_SPACE_RE = Regex("""\.\s+$""")
 
     /** Parses valid external ID tags from a single filename or directory segment. */
     fun parseTagsFromSegment(segment: String): Map<String, String> {
@@ -1090,6 +1171,20 @@ object LocalMediaExternalIdParser {
         return merged.entries
             .sortedBy { it.key }
             .associate { it.key to it.value }
+    }
+
+    /** Returns true when two video parts of the same edition declare conflicting IDs for any provider key. */
+    fun hasConflictingExternalIds(parts: List<LocalMediaAssetEntity>): Boolean {
+        if (parts.size < 2) return false
+        val seen = HashMap<String, String>()
+        for (part in parts) {
+            for ((k, v) in parseTagsFromSegment(part.fileName)) {
+                val prev = seen[k]
+                if (prev != null && prev != v) return true
+                seen[k] = v
+            }
+        }
+        return false
     }
 
     /** Extracts and merges external IDs across all ordered video parts belonging to one edition. */
@@ -1147,6 +1242,8 @@ object LocalMediaExternalIdParser {
 
         val cleanedStem = sb.toString()
             .replace(MULTI_SPACE_RE, " ")
+            .replace(DOT_SPACE_DOT_RE, ".")
+            .replace(TRAILING_DOT_SPACE_RE, "")
             .replace(REPEATED_DASH_RE, " - ")
             .trim()
             .trimStart(' ', '-', '_', '.')

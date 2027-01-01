@@ -891,6 +891,31 @@ final class AppleSmbAndDvrTests: XCTestCase {
         let partTwo = try XCTUnwrap(parts.last.flatMap { URL(string: $0) })
         XCTAssertTrue(partTwo.path.hasSuffix("/rec-42/2/stream.ts"))
         XCTAssertTrue(client.isRegisteredLoopbackUrl(partTwo))
+        // A recording longer than the route cache must still support part zero, resume and the end.
+        let longRecording = bridge.resolvePlaybackUris(item: activeCompanionRec, knownPartCount: 45)
+        XCTAssertEqual(longRecording.count, 45)
+        for index in [0, 16, 44] {
+            XCTAssertTrue(client.isRegisteredLoopbackUrl(try XCTUnwrap(URL(string: longRecording[index]))))
+        }
+        let item = CompanionRecordingItem(
+            id: "rec-42", channelId: "ch-1", sourceId: "src-1", channelTitle: "News",
+            title: "Long", startMs: 1_000, endMs: 2_000, status: Recording.Companion.shared.PARTIAL,
+            detail: "", streamReady: true, partCount: 17,
+            segments: (0..<17).filter { $0 != 7 }.map {
+                CompanionSegmentItem(segmentId: "seg-\($0)", partIndex: $0, storage: "LOCAL", availability: "PRESENT")
+            },
+            manifestRevision: "rev-17"
+        )
+        let manifest = try XCTUnwrap(client.playbackManifest(
+            recordingId: item.id, item: item, count: 0, expectedServer: record
+        ))
+        XCTAssertEqual(manifest.count, 17)
+        XCTAssertEqual(manifest[7].availability, .absent)
+        XCTAssertEqual(manifest[16].segmentId, "seg-16")
+        XCTAssertEqual(manifest[16].manifestRevision, "rev-17")
+        XCTAssertTrue(client.isRegisteredLoopbackUrl(try XCTUnwrap(URL(string: try XCTUnwrap(manifest[16].streamUrl)))))
+        XCTAssertNil(client.playbackManifest(recordingId: item.id, item: item, count: 0, expectedServer: stalePairing))
+        XCTAssertTrue(LanDvrCompanionClient.countOnlyParts(count: Int.max, revision: nil) { _, _, _ in nil }.isEmpty)
         XCTAssertEqual(bridge.resolvePlaybackUris(item: activeCompanionRec, knownPartCount: 1), [firstLoopUrl.absoluteString])
 
         replayLocked = true

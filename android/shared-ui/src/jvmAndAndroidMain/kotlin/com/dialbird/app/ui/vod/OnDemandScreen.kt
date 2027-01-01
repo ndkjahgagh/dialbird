@@ -138,9 +138,7 @@ fun OnDemandScreen(
     val showJellyfin = mods.jellyfin && state.jellyfin.isConfigured
     val totalSources = (if (showPlex) 1 else 0) + (if (showJellyfin) 1 else 0) + vodSources.size
     val activeWatchlist = remember(state.vodWatchlist) { state.vodWatchlist.filter { !it.deleted } }
-    val catchupChannelById = remember(state.vodDownloads, state.allEnabledChannels) {
-        buildCatchupDownloadChannelMap(state.vodDownloads, state.allEnabledChannels)
-    }
+    val catchupChannelById = rememberCatchupDownloadChannels(state.vodDownloads, state.allEnabledChannels)
     val accessibleDownloads = remember(
         state.vodDownloads,
         state.parent,
@@ -153,7 +151,10 @@ fun OnDemandScreen(
         state.isProfileSelectionRequired,
     ) {
         state.vodDownloads
-            .filter { dl -> OfflineDownloadPolicy.canAccess(dl, state, catchupChannelById) }
+            .filter { dl ->
+                (catchupChannelById != null || dl.itemKind != com.dialbird.app.vod.VodDownloadManager.CATCHUP) &&
+                    OfflineDownloadPolicy.canAccess(dl, state, catchupChannelById)
+            }
             .distinctBy { it.downloadId }
     }
     val showWatchlistTab = !mods.isPlexOnly && (activeWatchlist.isNotEmpty() || state.unifiedContinueWatching.isNotEmpty())
@@ -589,7 +590,9 @@ fun OnDemandScreen(
         } else if (downloadsTabSelected) {
             VodDownloadsBody(
                 directoryUsage = viewModel.vodDownloadController::directoryUsageBytes,
+                subtitleWarning = viewModel.vodDownloadController::missingMandatorySubtitleWarning,
                 downloads = accessibleDownloads,
+                catchupChannelById = catchupChannelById,
                 state = state,
                 imageLoader = defaultImageLoader,
                 jfImageLoader = jfImageLoader,

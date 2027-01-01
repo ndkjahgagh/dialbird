@@ -8,6 +8,7 @@ import androidx.core.content.edit
 import androidx.core.net.toUri
 import com.dialbird.app.data.db.LocalMediaAssetEntity
 import com.dialbird.app.player.MpvStreamSecurity
+import com.dialbird.app.player.SharedMpvStreamSecurity
 import com.dialbird.app.vm.core.LocalMediaPlatform
 import com.dialbird.app.vm.core.PickedLocalMediaRef
 import kotlinx.coroutines.currentCoroutineContext
@@ -22,6 +23,7 @@ import java.nio.file.Files
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.UUID
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Production Android [LocalMediaPlatform] implementing strictly read-only access to both
@@ -37,27 +39,30 @@ import java.util.UUID
  */
 class AndroidLocalMediaPlatform internal constructor(
     context: Context,
-    override val supportsFolderPicker: Boolean = true,
-    override val supportsSingleFilePicker: Boolean = true,
-    private val folderPickerLauncher: (suspend () -> PickedLocalMediaRef?)? = null,
-    private val singleFilePickerLauncher: (suspend () -> PickedLocalMediaRef?)? = null,
+    folderPickerLauncher: (suspend () -> PickedLocalMediaRef?)? = null,
+    singleFilePickerLauncher: (suspend () -> PickedLocalMediaRef?)? = null,
+    override val supportsFolderPicker: Boolean = (folderPickerLauncher != null),
+    override val supportsSingleFilePicker: Boolean = (singleFilePickerLauncher != null),
     private val safBridge: SafBridge = RealAndroidSafBridge(context.applicationContext),
     private val fileVolumeIdResolver: (File) -> String = ::resolveLocalFileVolumeId,
     deviceIdOverride: String? = null,
 ) : LocalMediaPlatform {
 
+    private val folderPickerFn: (suspend () -> PickedLocalMediaRef?)? = folderPickerLauncher
+    private val singleFilePickerFn: (suspend () -> PickedLocalMediaRef?)? = singleFilePickerLauncher
+
     constructor(
         context: Context,
-        supportsFolderPicker: Boolean = true,
-        supportsSingleFilePicker: Boolean = true,
+        supportsFolderPicker: Boolean = false,
+        supportsSingleFilePicker: Boolean = false,
         folderPickerLauncher: (suspend () -> PickedLocalMediaRef?)? = null,
         singleFilePickerLauncher: (suspend () -> PickedLocalMediaRef?)? = null,
     ) : this(
         context = context,
-        supportsFolderPicker = supportsFolderPicker,
-        supportsSingleFilePicker = supportsSingleFilePicker,
         folderPickerLauncher = folderPickerLauncher,
         singleFilePickerLauncher = singleFilePickerLauncher,
+        supportsFolderPicker = supportsFolderPicker && folderPickerLauncher != null,
+        supportsSingleFilePicker = supportsSingleFilePicker && singleFilePickerLauncher != null,
         safBridge = RealAndroidSafBridge(context.applicationContext),
         fileVolumeIdResolver = ::resolveLocalFileVolumeId,
         deviceIdOverride = null,
@@ -71,9 +76,9 @@ class AndroidLocalMediaPlatform internal constructor(
         fileVolumeIdResolver = fileVolumeIdResolver,
     )
 
-    override suspend fun pickFolder(): PickedLocalMediaRef? = folderPickerLauncher?.invoke()
+    override suspend fun pickFolder(): PickedLocalMediaRef? = folderPickerFn?.invoke()
 
-    override suspend fun pickSingleFile(): PickedLocalMediaRef? = singleFilePickerLauncher?.invoke()
+    override suspend fun pickSingleFile(): PickedLocalMediaRef? = singleFilePickerFn?.invoke()
 
     /** Strictly read-only SAF document metadata projection. */
     internal data class SafDocumentMeta(
@@ -113,7 +118,7 @@ class AndroidLocalMediaPlatform internal constructor(
         fun ensureReadOnlyGrant(uriString: String): Boolean
         fun isGrantedReadUri(uriString: String): Boolean
         fun queryRoot(rootUriString: String, scope: LocalRootScope): SafMetaResult
-        fun listChildren(treeUriString: String, parentDocumentId: String): SafChildrenResult
+        suspend fun listChildren(treeUriString: String, parentDocumentId: String, remaining: Int): SafChildrenResult
         fun buildChildDocumentUri(treeUriString: String, childDocumentId: String): String?
         fun readHeadTailSample(documentUriString: String, sampleWindowBytes: Int): HeadTailSample?
     }
@@ -197,7 +202,7 @@ class AndroidLocalMediaPlatform internal constructor(
                 }
             } catch (_: SecurityException) {
                 SafMetaResult.Revoked
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
                 SafMetaResult.Disconnected
             }
         }
@@ -209,7 +214,7 @@ class AndroidLocalMediaPlatform internal constructor(
             }
         }.getOrNull()
 
-        override fun listChildren(treeUriString: String, parentDocumentId: String): SafChildrenResult {
+        override suspend fun listChildren(treeUriString: String, parentDocumentId: String, remaining: Int): SafChildrenResult {
             val treeUri = runCatching { treeUriString.toUri() }.getOrNull()
                 ?: return SafChildrenResult.Failed("Invalid SAF tree URI")
             val childrenUri = runCatching {
@@ -233,6 +238,8 @@ class AndroidLocalMediaPlatform internal constructor(
                     val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
                     val modIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
                     while (c.moveToNext()) {
+                        currentCoroutineContext().ensureActive()
+                        check(out.size < remaining) { "Local library entry limit exceeded" }
                         val docId = if (idIdx >= 0) c.getString(idIdx).orEmpty() else ""
                         if (docId.isBlank()) continue
                         val name = sanitizeDisplayName(if (nameIdx >= 0) c.getString(nameIdx).orEmpty() else "")
@@ -253,9 +260,11 @@ class AndroidLocalMediaPlatform internal constructor(
                     }
                 }
                 SafChildrenResult.Entries(out)
+            } catch (e: IllegalStateException) {
+                throw e
             } catch (e: SecurityException) {
                 SafChildrenResult.Failed(e.message ?: "Permission denied")
-            } catch (e: Throwable) {
+            } catch (e: Exception) {
                 SafChildrenResult.Failed(e.message ?: "Failed reading SAF directory")
             }
         }
@@ -287,10 +296,14 @@ class AndroidLocalMediaPlatform internal constructor(
                             }
                             HeadTailSample(sizeBytes = totalSize, headBytes = head, tailBytes = tail)
                         } else {
-                            // Non-seekable stream fallback: bounded head read only.
+                            // Non-seekable stream fallback: bounded head read loop to handle short reads.
                             val buf = ByteArray(window)
-                            val n = fis.read(buf).coerceAtLeast(0)
-                            val head = buf.copyOf(n)
+                            val n = LocalMediaFileUtils.readFixedPrefixFully(
+                                readFn = { b, off, len -> fis.read(b, off, len) },
+                                buffer = buf,
+                                targetLength = window,
+                            )
+                            val head = if (n == buf.size) buf else buf.copyOf(n)
                             HeadTailSample(sizeBytes = n.toLong(), headBytes = head, tailBytes = head)
                         }
                     }
@@ -371,13 +384,13 @@ class AndroidLocalMediaPlatform internal constructor(
             onBatch: suspend (List<LocalMediaFsEntry>) -> Unit,
         ) {
             val trimmed = platformAccessRef.trim()
-            if (trimmed.isEmpty() || hasControlChars(trimmed)) return
+            check(trimmed.isNotEmpty() && !hasControlChars(trimmed)) { "Invalid local folder" }
             val step = batchSize.coerceIn(1, MAX_BATCH_SIZE)
             if (trimmed.startsWith("content://", ignoreCase = true)) {
                 enumerateSafTreeBatches(trimmed, step, onBatch)
             } else {
-                val rootDir = parseLocalFileRef(trimmed) ?: return
-                if (!rootDir.isDirectory || !rootDir.canRead()) return
+                val rootDir = checkNotNull(parseLocalFileRef(trimmed)) { "Invalid local folder" }
+                check(rootDir.isDirectory && rootDir.canRead()) { "Local media folder is unavailable" }
                 enumerateLocalDirectoryBatches(rootDir, step, onBatch)
             }
         }
@@ -387,23 +400,25 @@ class AndroidLocalMediaPlatform internal constructor(
             batchSize: Int,
             onBatch: suspend (List<LocalMediaFsEntry>) -> Unit,
         ) {
-            if (!safBridge.isGrantedReadUri(treeUriString)) return
+            check(safBridge.isGrantedReadUri(treeUriString)) { "Local media access was revoked" }
             val rootMeta = (safBridge.queryRoot(treeUriString, LocalRootScope.DIRECTORY) as? SafMetaResult.Found)?.meta
-                ?: return
-            val rootDocId = rootMeta.documentId.ifBlank { return }
+                ?: error("Local media folder is unavailable")
+            val rootDocId = rootMeta.documentId.ifBlank { error("Missing document identifier") }
 
             val queue = ArrayDeque<Triple<String, String, Int>>()
             val visited = HashSet<String>()
             queue.add(Triple(rootDocId, "", 0))
             visited.add(rootDocId)
             val batch = ArrayList<LocalMediaFsEntry>(batchSize)
+            var seenEntries = 0
 
             while (queue.isNotEmpty()) {
                 currentCoroutineContext().ensureActive()
                 val (parentId, parentRel, depth) = queue.removeFirst()
-                if (depth > MAX_WALK_DEPTH) continue
-                when (val childrenRes = safBridge.listChildren(treeUriString, parentId)) {
+                check(depth < MAX_WALK_DEPTH) { "Local library folder depth limit exceeded" }
+                when (val childrenRes = safBridge.listChildren(treeUriString, parentId, MAX_ENTRIES - seenEntries)) {
                     is SafChildrenResult.Failed -> {
+                        if (depth == 0) error(childrenRes.reason)
                         batch.add(
                             LocalMediaFsEntry(
                                 providerFileId = parentId,
@@ -418,18 +433,24 @@ class AndroidLocalMediaPlatform internal constructor(
                     is SafChildrenResult.Entries -> {
                         val sorted = childrenRes.children.sortedBy { it.displayName.lowercase(Locale.ROOT) }
                         for (child in sorted) {
+                            check(seenEntries < MAX_ENTRIES) { "Local library entry limit exceeded" }
                             currentCoroutineContext().ensureActive()
-                            val rel = if (parentRel.isEmpty()) child.displayName else "$parentRel/${child.displayName}"
+                            val safeName = sanitizeDisplayName(child.displayName)
+                            if (safeName.isEmpty()) continue
+                            val rel = if (parentRel.isEmpty()) safeName else "$parentRel/$safeName"
+                            if (!LocalMediaFileUtils.isSafeRelativeMediaPath(rel)) continue
                             if (child.isDirectory) {
                                 if (visited.add(child.documentId)) {
+                                    seenEntries++
                                     queue.add(Triple(child.documentId, rel, depth + 1))
                                 }
                             } else {
+                                seenEntries++
                                 batch.add(
                                     LocalMediaFsEntry(
                                         providerFileId = child.documentId,
                                         relativePath = rel,
-                                        fileName = child.displayName,
+                                        fileName = safeName,
                                         isDirectory = false,
                                         sizeBytes = child.sizeBytes.coerceAtLeast(0L),
                                         modifiedEpochMs = child.modifiedEpochMs.coerceAtLeast(0L),
@@ -468,16 +489,18 @@ class AndroidLocalMediaPlatform internal constructor(
             queue.add(rootCanonical to 0)
             visitedCanonicalDirs.add(rootCanonical.path)
             val batch = ArrayList<LocalMediaFsEntry>(batchSize)
+            var seenEntries = 0
 
             while (queue.isNotEmpty()) {
                 currentCoroutineContext().ensureActive()
                 val (dir, depth) = queue.removeFirst()
-                if (depth > MAX_WALK_DEPTH) continue
+                check(depth < MAX_WALK_DEPTH) { "Local library folder depth limit exceeded" }
                 val children = try {
-                    Files.newDirectoryStream(dir.toPath()).use { stream ->
-                        stream.map { it.toFile() }.sortedBy { it.name.lowercase(Locale.ROOT) }
-                    }
-                } catch (err: Throwable) {
+                    readLocalDirectory(dir, MAX_ENTRIES - seenEntries)
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (err: Exception) {
+                    if (depth == 0 || err is IllegalStateException) throw err
                     val rel = relativizeSafe(rootPath, dir)
                     batch.add(
                         LocalMediaFsEntry(
@@ -495,6 +518,7 @@ class AndroidLocalMediaPlatform internal constructor(
                     continue
                 }
                 for (child in children) {
+                    check(seenEntries < MAX_ENTRIES) { "Local library entry limit exceeded" }
                     currentCoroutineContext().ensureActive()
                     val childPath = child.toPath()
                     if (Files.isSymbolicLink(childPath)) continue
@@ -502,9 +526,10 @@ class AndroidLocalMediaPlatform internal constructor(
                     val childNormPath = childCanonical.toPath().normalize()
                     if (!childNormPath.startsWith(rootPath) || childNormPath == rootPath) continue
                     val relPath = relativizeSafe(rootPath, childCanonical)
-                    if (relPath.isEmpty()) continue
+                    if (relPath.isEmpty() || !LocalMediaFileUtils.isSafeRelativeMediaPath(relPath)) continue
                     if (childCanonical.isDirectory) {
                         if (!childCanonical.canRead()) {
+                            seenEntries++
                             batch.add(
                                 LocalMediaFsEntry(
                                     relativePath = relPath,
@@ -515,9 +540,11 @@ class AndroidLocalMediaPlatform internal constructor(
                                 ),
                             )
                         } else if (visitedCanonicalDirs.add(childCanonical.path)) {
+                            seenEntries++
                             queue.add(childCanonical to (depth + 1))
                         }
                     } else if (childCanonical.isFile) {
+                        seenEntries++
                         val readable = childCanonical.canRead()
                         batch.add(
                             LocalMediaFsEntry(
@@ -527,7 +554,7 @@ class AndroidLocalMediaPlatform internal constructor(
                                 isDirectory = false,
                                 sizeBytes = if (readable) childCanonical.length().coerceAtLeast(0L) else 0L,
                                 modifiedEpochMs = if (readable) childCanonical.lastModified().coerceAtLeast(0L) else 0L,
-                                mimeType = guessMimeType(childCanonical.name),
+                                mimeType = LocalMediaFileUtils.guessMimeType(childCanonical.name),
                                 accessible = readable,
                                 inaccessibleReason = if (readable) "" else "File is not readable",
                             ),
@@ -561,7 +588,7 @@ class AndroidLocalMediaPlatform internal constructor(
                     isDirectory = false,
                     sizeBytes = meta.sizeBytes.coerceAtLeast(0L),
                     modifiedEpochMs = meta.modifiedEpochMs.coerceAtLeast(0L),
-                    mimeType = meta.mimeType.ifBlank { guessMimeType(name) },
+                    mimeType = meta.mimeType.ifBlank { LocalMediaFileUtils.guessMimeType(name) },
                     accessible = true,
                 )
             }
@@ -574,7 +601,7 @@ class AndroidLocalMediaPlatform internal constructor(
                 isDirectory = false,
                 sizeBytes = file.length().coerceAtLeast(0L),
                 modifiedEpochMs = file.lastModified().coerceAtLeast(0L),
-                mimeType = guessMimeType(file.name),
+                mimeType = LocalMediaFileUtils.guessMimeType(file.name),
                 accessible = true,
             )
         }
@@ -622,10 +649,10 @@ class AndroidLocalMediaPlatform internal constructor(
                     }
                     trimmed
                 }
-                if (!safBridge.ensureReadOnlyGrant(trimmed) && !safBridge.isGrantedReadUri(trimmed)) {
+                if (!safBridge.isGrantedReadUri(trimmed) && !safBridge.ensureReadOnlyGrant(trimmed)) {
                     return null
                 }
-                if (!safBridge.isGrantedReadUri(targetUri)) return null
+                if (targetUri != trimmed && !safBridge.isGrantedReadUri(targetUri)) return null
                 return targetUri
             }
 
@@ -639,23 +666,28 @@ class AndroidLocalMediaPlatform internal constructor(
         private const val PREF_ANDROID_DEVICE_ID = "local_media_android_device_id"
         private const val MAX_BATCH_SIZE = 256
         private const val MAX_WALK_DEPTH = 32
+        internal const val MAX_ENTRIES = 50_000
+        private const val CONTENT_SCHEME_PREFIX = "content://"
+        private val deviceIdLock = Any()
 
-        internal fun resolveOrCreateAndroidDeviceId(context: Context): String = runCatching {
-            val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
-            val existing = prefs.getString(PREF_ANDROID_DEVICE_ID, null)?.trim()
-            if (!existing.isNullOrBlank() && existing.startsWith("android-")) {
-                existing
-            } else {
-                val created = "android-${UUID.randomUUID()}"
-                prefs.edit { putString(PREF_ANDROID_DEVICE_ID, created) }
-                created
-            }
-        }.getOrDefault("android-local")
+        internal fun resolveOrCreateAndroidDeviceId(context: Context): String = synchronized(deviceIdLock) {
+            runCatching {
+                val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+                val existing = prefs.getString(PREF_ANDROID_DEVICE_ID, null)?.trim()
+                if (!existing.isNullOrBlank() && existing.startsWith("android-")) {
+                    existing
+                } else {
+                    val created = "android-${UUID.randomUUID()}"
+                    prefs.edit(commit = true) { putString(PREF_ANDROID_DEVICE_ID, created) }
+                    created
+                }
+            }.getOrDefault("android-local")
+        }
 
         internal fun isSafTreeUri(uriString: String): Boolean {
             val trimmed = uriString.trim()
-            if (!trimmed.startsWith("content://", ignoreCase = true)) return false
-            val pathPart = trimmed.substringAfter("content://").substringAfter('/', "")
+            if (!trimmed.startsWith(CONTENT_SCHEME_PREFIX, ignoreCase = true)) return false
+            val pathPart = trimmed.substring(CONTENT_SCHEME_PREFIX.length).substringAfter('/', "")
                 .substringBefore('?').substringBefore('#')
             val segments = pathPart.split('/').filter { it.isNotEmpty() }
             return segments.size >= 2 && segments[0] == "tree"
@@ -663,7 +695,11 @@ class AndroidLocalMediaPlatform internal constructor(
 
         internal fun extractSafVolumeId(uriString: String, documentId: String): String {
             val trimmed = uriString.trim()
-            val afterScheme = trimmed.substringAfter("content://", "")
+            val afterScheme = if (trimmed.startsWith(CONTENT_SCHEME_PREFIX, ignoreCase = true)) {
+                trimmed.substring(CONTENT_SCHEME_PREFIX.length)
+            } else {
+                ""
+            }
             val authority = afterScheme.substringBefore('/').trim().lowercase(Locale.ROOT)
             val cleanDocId = documentId.trim().ifBlank { extractDocumentIdFromUri(trimmed).orEmpty() }
             val colon = cleanDocId.indexOf(':')
@@ -678,8 +714,8 @@ class AndroidLocalMediaPlatform internal constructor(
 
         internal fun extractDocumentIdFromUri(uriString: String): String? {
             val trimmed = uriString.trim()
-            if (!trimmed.startsWith("content://", ignoreCase = true)) return null
-            val pathPart = trimmed.substringAfter("content://").substringAfter('/', "")
+            if (!trimmed.startsWith(CONTENT_SCHEME_PREFIX, ignoreCase = true)) return null
+            val pathPart = trimmed.substring(CONTENT_SCHEME_PREFIX.length).substringAfter('/', "")
                 .substringBefore('?').substringBefore('#')
             val segs = pathPart.split('/').filter { it.isNotEmpty() }
             val encoded = when {
@@ -687,7 +723,7 @@ class AndroidLocalMediaPlatform internal constructor(
                 segs.size >= 2 && (segs[0] == "tree" || segs[0] == "document") -> segs[1]
                 else -> return null
             }
-            return runCatching { java.net.URLDecoder.decode(encoded, "UTF-8") }.getOrNull()
+            return SharedMpvStreamSecurity.decodePercentEncodedUtf8(encoded)
         }
 
         internal fun parseLocalFileRef(rawRef: String): File? {
@@ -710,20 +746,19 @@ class AndroidLocalMediaPlatform internal constructor(
         }
 
         internal fun resolveContainedLocalFile(rootRef: String, relativePath: String): File? {
+            if (hasControlChars(relativePath) || ':' in relativePath) return null
             val rootFile = parseLocalFileRef(rootRef) ?: return null
             val normRel = normalizeRelativePath(relativePath)
             if (rootFile.isFile) {
                 // Single-file root: ONLY that exact file is accessible, never siblings.
-                if (normRel.isNotEmpty() && normRel != rootFile.name && !normRel.endsWith("/${rootFile.name}")) {
-                    return null
+                if (normRel.isNotEmpty()) {
+                    if (!LocalMediaFileUtils.isSafeRelativeMediaPath(normRel)) return null
+                    if (normRel.contains('/') || normRel != rootFile.name) return null
                 }
-                if (normRel.contains('/')) return null
                 return rootFile
             }
             if (!rootFile.isDirectory) return null
-            if (normRel.isEmpty()) return null
-            val parts = normRel.split('/')
-            if (parts.any { it.isEmpty() || it == "." || it == ".." }) return null
+            if (!LocalMediaFileUtils.isSafeRelativeMediaPath(normRel)) return null
             val rootPath = rootFile.toPath().normalize()
             val candidate = runCatching { File(rootFile, normRel).canonicalFile }.getOrNull() ?: return null
             val candidatePath = candidate.toPath().normalize()
@@ -735,37 +770,19 @@ class AndroidLocalMediaPlatform internal constructor(
             if (!file.isFile || !file.canRead()) return ""
             return runCatching {
                 RandomAccessFile(file, "r").use { raf ->
-                    val length = raf.length()
-                    if (length < 0L) return@runCatching ""
-                    val window = LocalMediaFingerprinter.SAMPLE_WINDOW_BYTES
-                    if (length == 0L) {
-                        return@runCatching LocalMediaFingerprinter.buildFingerprint(0L, ByteArray(0), ByteArray(0))
-                    }
-                    val headLen = minOf(length, window.toLong()).toInt()
-                    val head = ByteArray(headLen)
-                    raf.seek(0L)
-                    readFully(raf, head)
-                    val tail = if (length > window.toLong()) {
-                        val tailLen = minOf(length, window.toLong()).toInt()
-                        ByteArray(tailLen).also { buf ->
-                            raf.seek(length - tailLen.toLong())
-                            readFully(raf, buf)
-                        }
-                    } else {
-                        head
-                    }
-                    LocalMediaFingerprinter.buildFingerprint(length, head, tail)
+                    LocalMediaFileUtils.computeBoundedHeadTailFingerprint(
+                        sizeBytes = raf.length(),
+                        readAt = { offset, dst ->
+                            raf.seek(offset)
+                            LocalMediaFileUtils.readFixedPrefixFully(
+                                readFn = { b, off, len -> raf.read(b, off, len) },
+                                buffer = dst,
+                                targetLength = dst.size,
+                            )
+                        },
+                    )
                 }
             }.getOrDefault("")
-        }
-
-        private fun readFully(raf: RandomAccessFile, buf: ByteArray) {
-            var offset = 0
-            while (offset < buf.size) {
-                val n = raf.read(buf, offset, buf.size - offset)
-                if (n <= 0) break
-                offset += n
-            }
         }
 
         private fun resolveLocalFileVolumeId(file: File): String = runCatching {
@@ -786,22 +803,9 @@ class AndroidLocalMediaPlatform internal constructor(
         }
 
         private fun sanitizeDisplayName(raw: String): String =
-            raw.filterNot { it.isISOControl() || it in '\u202A'..'\u202E' || it in '\u2066'..'\u2069' }.trim()
+            LocalMediaFileUtils.sanitizeDisplayName(raw)
 
         private fun hasControlChars(raw: String): Boolean =
             raw.any { it.code < 0x20 || it == '\u007F' }
-
-        private fun guessMimeType(fileName: String): String = when (fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
-            "mp4", "m4v" -> "video/mp4"
-            "mkv" -> "video/x-matroska"
-            "webm" -> "video/webm"
-            "ts", "m2ts" -> "video/mp2t"
-            "mov" -> "video/quicktime"
-            "avi" -> "video/x-msvideo"
-            "srt" -> "application/x-subrip"
-            "vtt" -> "text/vtt"
-            "ass", "ssa" -> "text/x-ssa"
-            else -> ""
-        }
     }
 }

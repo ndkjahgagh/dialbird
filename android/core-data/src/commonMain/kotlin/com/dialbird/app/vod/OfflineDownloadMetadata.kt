@@ -174,8 +174,19 @@ fun PlexExternalSubtitle.toOfflineSidecar(
     val trimmedUrl = url.trim()
     val isRemote = trimmedUrl.startsWith("http://", ignoreCase = true) ||
         trimmedUrl.startsWith("https://", ignoreCase = true)
-    val localName = if (!isRemote && trimmedUrl.isNotEmpty()) {
+    val isLocalSafe = OfflineSidecarCodec.isSafeLocalSidecarRef(trimmedUrl, "")
+    val localName = if (!isRemote && isLocalSafe) {
         trimmedUrl.substringAfterLast('/').substringAfterLast('\\')
+    } else {
+        ""
+    }
+    val initialState = when {
+        isLocalSafe -> OfflineSubtitleSidecar.STATE_ACQUIRED
+        !isRemote && trimmedUrl.isNotEmpty() -> OfflineSubtitleSidecar.STATE_MISSING
+        else -> OfflineSubtitleSidecar.STATE_PENDING
+    }
+    val initialReason = if (!isRemote && trimmedUrl.isNotEmpty() && !isLocalSafe) {
+        "invalid_sidecar_url"
     } else {
         ""
     }
@@ -190,14 +201,11 @@ fun PlexExternalSubtitle.toOfflineSidecar(
         isForced = isForced,
         isHearingImpaired = isHearingImpaired,
         role = resolvedRole,
-        acquisitionState = if (!isRemote && trimmedUrl.isNotEmpty()) {
-            OfflineSubtitleSidecar.STATE_ACQUIRED
-        } else {
-            OfflineSubtitleSidecar.STATE_PENDING
-        },
+        acquisitionState = initialState,
         isMandatory = isMandatory,
         localFileName = localName,
         providerKind = "plex",
+        unavailableReason = initialReason,
     )
 }
 
@@ -228,6 +236,41 @@ object OfflineSidecarCodec {
         encodeDefaults = true
     }
 
+    private val NON_HTTP_SCHEME_RE = Regex("""^[A-Za-z][A-Za-z0-9+.\-]{1,}:""")
+
+    internal fun hasTraversalOrControl(raw: String): Boolean {
+        if (raw.any { it == '\u0000' || it.code < 0x20 || it == '\u007F' }) return true
+        return raw.split('/', '\\').any { it == ".." }
+    }
+
+    internal fun isSafeLocalBasename(name: String): Boolean {
+        if (name.isBlank() || name == "." || name == "..") return false
+        return name.none {
+            it == '/' || it == '\\' || it == ':' || it == '\u0000' || it.code < 0x20 || it == '\u007F'
+        }
+    }
+
+    private fun isHttpUrl(raw: String): Boolean =
+        raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)
+
+    private fun hasNonHttpScheme(raw: String): Boolean =
+        !isHttpUrl(raw) && NON_HTTP_SCHEME_RE.containsMatchIn(raw)
+
+    /**
+     * Returns true only when a sidecar URL/filename refers to a safe local sidecar file without
+     * traversal (`..`), control chars, non-HTTP URI schemes (`ftp://`, `file://`, `content://`),
+     * or bare relative server paths (e.g. `/subs/4.srt`) lacking a verified [localFileName] (P04).
+     */
+    internal fun isSafeLocalSidecarRef(cleanUrl: String, localFileName: String): Boolean {
+        if (cleanUrl.isEmpty()) return false
+        if (isHttpUrl(cleanUrl) || hasNonHttpScheme(cleanUrl)) return false
+        if (hasTraversalOrControl(cleanUrl) || hasTraversalOrControl(localFileName)) return false
+        if (isSafeLocalBasename(cleanUrl)) return true
+        return isSafeLocalBasename(localFileName) &&
+            !cleanUrl.startsWith("./") &&
+            !cleanUrl.startsWith("../")
+    }
+
     fun decode(rawJson: String?): List<OfflineSubtitleSidecar> {
         val trimmed = rawJson?.trim().orEmpty()
         if (trimmed.isEmpty() || trimmed == "[]") return emptyList()
@@ -236,30 +279,37 @@ object OfflineSidecarCodec {
         }.getOrNull() ?: return emptyList()
         return decoded.map { sub ->
             val cleanUrl = sub.url.trim()
-            val isRemote = cleanUrl.startsWith("http://", ignoreCase = true) ||
-                cleanUrl.startsWith("https://", ignoreCase = true)
+            val cleanLocal = sub.localFileName.trim()
+            val isRemote = isHttpUrl(cleanUrl)
+            val isInvalidNonRemote = cleanUrl.isNotEmpty() && !isRemote && !isSafeLocalSidecarRef(cleanUrl, cleanLocal)
+            val isSafeLocal = !isRemote && cleanUrl.isNotEmpty() && isSafeLocalSidecarRef(cleanUrl, cleanLocal)
             val normalizedState = when {
-                sub.acquisitionState.isBlank() -> if (!isRemote && cleanUrl.isNotEmpty()) {
-                    OfflineSubtitleSidecar.STATE_ACQUIRED
-                } else if (sub.unavailableReason.isNotBlank() && cleanUrl.isEmpty()) {
-                    OfflineSubtitleSidecar.STATE_MISSING
-                } else {
-                    OfflineSubtitleSidecar.STATE_PENDING
+                isInvalidNonRemote -> OfflineSubtitleSidecar.STATE_MISSING
+                sub.acquisitionState.isBlank() -> when {
+                    isSafeLocal -> OfflineSubtitleSidecar.STATE_ACQUIRED
+                    sub.unavailableReason.isNotBlank() && cleanUrl.isEmpty() -> OfflineSubtitleSidecar.STATE_MISSING
+                    else -> OfflineSubtitleSidecar.STATE_PENDING
                 }
                 // Legacy Plex records had no acquisitionState field (defaulted to PENDING) even after local rewrite.
-                sub.acquisitionState == OfflineSubtitleSidecar.STATE_PENDING && !isRemote && cleanUrl.isNotEmpty() ->
+                sub.acquisitionState == OfflineSubtitleSidecar.STATE_PENDING && isSafeLocal ->
                     OfflineSubtitleSidecar.STATE_ACQUIRED
                 sub.acquisitionState == OfflineSubtitleSidecar.STATE_PENDING &&
                     sub.unavailableReason.isNotBlank() && cleanUrl.isEmpty() ->
                     OfflineSubtitleSidecar.STATE_MISSING
+                sub.acquisitionState == OfflineSubtitleSidecar.STATE_ACQUIRED && !isSafeLocal ->
+                    OfflineSubtitleSidecar.STATE_MISSING
                 else -> sub.acquisitionState
             }
-            val normalizedLocalName = sub.localFileName.ifBlank {
-                if (!isRemote && cleanUrl.isNotEmpty()) {
-                    cleanUrl.substringAfterLast('/').substringAfterLast('\\')
-                } else {
-                    ""
-                }
+            val normalizedReason = if (isInvalidNonRemote && sub.unavailableReason.isBlank()) {
+                "invalid_sidecar_url"
+            } else {
+                sub.unavailableReason
+            }
+            val normalizedLocalName = when {
+                isInvalidNonRemote -> ""
+                cleanLocal.isNotEmpty() && isSafeLocalBasename(cleanLocal) -> cleanLocal
+                isSafeLocal -> cleanUrl.substringAfterLast('/').substringAfterLast('\\').takeIf(::isSafeLocalBasename).orEmpty()
+                else -> ""
             }
             val normalizedRole = sub.role.ifBlank {
                 when {
@@ -273,6 +323,7 @@ object OfflineSidecarCodec {
                 role = normalizedRole,
                 acquisitionState = normalizedState,
                 localFileName = normalizedLocalName,
+                unavailableReason = normalizedReason,
             )
         }
     }
@@ -303,9 +354,7 @@ object OfflineSidecarCodec {
     fun acquiredSidecars(rawJson: String?): List<OfflineSubtitleSidecar> =
         decode(rawJson).filter { sub ->
             val u = sub.url.trim()
-            sub.isAcquired && u.isNotEmpty() &&
-                !u.startsWith("http://", ignoreCase = true) &&
-                !u.startsWith("https://", ignoreCase = true)
+            sub.isAcquired && isSafeLocalSidecarRef(u, sub.localFileName.trim())
         }
 
     fun failedSidecars(rawJson: String?): List<OfflineSubtitleSidecar> =
@@ -352,17 +401,19 @@ object OfflineSidecarCodec {
                 sub.isUserSelected -> "selected"
                 else -> "required"
             }
-            "$base ($qualifier)"
-        }
-        val reasonSuffix = if (missing.any { it.unavailableReason == "missing_delivery_url" }) {
-            " — server provided no download URL"
-        } else {
-            ""
+            val reasonNote = when (sub.unavailableReason.trim()) {
+                "missing_delivery_url" -> " — server provided no download URL"
+                "unsafe_or_cross_origin_delivery_url" -> " — server download URL blocked"
+                "unsupported_subtitle_codec" -> " — unsupported subtitle format"
+                "invalid_sidecar_url" -> " — invalid subtitle reference"
+                else -> ""
+            }
+            "$base ($qualifier)$reasonNote"
         }
         return if (labels.size == 1) {
-            "Required offline subtitle unavailable: ${labels.single()}$reasonSuffix"
+            "Required offline subtitle unavailable: ${labels.single()}"
         } else {
-            "Required offline subtitles unavailable (${labels.size}): ${labels.joinToString(", ")}$reasonSuffix"
+            "Required offline subtitles unavailable (${labels.size}): ${labels.joinToString(", ")}"
         }
     }
 
@@ -489,19 +540,39 @@ object OfflineDownloadMetadataCodec {
         rawJson: String?,
         hasFailedMandatorySidecars: Boolean,
         failedSidecarCount: Int,
-    ): String = decode(rawJson).let {
-        encode(
-            markers = it.markers,
-            contentRating = it.contentRating,
-            ratingKnown = it.ratingKnown,
-            serverIdentity = it.serverIdentity,
-            userIdentity = it.userIdentity,
-            isAdult = it.isAdult,
-            plexVersionKey = it.plexVersionKey,
-            jellyfinServerId = it.jellyfinServerId,
-            hasFailedMandatorySidecars = hasFailedMandatorySidecars,
-            failedSidecarCount = failedSidecarCount.coerceAtLeast(0),
-        )
+    ): String {
+        val trimmed = rawJson?.trim().orEmpty()
+        // Never wipe markers, identities, or adult flags when an existing JSON object fails to decode.
+        if (trimmed.startsWith("{")) {
+            val parsed = runCatching { json.decodeFromString<OfflineDownloadMetadataEnvelope>(trimmed) }.getOrNull()
+                ?: return rawJson.orEmpty()
+            return encode(
+                markers = parsed.markers,
+                contentRating = parsed.contentRating,
+                ratingKnown = parsed.ratingKnown,
+                serverIdentity = parsed.serverIdentity,
+                userIdentity = parsed.userIdentity,
+                isAdult = parsed.isAdult,
+                plexVersionKey = parsed.plexVersionKey,
+                jellyfinServerId = parsed.jellyfinServerId,
+                hasFailedMandatorySidecars = hasFailedMandatorySidecars,
+                failedSidecarCount = failedSidecarCount.coerceAtLeast(0),
+            )
+        }
+        return decode(rawJson).let {
+            encode(
+                markers = it.markers,
+                contentRating = it.contentRating,
+                ratingKnown = it.ratingKnown,
+                serverIdentity = it.serverIdentity,
+                userIdentity = it.userIdentity,
+                isAdult = it.isAdult,
+                plexVersionKey = it.plexVersionKey,
+                jellyfinServerId = it.jellyfinServerId,
+                hasFailedMandatorySidecars = hasFailedMandatorySidecars,
+                failedSidecarCount = failedSidecarCount.coerceAtLeast(0),
+            )
+        }
     }
 
     fun decodeMarkers(rawJson: String?): List<PlexMarker> = decode(rawJson).markers

@@ -20,9 +20,20 @@ interface LanOnboardingEndpoint {
         cloneExportMode: Boolean = false,
         cloneIncludeCredentials: Boolean = false,
     ): Int
+    /** Separate listener mode. Platforms without a remote host must never fall back to setup. */
+    fun startPhoneRemote(scope: CoroutineScope, bindHostIp: String, langTag: String, session: LanPhoneSession): Int =
+        error("Phone remote unavailable")
     fun stop(notifyTimeout: Boolean = false)
     fun stopIfGeneration(expectedGen: Long, notifyTimeout: Boolean = false)
 }
+
+/** Per-listener callbacks. Pairing never grants access to setup, editing or backups. */
+class LanPhoneSession(
+    val page: String,
+    val pair: suspend () -> Boolean,
+    val command: suspend (String) -> String?,
+    val disconnect: () -> Unit,
+)
 
 @Serializable
 data class WebSourceSubmission(

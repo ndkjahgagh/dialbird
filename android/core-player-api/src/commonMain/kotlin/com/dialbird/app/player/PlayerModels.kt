@@ -476,7 +476,9 @@ enum class ConversionEvidence {
 }
 
 /**
- * Privacy-safe per-stage channel/stream tune latency timestamps in epoch milliseconds (Live Dispatcharr).
+ * Privacy-safe per-stage channel/stream tune latency timestamps in monotonic milliseconds (Live Dispatcharr).
+ * Legacy callers passing wall-clock epoch ms remain compatible; negative deltas (clock skew or out-of-order
+ * samples) return `null` rather than being masked as `0ms`.
  */
 @Serializable
 data class TuneTimingBreakdown(
@@ -487,16 +489,21 @@ data class TuneTimingBreakdown(
     val firstDecodedFrameMs: Long? = null,
     val firstRenderedFrameMs: Long? = null,
 ) {
+    private fun monotonicDeltaOrNull(stageMs: Long?): Long? {
+        if (stageMs == null || requestStartMs <= 0L || stageMs < requestStartMs) return null
+        return stageMs - requestStartMs
+    }
+
     val headersLatencyMs: Long?
-        get() = responseHeadersMs?.takeIf { requestStartMs > 0L }?.let { (it - requestStartMs).coerceAtLeast(0L) }
+        get() = monotonicDeltaOrNull(responseHeadersMs)
     val firstPacketLatencyMs: Long?
-        get() = firstPacketMs?.takeIf { requestStartMs > 0L }?.let { (it - requestStartMs).coerceAtLeast(0L) }
+        get() = monotonicDeltaOrNull(firstPacketMs)
     val firstKeyframeLatencyMs: Long?
-        get() = firstKeyframeMs?.takeIf { requestStartMs > 0L }?.let { (it - requestStartMs).coerceAtLeast(0L) }
+        get() = monotonicDeltaOrNull(firstKeyframeMs)
     val firstDecodedLatencyMs: Long?
-        get() = firstDecodedFrameMs?.takeIf { requestStartMs > 0L }?.let { (it - requestStartMs).coerceAtLeast(0L) }
+        get() = monotonicDeltaOrNull(firstDecodedFrameMs)
     val firstRenderedLatencyMs: Long?
-        get() = firstRenderedFrameMs?.takeIf { requestStartMs > 0L }?.let { (it - requestStartMs).coerceAtLeast(0L) }
+        get() = monotonicDeltaOrNull(firstRenderedFrameMs)
 }
 
 /**

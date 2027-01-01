@@ -328,7 +328,7 @@ struct PlayerStatsOverlayView: View {
             let effectiveTuneTiming: TuneTimingBreakdown? = route?.tuneTiming
                 ?? sp?.tuneTiming
                 ?? model.playerSlice.tuneTiming
-                ?? (model.playbackEngine.hasSlot(slotId: 0) ? model.playbackEngine.acquireSlot(slotId: 0).tuneTimingBreakdown() : nil)
+                ?? model.playbackEngine.tuneTimingBreakdown(slotId: 0)
             if let timingText = ApplePlaybackDiagnosticsFormatter.tuneTimingSummary(effectiveTuneTiming) {
                 Text("\(model.loc("player_diag_tune_timing")): \(timingText)")
                     .font(DialbirdTheme.font(10))
@@ -411,6 +411,18 @@ extension PlayerOverlayView {
             playbackPrompt(sp, state: st)
 
             VStack(spacing: 12) {
+                if let subWarning = model.playbackDiagnosticsSlice.routeSummary?.unavailableSubtitleNote,
+                   !subWarning.isEmpty {
+                    Label(subWarning, systemImage: "exclamationmark.triangle.fill")
+                        .font(DialbirdTheme.font(12, weight: .semibold))
+                        .foregroundStyle(dark.warning)
+                        .lineLimit(2)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(dark.warning.opacity(0.16)))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
                 let activeTrickplaySpec: JellyfinTrickplayTileSpec? = {
                     guard isScrubbing else { return nil }
                     let posMs = Int64(scrubPosMs)

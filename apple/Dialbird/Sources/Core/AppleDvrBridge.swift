@@ -412,7 +412,7 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         switch part0Probe {
         case .available:
             return true
-        case .transientUnavailable:
+        case .conflict, .transientUnavailable:
             return true
         case .notFound:
             return !hasDirectSmb
@@ -428,6 +428,28 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         knownPartCount: Int? = nil,
         companionItem: CompanionRecordingItem?
     ) -> [String] {
+        resolvePlaybackParts(item: item, knownPartCount: knownPartCount, companionItem: companionItem).urls
+    }
+
+    static func alignedCompanionPlaybackParts(
+        for item: CompanionRecordingItem,
+        urlBuilder: (_ partIndex: Int, _ segmentId: String?, _ manifestRevision: String?) -> String?
+    ) -> (urls: [String], companionParts: [ResolvedCompanionPlaybackPart])? {
+        guard let segments = item.segments, !segments.isEmpty else { return nil }
+        let parts = LanDvrCompanionClient.buildPlaybackParts(for: item, urlBuilder: urlBuilder)
+        let urls = parts.map { $0.streamUrl ?? "" }
+        guard urls.contains(where: { !$0.isEmpty }) else { return nil }
+        return (urls, parts)
+    }
+
+    /// D04 / C-H11: Resolves playback URLs and matching Companion segment metadata in a single pass
+    /// using empty-string placeholders rather than `compactMap`, so a transient failure on part 0
+    /// never shifts part 1 into slot 0 or misaligns `urls[i]` with `companionParts[i]`.
+    func resolvePlaybackParts(
+        item: Recording,
+        knownPartCount: Int? = nil,
+        companionItem: CompanionRecordingItem? = nil
+    ) -> (urls: [String], companionParts: [ResolvedCompanionPlaybackPart]) {
         var uris: [String] = []
         let smbUrl: String? = {
             guard let smbRel = item.smbRelativePath, !smbRel.isEmpty,
@@ -438,27 +460,16 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         }()
         // M134: Prefer direct SMB for NAS-shared recordings when SMB is configured.
         if item.sourceId == Recording.Companion.shared.NAS_SHARED_SOURCE_ID {
-            return smbUrl.map { [$0] } ?? []
+            return (smbUrl.map { [$0] } ?? [], [])
         }
         if !isCompanionReplayLocked(),
            let safeId = Self.sanitizedRecordingId(item.id),
            let server = pairedOwner(of: safeId) {
-            // D04: When authoritative Companion segment metadata is available, address every part
-            // by immutable segmentId + manifestRevision without ever shifting part 1 into part 0.
-            if let comp = companionItem, let segments = comp.segments, !segments.isEmpty {
-                let parts = LanDvrCompanionClient.buildPlaybackParts(for: comp) { partIdx, segId, rev in
-                    self.companion.playbackLoopbackUrl(
-                        recordingId: safeId,
-                        partIndex: partIdx,
-                        segmentId: segId,
-                        manifestRevision: rev,
-                        expectedServer: server
-                    )
-                }
-                let urls = parts.compactMap(\.streamUrl)
-                if !urls.isEmpty {
-                    return urls
-                }
+            if let comp = companionItem, comp.segments?.isEmpty == false {
+                guard let parts = companion.playbackManifest(
+                    recordingId: safeId, item: comp, count: 0, expectedServer: server
+                ) else { return ([], []) }
+                return (parts.map { $0.streamUrl ?? "" }, parts)
             }
             let part0Probe: CompanionPartProbeResult = {
                 guard smbUrl != nil else { return .available }
@@ -468,49 +479,29 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
                 part0Probe: part0Probe,
                 hasDirectSmb: smbUrl != nil
             )
-            if companionHasPart0,
-               let firstLoop = companion.playbackLoopbackUrl(
-                   recordingId: safeId,
-                   partIndex: 0,
-                   manifestRevision: companionItem?.manifestRevision,
-                   expectedServer: server
-               ) {
-                uris.append(firstLoop)
-                // H14: prefer explicit Companion partCount when provided; otherwise probe bounded additional parts
-                // independently of failoverCount so restarted/resumed multi-part recordings never drop later sessions.
-                let effectiveCount = knownPartCount ?? companionItem?.partCount
-                if let explicitCount = effectiveCount, explicitCount >= 1 {
-                    for idx in 1..<min(16, explicitCount) {
-                        if let partUrl = companion.playbackLoopbackUrl(
-                            recordingId: safeId,
-                            partIndex: idx,
-                            manifestRevision: companionItem?.manifestRevision,
-                            expectedServer: server
-                        ) {
-                            uris.append(partUrl)
-                        }
-                    }
+            if companionHasPart0 {
+                let count: Int
+                if let explicit = knownPartCount ?? companionItem?.partCount, explicit > 0 {
+                    count = explicit
                 } else {
-                    let expectedExtra = max(0, min(15, Int(item.failoverCount)))
-                    let extraParts = resolveAdditionalCompanionPartIndices(
-                        recordingId: safeId,
-                        expectedExtraParts: expectedExtra,
-                        expectedServer: server
+                    let expected = max(0, Int(item.failoverCount))
+                    guard expected < LanDvrCompanionClient.maxPlaybackParts else { return ([], []) }
+                    let extra = resolveAdditionalCompanionPartIndices(
+                        recordingId: safeId, expectedExtraParts: expected, expectedServer: server
                     )
-                    for idx in extraParts {
-                        if let partUrl = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: idx, expectedServer: server) {
-                            uris.append(partUrl)
-                        }
-                    }
+                    count = 1 + extra.count
                 }
-                // H14: Companion already streams the leading NAS part at partIndex 0 — do NOT append SMB as a duplicate extra part.
-                return uris
+                if let parts = companion.playbackManifest(
+                    recordingId: safeId, item: companionItem, count: count, expectedServer: server
+                ) {
+                    return (parts.map { $0.streamUrl ?? "" }, parts)
+                }
             }
         }
         if let smbUrl {
             uris.append(smbUrl)
         }
-        return uris
+        return (uris, [])
     }
 
     private func probeCompanionPart0Status(
@@ -551,7 +542,7 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         let probeTask = Task.detached(priority: .userInitiated) {
             defer { semaphore.signal() }
             var found: [Int] = []
-            for idx in 1..<16 {
+            for idx in 1..<LanDvrCompanionClient.maxPlaybackParts {
                 if Task.isCancelled { break }
                 if let exists = await companion.probeRecordingPartExists(
                     id: recordingId,
