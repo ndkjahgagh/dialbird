@@ -4,8 +4,8 @@ import com.dialbird.app.closeForTest
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.fakePublicDns
 import com.dialbird.app.player.ConversionEvidence
-import java.net.InetAddress
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -21,7 +21,6 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Response
@@ -46,11 +45,6 @@ class P02JellyfinNegotiationRegressionTest {
         createdClients.forEach { it.closeForTest() }
         createdClients.clear()
         StreamUrlResolver.resetConfiguredSecretsForTest()
-    }
-
-    private fun fakePublicDns(): Dns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> =
-            listOf(InetAddress.getByName("203.0.113.42"))
     }
 
     private fun mediaSourceJson(id: String, videoCodecParam: String = "h264"): String =
@@ -502,8 +496,9 @@ class P02JellyfinNegotiationRegressionTest {
         assertEquals(mapOf("imdb" to "tt0133093", "tmdb" to "603"), page.items[0].providerIds)
         assertEquals(mapOf("tvdb" to "393189", "imdb" to "tt9253284"), page.items[1].providerIds)
 
-        val arrayItems = JellyfinClient.parseItemsArrayOrEnvelope(
+        val arrayItems = JellyfinClient.parseHomeRows(
             """[{"Id":"m-2","Name":"No Providers","Type":"Movie"}]""",
+            allowArray = true,
         )
         assertEquals(emptyMap(), arrayItems.single().providerIds)
 

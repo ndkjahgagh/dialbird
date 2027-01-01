@@ -78,6 +78,9 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
     private let telemetryLock = NSLock()
     private var formatTelemetryBySlot: [Int32: AppleFormatBadgeTelemetry] = [:]
     private var lastErrorHttpStatusBySlot: [Int32: Int32] = [:]
+    let tuneTimingTracker = TuneTimingTracker(clockNowMs: {
+        KotlinLong(value: TuneTimingTracker.companion.defaultMonotonicMs())
+    })
     private var streamLockRevisionCounter: UInt64 = 0
 
     let audioSessionLock = NSLock()
@@ -351,6 +354,7 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         formatTelemetryBySlot.removeValue(forKey: slotId)
         lastErrorHttpStatusBySlot.removeValue(forKey: slotId)
         telemetryLock.unlock()
+        tuneTimingTracker.clear(slotId: slotId, openToken: nil)
         removeSlotState(slotId: slotId)
         deactivateAudioSessionIfNoActiveSlots()
         notifyPoolChanged()
@@ -966,7 +970,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             pendingAvStartPositionMs = nil
             seekTracker.reset(generation: openGeneration)
             pendingTrackHandoff = nil
-            tuneTimingState = nil
+            engine?.tuneTimingTracker.clear(slotId: slotId, openToken: nil)
             avAudioRoleByTrackId.removeAll()
             mpvEndedGeneration = 0
         }
@@ -981,7 +985,6 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     var pendingAvStartPositionMs: (generation: UInt64, positionMs: Int64)? = nil
     var seekTracker = AppleSeekPositionTracker()
     var pendingTrackHandoff: PendingMpvTrackHandoff? = nil
-    var tuneTimingState: AppleTuneTimingState? = nil
     var avAudioRoleByTrackId: [String: String] = [:]
     var mpvEndedGeneration: UInt64 = 0
     private var openAccount: String?
@@ -1251,7 +1254,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         openGeneration &+= 1
         if openGeneration == 0 { openGeneration = 1 }
         let gen = openGeneration
-        tuneTimingState = AppleTuneTimingState(requestStartMs: AppleTuneTimingState.nowEpochMs())
+        _ = engine?.tuneTimingTracker.start(slotId: slotId, openToken: Int64(bitPattern: gen))
         let oldLoopback = activeSmbLoopbackUrl
         activeSmbLoopbackUrl = nil
         attachedSidecarsByEffectiveUrl.removeAll()
@@ -1975,18 +1978,29 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         }
     }
 
-    func recordTuneTimingStage(generation: UInt64, stage: AppleTuneTimingStage) {
+    func recordTuneTimingStage(
+        generation: UInt64,
+        stage: TuneTimingStage,
+        hasConfirmedVideoDims: Bool = true
+    ) {
         stateLock.lock()
-        if openGeneration == generation {
-            tuneTimingState?.mark(stage)
-        }
+        let current = (openGeneration == generation)
         stateLock.unlock()
+        guard current else { return }
+        _ = engine?.tuneTimingTracker.mark(
+            slotId: slotId,
+            openToken: Int64(bitPattern: generation),
+            stage: stage,
+            hasConfirmedVideoDims: hasConfirmedVideoDims
+        )
     }
 
     override func tuneTimingBreakdown() -> TuneTimingBreakdown? {
         stateLock.lock()
-        defer { stateLock.unlock() }
-        return tuneTimingState?.toKotlin()
+        let gen = openGeneration
+        stateLock.unlock()
+        guard gen != 0 else { return nil }
+        return engine?.tuneTimingTracker.snapshot(slotId: slotId, openToken: Int64(bitPattern: gen))
     }
 
     func markMpvEnded(generation: UInt64) {

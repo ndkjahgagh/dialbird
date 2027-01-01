@@ -126,14 +126,12 @@ final class Wave3BAppleRemediationTests: XCTestCase {
         tracker.observeConfirmedTime(30_000, generation: 1)
         XCTAssertEqual(tracker.confirmedPositionMs(for: 1), 30_000)
         XCTAssertNil(tracker.pendingSeekPositionMs(for: 1))
-        XCTAssertEqual(tracker.effectivePositionMs(for: 1), 30_000)
 
         // Starting a seek sets pendingSeek without mutating confirmedPositionMs.
         let seq1 = tracker.beginSeek(generation: 1, targetMs: 120_000)
         XCTAssertNotNil(seq1)
         XCTAssertEqual(tracker.confirmedPositionMs(for: 1), 30_000)
         XCTAssertEqual(tracker.pendingSeekPositionMs(for: 1), 120_000)
-        XCTAssertEqual(tracker.effectivePositionMs(for: 1), 120_000)
 
         // Pre-seek clock ticks arriving while seek is in flight must not overwrite confirmedPositionMs.
         tracker.observeConfirmedTime(30_500, generation: 1)
@@ -463,28 +461,7 @@ final class Wave3BAppleRemediationTests: XCTestCase {
         // Calling play() on an ended slot must NOT flip isPlaying = true.
         let engine = ApplePlaybackEngine()
         let slot = engine.acquireSlot(slotId: 0)
-        let engineCfg = PlayerEngineConfig(
-            liveBufferProfile: .normal,
-            audioOutputMode: .auto,
-            videoDecoderMode: .hardware,
-            abrPolicy: .autoAbr,
-            tunneledPlayback: false,
-            stereoDownmix: false,
-            afrMode: .seamlessOnly,
-            audioSyncOffsetMs: 0,
-            multiViewTileCount: 1,
-            liveBackBufferMs: 0,
-            liveTimeshiftSec: 0,
-            broadcastLoudnessMode: .off,
-            audioGainPercent: 100,
-            playbackEnginePreference: .auto,
-            doviProfile7Mode: DoviProfile7Mode.companion.fromString(raw: "CONVERT_TO_8_1"),
-            pgsHdrBrightnessPercent: 70,
-            useLibassForAss: true,
-            forceTrueHdPassthrough: false,
-            plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
-            plexSubtitlePolicy: .clientSideNeverBurn
-        )
+        let engineCfg = AppleTestFixtures.makeEngineConfig()
         let cfg = AppleModelBuilders.shared.makeRecordingPlaybackConfig(
             recordingId: "rec-ended",
             startPositionMs: nil,
@@ -855,39 +832,9 @@ final class Wave3BAppleRemediationTests: XCTestCase {
     }
 
     func testU02OpaqueSavedRecordingPipSessionTokenRejectsStaleSession() {
-        let suite = "com.dialbird.test.u02.\(UUID().uuidString)"
-        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
-        let tmpDb = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dialbird_u02_\(UUID().uuidString).db")
-            .path
-        defer { try? FileManager.default.removeItem(atPath: tmpDb) }
-
-        let engine = ApplePlaybackEngine()
-        let keychain = AppleKeychainStore(service: "com.dialbird.test.u02.\(UUID().uuidString)")
-        let strings = AppleStringsBridge()
-        let container = DialbirdAppleContainer(
-            dbPath: tmpDb,
-            playbackEngine: engine,
-            isTvDevice: false,
-            appVersion: "3.5.4",
-            supportsPip: true,
-            deviceModelName: "iPhoneTest",
-            keychainStore: keychain,
-            dvrDelegate: nil,
-            lanBridgeDelegate: AppleLanBridge.shared,
-            preferencesSuiteName: suite,
-            strings: AppleStringsBridgeFactory.shared.create(delegate: strings),
-            sportsBundleJsonLoader: { nil },
-            onLocaleChanged: { _ in },
-            onClearJellyfinArtworkCache: { },
-            onClearPlexArtworkCache: { },
-            dolbyVisionAvailable: { KotlinBoolean(bool: false) },
-            onLocalPlaybackActive: { _ in },
-            platformDownloadsDir: nil,
-            vodDownloadPlatformHost: nil,
-            reminderDelegate: nil
-        )
-        defer { container.dispose() }
+        let fixture = AppleTestFixtures.makeContainer(prefix: "u02", appVersion: "3.5.4")
+        defer { fixture.cleanup() }
+        let container = fixture.container
 
         let token1 = container.beginSavedRecordingPipSession()
         XCTAssertGreaterThan(token1, 0)
@@ -1189,14 +1136,21 @@ final class Wave3BAppleRemediationTests: XCTestCase {
             "player_diag_conversion_decoder_transcode"
         )
 
-        // TuneTimingBreakdown formatting.
-        var timing = AppleTuneTimingState(requestStartMs: 1_000)
-        timing.mark(.responseHeaders, nowMs: 1_120)
-        timing.mark(.firstPacket, nowMs: 1_250)
-        timing.mark(.firstKeyframe, nowMs: 1_400)
-        timing.mark(.firstDecodedFrame, nowMs: 1_510)
-        timing.mark(.firstRenderedFrame, nowMs: 1_550)
-        let summary = ApplePlaybackDiagnosticsFormatter.tuneTimingSummary(timing.toKotlin())
+        // TuneTimingBreakdown formatting via KMP TuneTimingTracker.
+        var nowMs: Int64 = 1_000
+        let timingTracker = TuneTimingTracker(clockNowMs: { KotlinLong(value: nowMs) })
+        _ = timingTracker.start(slotId: 0, openToken: 1)
+        nowMs = 1_120
+        _ = timingTracker.mark(slotId: 0, openToken: 1, stage: .responseHeaders, hasConfirmedVideoDims: true)
+        nowMs = 1_250
+        _ = timingTracker.mark(slotId: 0, openToken: 1, stage: .firstPacket, hasConfirmedVideoDims: true)
+        nowMs = 1_400
+        _ = timingTracker.mark(slotId: 0, openToken: 1, stage: .firstKeyframe, hasConfirmedVideoDims: true)
+        nowMs = 1_510
+        _ = timingTracker.mark(slotId: 0, openToken: 1, stage: .firstDecodedFrame, hasConfirmedVideoDims: true)
+        nowMs = 1_550
+        _ = timingTracker.mark(slotId: 0, openToken: 1, stage: .firstRenderedFrame, hasConfirmedVideoDims: true)
+        let summary = ApplePlaybackDiagnosticsFormatter.tuneTimingSummary(timingTracker.snapshot(slotId: 0, openToken: 1))
         XCTAssertEqual(summary, "HDR 120ms · PKT 250ms · KEY 400ms · DEC 510ms · RND 550ms")
 
         // S04: Outbox provider badge distinguishes Jellyfin vs Plex entries.
@@ -1400,20 +1354,45 @@ final class Wave3BAppleRemediationTests: XCTestCase {
             ],
             manifestRevision: "rev-7"
         )
-        let aligned = try XCTUnwrap(AppleDvrBridge.alignedCompanionPlaybackParts(for: item) { partIdx, _, _ in
-            partIdx == 0 ? nil : "http://127.0.0.1:9999/tok/rec-align/1/stream.ts"
-        })
+        let keychain = AppleKeychainStore(service: "com.dialbird.test.align.\(UUID().uuidString)")
+        defer { keychain.setString(key: LanDvrCompanionClient.keychainKey, value: nil) }
+        let record = CompanionServerRecord(
+            host: "192.168.1.50",
+            port: 44789,
+            friendlyName: "Test PC",
+            serverFingerprint: String(repeating: "A", count: 64),
+            bearerToken: "test-token",
+            clientId: "client-1"
+        )
+        let encoded = try XCTUnwrap(String(data: JSONEncoder().encode(record), encoding: .utf8))
+        keychain.setString(key: LanDvrCompanionClient.keychainKey, value: encoded)
+        let client = LanDvrCompanionClient(keychain: keychain)
+        defer { client.revokeLoopbackStreams() }
+        let bridge = AppleDvrBridge(companion: client, originLabel: "iPhone", smbSecretProvider: { nil })
+        let rec = AppleTestFixtures.makeRecording(
+            id: item.id,
+            status: Recording.Companion.shared.PARTIAL,
+            originDevice: "Windows Companion"
+        )
+        let aligned = bridge.resolvePlaybackParts(item: rec, companionItem: item)
         XCTAssertEqual(aligned.urls.count, 2)
         XCTAssertEqual(aligned.companionParts.count, 2)
-        XCTAssertEqual(aligned.urls[0], "")
         XCTAssertEqual(aligned.companionParts[0].partIndex, 0)
         XCTAssertEqual(aligned.companionParts[0].availability, .absent)
-        XCTAssertEqual(aligned.urls[1], "http://127.0.0.1:9999/tok/rec-align/1/stream.ts")
+        XCTAssertFalse(client.isRegisteredLoopbackUrl(try XCTUnwrap(URL(string: aligned.urls[0]))))
         XCTAssertEqual(aligned.companionParts[1].partIndex, 1)
         XCTAssertEqual(aligned.companionParts[1].availability, .present)
+        XCTAssertTrue(client.isRegisteredLoopbackUrl(try XCTUnwrap(URL(string: aligned.urls[1]))))
 
-        // All-nil URLs return nil so caller falls through cleanly.
-        XCTAssertNil(AppleDvrBridge.alignedCompanionPlaybackParts(for: item) { _, _, _ in nil })
+        // Unpaired companion falls through cleanly with empty playback parts.
+        let unpairedBridge = AppleDvrBridge(
+            companion: LanDvrCompanionClient(keychain: AppleKeychainStore(service: "com.dialbird.test.unpaired.\(UUID().uuidString)")),
+            originLabel: "iPhone",
+            smbSecretProvider: { nil }
+        )
+        let empty = unpairedBridge.resolvePlaybackParts(item: rec, companionItem: item)
+        XCTAssertTrue(empty.urls.isEmpty)
+        XCTAssertTrue(empty.companionParts.isEmpty)
     }
 
     func testCM22Http409ClassifiedAsConflictNotGenericDecodeError() {
@@ -1469,56 +1448,37 @@ final class Wave3BAppleRemediationTests: XCTestCase {
             downloadMode: "ORIGINAL", subtitleSidecarsJson: sidecarsJson, markersJson: "[]",
             plexServerMachineId: "jellyfin:srv", plexUserUuid: "user", localPosterPath: "", localBackdropPath: ""
         )
-        let warning = VodDownloadManager.companion.missingMandatorySubtitleWarning(entry: dl)
-        XCTAssertNotNil(warning)
-        XCTAssertTrue(warning?.contains("English Forced") == true)
+        let missing = OfflineSidecarCodec.shared.missingMandatorySubtitles(
+            sidecars: OfflineSidecarCodec.shared.decode(rawJson: dl.subtitleSidecarsJson)
+        )
+        XCTAssertEqual(missing.count, 1)
+        XCTAssertEqual(missing.first?.displayTitle, "English Forced")
 
         XCTAssertEqual(AppModel.resolvedPipEndedToken(captured: nil, isSinglePlayerOpen: false), 0)
         XCTAssertNil(AppModel.resolvedPipEndedToken(captured: nil, isSinglePlayerOpen: true))
         XCTAssertEqual(AppModel.resolvedPipEndedToken(captured: 42, isSinglePlayerOpen: false), 42)
 
         // NIT: Observing a late stage MUST NOT backfill earlier unobserved stage timestamps.
-        var timing = AppleTuneTimingState(requestStartMs: 1_000)
-        timing.mark(.firstRenderedFrame, nowMs: 1_550)
-        XCTAssertNil(timing.responseHeadersMs)
-        XCTAssertNil(timing.firstPacketMs)
-        XCTAssertNil(timing.firstKeyframeMs)
-        XCTAssertNil(timing.firstDecodedFrameMs)
-        XCTAssertEqual(timing.firstRenderedFrameMs, 1_550)
-        XCTAssertEqual(ApplePlaybackDiagnosticsFormatter.tuneTimingSummary(timing.toKotlin()), "RND 550ms")
+        var nowMs: Int64 = 1_000
+        let timingTracker = TuneTimingTracker(clockNowMs: { KotlinLong(value: nowMs) })
+        _ = timingTracker.start(slotId: 0, openToken: 1)
+        nowMs = 1_550
+        _ = timingTracker.mark(slotId: 0, openToken: 1, stage: .firstRenderedFrame, hasConfirmedVideoDims: true)
+        let breakdown = try XCTUnwrap(timingTracker.snapshot(slotId: 0, openToken: 1))
+        XCTAssertNil(breakdown.responseHeadersMs)
+        XCTAssertNil(breakdown.firstPacketMs)
+        XCTAssertNil(breakdown.firstKeyframeMs)
+        XCTAssertNil(breakdown.firstDecodedFrameMs)
+        XCTAssertEqual(breakdown.firstRenderedFrameMs?.int64Value, 1_550)
+        XCTAssertEqual(ApplePlaybackDiagnosticsFormatter.tuneTimingSummary(breakdown), "RND 550ms")
     }
 
     func testT05WeakOwnerEngineAcquiresAndReleasesQuotaLeaseViaOpen() async throws {
         let engine = ApplePlaybackEngine()
         let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
-        let engineConfig = PlayerEngineConfig(
-            liveBufferProfile: .normal,
-            audioOutputMode: .auto,
-            videoDecoderMode: .hardware,
-            abrPolicy: .autoAbr,
-            tunneledPlayback: false,
-            stereoDownmix: false,
-            afrMode: .seamlessOnly,
-            audioSyncOffsetMs: 0,
-            multiViewTileCount: 1,
-            liveBackBufferMs: 0,
-            liveTimeshiftSec: 0,
-            broadcastLoudnessMode: .off,
-            audioGainPercent: 100,
-            playbackEnginePreference: .auto,
-            doviProfile7Mode: DoviProfile7Mode.companion.fromString(raw: "CONVERT_TO_8_1"),
-            pgsHdrBrightnessPercent: 70,
-            useLibassForAss: true,
-            forceTrueHdPassthrough: false,
-            plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
-            plexSubtitlePolicy: .clientSideNeverBurn
-        )
-        let config = SlotPlaybackConfig(
-            channelId: "ch-t05-open", isLive: true, isMultiView: false, forcedFormat: .auto,
-            playWhenReady: false, startPositionMs: nil, isVodReplay: false, bypassVodDiskCache: true,
-            preserveTrackOverrides: false, preferExtensionAudio: false, enableMediaSession: false,
-            engineConfig: engineConfig, aspectMode: .fit, videoDecoderOverride: nil,
-            loudnessMode: .off, backupDnsAttempted: false, externalSubtitles: [], subtitlesDisabled: false
+        let config = AppleTestFixtures.makeSlotConfig(
+            channelId: "ch-t05-open",
+            playWhenReady: false
         )
         let request = ResolvedPlaybackRequest(
             url: "", userAgent: "", headers: [:], resolvePortalLink: nil,

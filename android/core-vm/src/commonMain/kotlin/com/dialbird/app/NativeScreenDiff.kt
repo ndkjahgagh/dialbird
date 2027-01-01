@@ -6,7 +6,7 @@ package com.dialbird.app
  * Keep the selectors aligned with the fields read by each SwiftUI screen.
  */
 internal object NativeScreenDiff {
-    private fun accessChanged(old: MainUiState, new: MainUiState): Boolean =
+    internal fun accessChanged(old: MainUiState, new: MainUiState): Boolean =
         old.activeProfile != new.activeProfile ||
             old.parent != new.parent ||
             old.isProfileSelectionRequired != new.isProfileSelectionRequired ||
@@ -14,64 +14,104 @@ internal object NativeScreenDiff {
             old.isMutationRestricted != new.isMutationRestricted ||
             old.appLanguageTag != new.appLanguageTag
 
-    fun profilePicker(old: MainUiState, new: MainUiState): Boolean =
-        accessChanged(old, new) ||
+    fun profilePicker(
+        old: MainUiState,
+        new: MainUiState,
+        accessChanged: Boolean = accessChanged(old, new),
+        bucketsChanged: Boolean = old.buckets != new.buckets,
+    ): Boolean =
+        accessChanged ||
             old.profiles != new.profiles ||
-            old.buckets != new.buckets ||
+            bucketsChanged ||
             old.availableCustomGroups != new.availableCustomGroups
 
-    fun onboarding(old: MainUiState, new: MainUiState): Boolean =
-        accessChanged(old, new) ||
-            old.enabledModules != new.enabledModules ||
+    fun onboarding(
+        old: MainUiState,
+        new: MainUiState,
+        accessChanged: Boolean = accessChanged(old, new),
+        modulesChanged: Boolean = old.enabledModules != new.enabledModules,
+        isSinglePlayerOpenChanged: Boolean = old.singlePlayer.isSinglePlayerOpen != new.singlePlayer.isSinglePlayerOpen,
+        jellyfinChanged: Boolean = old.jellyfin != new.jellyfin,
+        plexChanged: Boolean = old.plex != new.plex,
+        countryFilterChanged: Boolean =
+            old.countryFilterMode != new.countryFilterMode || old.allowedCountries != new.allowedCountries,
+        sourcesChanged: Boolean = old.sources != new.sources,
+        visibleChannelCountChanged: Boolean = old.visibleChannelCount != new.visibleChannelCount,
+    ): Boolean =
+        accessChanged ||
+            modulesChanged ||
             old.showProfilePicker != new.showProfilePicker ||
-            old.singlePlayer.isSinglePlayerOpen != new.singlePlayer.isSinglePlayerOpen ||
+            isSinglePlayerOpenChanged ||
             old.multiView.tileChannels.isEmpty() != new.multiView.tileChannels.isEmpty() ||
             old.onboardingCanDismiss != new.onboardingCanDismiss ||
             old.modulesConfigured != new.modulesConfigured ||
             old.onboardingInitialStepKind != new.onboardingInitialStepKind ||
             old.onboardingInitialStep != new.onboardingInitialStep ||
-            old.jellyfin != new.jellyfin ||
-            old.plex != new.plex ||
-            old.countryFilterMode != new.countryFilterMode ||
-            old.allowedCountries != new.allowedCountries ||
+            jellyfinChanged ||
+            plexChanged ||
+            countryFilterChanged ||
             old.availableRegions != new.availableRegions ||
             old.selectedRegions != new.selectedRegions ||
-            old.sources != new.sources ||
-            old.visibleChannelCount != new.visibleChannelCount
+            sourcesChanged ||
+            visibleChannelCountChanged
 
-    fun sports(old: MainUiState, new: MainUiState): Boolean =
-        accessChanged(old, new) ||
-            old.enabledModules != new.enabledModules ||
+    fun sports(
+        old: MainUiState,
+        new: MainUiState,
+        accessChanged: Boolean = accessChanged(old, new),
+        modulesChanged: Boolean = old.enabledModules != new.enabledModules,
+        spoilerSafeChanged: Boolean = old.scoreAlertsSpoilerSafe != new.scoreAlertsSpoilerSafe,
+        gamesChanged: Boolean = old.games != new.games,
+        timePrefsChanged: Boolean =
+            old.useDeviceLocalTimezone != new.useDeviceLocalTimezone ||
+                old.manualTimezoneId != new.manualTimezoneId ||
+                old.use24HourTime != new.use24HourTime,
+        remindersChanged: Boolean = old.reminders != new.reminders,
+    ): Boolean =
+        accessChanged ||
+            modulesChanged ||
             old.activeSportsTab != new.activeSportsTab ||
-            old.scoreAlertsSpoilerSafe != new.scoreAlertsSpoilerSafe ||
-            old.games != new.games ||
+            spoilerSafeChanged ||
+            gamesChanged ||
             old.availableLeagues != new.availableLeagues ||
             old.selectedLeague != new.selectedLeague ||
-            old.useDeviceLocalTimezone != new.useDeviceLocalTimezone ||
-            old.manualTimezoneId != new.manualTimezoneId ||
-            old.reminders != new.reminders ||
-            old.use24HourTime != new.use24HourTime ||
+            timePrefsChanged ||
+            remindersChanged ||
             old.myTeams != new.myTeams ||
             old.myTeamEntities != new.myTeamEntities ||
             old.sportsReplays != new.sportsReplays ||
             old.sports != new.sports ||
             old.providerEvents != new.providerEvents
 
-    fun multiView(old: MainUiState, new: MainUiState): Boolean =
-        accessChanged(old, new) ||
-            old.enabledModules != new.enabledModules ||
-            old.multiView != new.multiView ||
-            old.multiViewBudget != new.multiViewBudget ||
-            old.multiViewSmartScaling != new.multiViewSmartScaling ||
-            old.catalogRevision != new.catalogRevision ||
-            old.showUnhealthyFeeds != new.showUnhealthyFeeds ||
-            old.unhealthyChannelIds != new.unhealthyChannelIds ||
-            old.games != new.games ||
-            old.scoreAlertsSpoilerSafe != new.scoreAlertsSpoilerSafe ||
-            old.multiViewPresets != new.multiViewPresets ||
+    fun multiView(
+        old: MainUiState,
+        new: MainUiState,
+        accessChanged: Boolean = accessChanged(old, new),
+        modulesChanged: Boolean = old.enabledModules != new.enabledModules,
+        multiViewBudgetChanged: Boolean = old.multiViewBudget != new.multiViewBudget,
+        multiViewSmartScalingChanged: Boolean = old.multiViewSmartScaling != new.multiViewSmartScaling,
+        catalogRevisionChanged: Boolean = old.catalogRevision != new.catalogRevision,
+        unhealthyChanged: Boolean =
+            old.showUnhealthyFeeds != new.showUnhealthyFeeds || old.unhealthyChannelIds != new.unhealthyChannelIds,
+        gamesChanged: Boolean = old.games != new.games,
+        spoilerSafeChanged: Boolean = old.scoreAlertsSpoilerSafe != new.scoreAlertsSpoilerSafe,
+        titleOptimizerChanged: Boolean =
             old.titleOptimizerEnabled != new.titleOptimizerEnabled ||
-            old.titleOptimizerStripCountryPrefixes != new.titleOptimizerStripCountryPrefixes ||
+                old.titleOptimizerStripCountryPrefixes != new.titleOptimizerStripCountryPrefixes,
+        visibleChannelsChanged: () -> Boolean = { old.visibleChannels != new.visibleChannels },
+    ): Boolean =
+        accessChanged ||
+            modulesChanged ||
+            old.multiView != new.multiView ||
+            multiViewBudgetChanged ||
+            multiViewSmartScalingChanged ||
+            catalogRevisionChanged ||
+            unhealthyChanged ||
+            gamesChanged ||
+            spoilerSafeChanged ||
+            old.multiViewPresets != new.multiViewPresets ||
+            titleOptimizerChanged ||
             old.titleOptimizerWords != new.titleOptimizerWords ||
             old.channelPrefs != new.channelPrefs ||
-            old.visibleChannels != new.visibleChannels
+            visibleChannelsChanged()
 }

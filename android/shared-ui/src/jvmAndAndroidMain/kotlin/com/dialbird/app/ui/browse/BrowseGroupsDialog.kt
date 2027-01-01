@@ -68,7 +68,6 @@ import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.dialbirdSwitchColors
 
 import com.dialbird.shared.ui.generated.resources.*
-import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
 
 internal suspend fun LazyListState.revealReorderedRow(index: Int, key: String) {

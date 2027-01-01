@@ -22,7 +22,7 @@ import com.dialbird.app.vm.ToastController
 import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.PlexPlatform
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import java.io.File
 import java.net.InetAddress
 import java.nio.file.Files
@@ -39,7 +39,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.test.resetMain
@@ -135,10 +134,7 @@ class Wave4BPlexControllerTest {
                 ),
             ),
         )
-        val ui = object : UiStateAccess {
-            override val value: MainUiState get() = uiFlow.value
-            override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-        }
+        val ui = TestUiStateAccess(uiFlow)
         val controller = PlexController(
             parent = scope,
             ui = ui,

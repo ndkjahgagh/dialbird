@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -45,11 +44,8 @@ import com.dialbird.app.ui.browse.DirectoryFilterKey
 import com.dialbird.app.ui.browse.filterDirectoryChannels
 import com.dialbird.app.ui.onboarding.SelectableChoiceTile
 import com.dialbird.app.ui.player.PlayerEngineOptions
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
 import com.dialbird.app.ui.theme.DialbirdTopUtilityRow
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.common_confirm
 import com.dialbird.shared.ui.generated.resources.plex_label
@@ -88,10 +84,8 @@ class PlatformShellRemediationTest {
         var sdkInt by mutableIntStateOf(PlatformSystemInfo.sdkInt)
         val selections = mutableListOf<PlaybackEnginePreference>()
         val labels = runBlocking { PlaybackEnginePreference.entries.associateWith { getString(it.labelRes()) } }
-        setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                PlayerEngineOptions("libmpv", PlaybackEnginePreference.AUTO, true, sdkInt) { selections += it }
-            }
+        setDialbirdContent {
+            PlayerEngineOptions("libmpv", PlaybackEnginePreference.AUTO, true, sdkInt) { selections += it }
         }
         onNodeWithText("libmpv", substring = true).assertIsDisplayed()
         for (label in labels.values) onNodeWithText(label).assertDoesNotExist()
@@ -283,21 +277,17 @@ class PlatformShellRemediationTest {
     fun doubleRingCardDoesNotInterceptConfirmKeyWhenChildButtonHasFocus() = runComposeUiTest {
         var cardClicks = 0
         var childClicks = 0
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    val childFocus = remember { FocusRequester() }
-                    DialbirdDoubleRingCard(onClick = { cardClicks++ }) {
-                        Column {
-                            Button(
-                                onClick = { childClicks++ },
-                                modifier = Modifier.testTag("child_action").focusRequester(childFocus),
-                            ) { Text("Child Action") }
-                        }
-                    }
-                    LaunchedEffect(Unit) { childFocus.requestFocusSafely() }
+        setDialbirdContent(isTv = true) {
+            val childFocus = remember { FocusRequester() }
+            DialbirdDoubleRingCard(onClick = { cardClicks++ }) {
+                Column {
+                    Button(
+                        onClick = { childClicks++ },
+                        modifier = Modifier.testTag("child_action").focusRequester(childFocus),
+                    ) { Text("Child Action") }
                 }
             }
+            LaunchedEffect(Unit) { childFocus.requestFocusSafely() }
         }
         waitForIdle()
         onNodeWithTag("child_action").performKeyInput { pressKey(Key.Enter) }
@@ -323,34 +313,28 @@ class PlatformShellRemediationTest {
         var picked: Pair<Int, Int>? = null
         var showPicker by mutableStateOf(false)
 
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        Box(Modifier.size(width = 900.dp, height = 600.dp)) {
-                            DialbirdTopUtilityRow(
-                                state = MainUiState(
-                                    activeSection = NavSection.VOD_LIBRARY,
-                                    enabledModules = plexOnly,
-                                    modulesConfigured = true,
-                                ),
-                                onRefresh = {},
-                            )
-                            if (showPicker) {
-                                DialbirdTimePickerDialog(
-                                    title = "Pick Time",
-                                    initialHour = 14,
-                                    initialMinute = 30,
-                                    is24Hour = true,
-                                    onDismiss = { showPicker = false },
-                                    onTimeSelected = { h, m ->
-                                        picked = h to m
-                                        showPicker = false
-                                    },
-                                )
-                            }
-                        }
-                    }
+        setDialbirdContent(isTv = true) {
+            Box(Modifier.size(width = 900.dp, height = 600.dp)) {
+                DialbirdTopUtilityRow(
+                    state = MainUiState(
+                        activeSection = NavSection.VOD_LIBRARY,
+                        enabledModules = plexOnly,
+                        modulesConfigured = true,
+                    ),
+                    onRefresh = {},
+                )
+                if (showPicker) {
+                    DialbirdTimePickerDialog(
+                        title = "Pick Time",
+                        initialHour = 14,
+                        initialMinute = 30,
+                        is24Hour = true,
+                        onDismiss = { showPicker = false },
+                        onTimeSelected = { h, m ->
+                            picked = h to m
+                            showPicker = false
+                        },
+                    )
                 }
             }
         }
@@ -368,23 +352,19 @@ class PlatformShellRemediationTest {
     @Test
     fun selectableChoiceTileTogglesOnceOnTvConfirmKey() = runComposeUiTest {
         var toggleCount by mutableIntStateOf(0)
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    val focus = remember { FocusRequester() }
-                    Box(Modifier.size(400.dp, 120.dp)) {
-                        SelectableChoiceTile(
-                            title = "Live TV",
-                            subtitle = "Channels",
-                            selected = toggleCount % 2 == 1,
-                            accentColor = Color.Yellow,
-                            focusRequester = focus,
-                            onClick = { toggleCount++ },
-                        )
-                    }
-                    LaunchedEffect(Unit) { focus.requestFocusSafely() }
-                }
+        setDialbirdContent(isTv = true) {
+            val focus = remember { FocusRequester() }
+            Box(Modifier.size(400.dp, 120.dp)) {
+                SelectableChoiceTile(
+                    title = "Live TV",
+                    subtitle = "Channels",
+                    selected = toggleCount % 2 == 1,
+                    accentColor = Color.Yellow,
+                    focusRequester = focus,
+                    onClick = { toggleCount++ },
+                )
             }
+            LaunchedEffect(Unit) { focus.requestFocusSafely() }
         }
         waitForIdle()
         onNodeWithText("Live TV").performKeyInput { pressKey(Key.Enter) }

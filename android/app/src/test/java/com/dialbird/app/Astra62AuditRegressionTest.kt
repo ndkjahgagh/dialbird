@@ -46,8 +46,8 @@ import com.dialbird.app.recording.MultipartTimeline
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDetailCodes
-import com.dialbird.app.recording.RecordingScheduler
 import com.dialbird.app.recording.SharedNasDvrIndex
+import com.dialbird.app.recording.peakRecordingConcurrency
 import com.dialbird.app.recording.SharedNasRecordingEntry
 import com.dialbird.app.recording.SmbEncryptionRequiredException
 import com.dialbird.app.recording.SmbRecordingStorage
@@ -613,9 +613,9 @@ class Astra62AuditRegressionTest {
     @Test
     fun dvrSchedulerSweep_autoDvrPerCandidateTrims_andNasOwnerMonotonicity() {
         val intervals = (0 until 5).map { 1_000_000L to 4_600_000L }
-        assertEquals(5, RecordingScheduler.peakConcurrentInWindow(intervals, 1_000_000L, 4_600_000L))
-        assertEquals(ProviderQuota.DEVICE_LIMIT, RecordingScheduler.peakConcurrentInWindow(intervals, 2_000_000L, 3_000_000L))
-        assertEquals(0, RecordingScheduler.peakConcurrentInWindow(intervals, 4_600_000L, 6_000_000L))
+        assertEquals(5, peakRecordingConcurrency(intervals, 1_000_000L, 4_600_000L))
+        assertEquals(ProviderQuota.DEVICE_LIMIT, peakRecordingConcurrency(intervals, 2_000_000L, 3_000_000L))
+        assertEquals(0, peakRecordingConcurrency(intervals, 4_600_000L, 6_000_000L))
 
         // Per-candidate trims isolate start vs end trims
         val ch = ChannelEntity(channelId = "ch_1", sourceId = "src_1", title = "Sports", tvgIdLower = "espn", streamRef = "https://cdn.example.com/1.ts")

@@ -343,6 +343,8 @@ function upsertPendingUndoTop(entry,label,chList,grpList){
     entry={label:label,channelPatches:[],groupPatches:[]};
     UNDO.unshift(entry);
     if(UNDO.length>25)UNDO.pop();
+  }else if(label){
+    entry.label=label;
   }
   if(chList&&chList.length)entry.channelPatches=chList.concat(entry.channelPatches);
   if(grpList&&grpList.length)entry.groupPatches=grpList.concat(entry.groupPatches);
@@ -582,8 +584,14 @@ async function saveChannelRow(btn){
 }
 async function bulkHide(hideVal,btn){
   if(busy)return;
-  var shown=new Set(Array.from(document.querySelectorAll('#chBody tr[data-id]'),function(row){return row.dataset.id;}));
-  var list=CAT.channels.filter(function(c){return shown.has(c.channelId);});
+  var list=[],seen=new Set();
+  document.querySelectorAll('#chBody tr[data-id]').forEach(function(row){
+    var id=row.dataset.id;
+    if(!id||seen.has(id))return;
+    seen.add(id);
+    var c=channelById(id);
+    if(c)list.push(c);
+  });
   if(!list.length)return;
   var prev=[],patches=[];
   list.forEach(function(c){
@@ -594,19 +602,16 @@ async function bulkHide(hideVal,btn){
   });
   if(!patches.length)return;
   busy=true;if(btn)btn.disabled=true;
-  var byId=Object.create(null);CAT.channels.forEach(function(c){byId[c.channelId]=c;});
   var undoEntry=null,committedCount=0;
   try{
     await postChunks('/api/editor/channels',patches,function(s,e){
       var chunkPrev=prev.slice(s,e);
       for(var k=s;k<e;k++){
-        var p=patches[k];
-        if(byId[p.channelId])byId[p.channelId].hidden=p.hidden;
+        var p=patches[k],ch=channelById(p.channelId);
+        if(ch)ch.hidden=p.hidden;
       }
       committedCount=e;
       undoEntry=upsertPendingUndoTop(undoEntry,(hideVal?T.hideActionPrefix:T.showActionPrefix)+committedCount,chunkPrev,[]);
-      undoEntry.label=(hideVal?T.hideActionPrefix:T.showActionPrefix)+committedCount;
-      renderUndo();
     });
     renderChannels();renderDups();showStatus(true,fmt(T.updatedChannels,{count:patches.length}));
   }catch(e){await refreshAfterFailure(e);}

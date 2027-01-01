@@ -485,16 +485,7 @@ internal class AndroidMpvObserverDelegate(
             holder.isPlaying = false
             holder.isBuffering = false
             holder.status = SlotPlaybackStatus.ENDED
-            holder.providerDrain.begin()
-            StreamCapacity.device.release(holder)
-            val routedSession = releaseDohSession(holder)
-            holder.activeSmbProxyUrl?.let { proxyUrl ->
-                holder.activeSmbProxyUrl = null
-                revokeSmbLoopbackRoute(proxyUrl)
-            }
-            holder.providerDrain.stopRouted(holder.nativeExecutor, routedSession) {}
-            audioDelegate.updateAudioFocusForActiveHolders()
-            publishSlotState(holder)
+            finishSlotTransportOnEnd(holder)
             listeners.forEach {
                 it.onPlaybackStatusChanged(holder.slotId, SlotPlaybackStatus.ENDED)
                 it.onStreamEnded(holder.slotId)
@@ -567,6 +558,15 @@ internal class AndroidMpvObserverDelegate(
             isTransientTransportError = kind == ProxyFailureKind.UPSTREAM_UNREACHABLE,
             emptyHttpResponse = failure == null && httpCode == null && session?.emptyHttpResponse() == true,
         )
+        finishSlotTransportOnEnd(holder)
+        listeners.forEach {
+            it.onPlaybackStatusChanged(holder.slotId, SlotPlaybackStatus.ERROR)
+            it.onSlotError(holder.slotId, errEvent)
+            it.onPlaybackActivityChanged()
+        }
+    }
+
+    private fun finishSlotTransportOnEnd(holder: AndroidMpvSlotHolder) {
         holder.providerDrain.begin()
         StreamCapacity.device.release(holder)
         val routedSession = releaseDohSession(holder)
@@ -577,11 +577,6 @@ internal class AndroidMpvObserverDelegate(
         holder.providerDrain.stopRouted(holder.nativeExecutor, routedSession) {}
         audioDelegate.updateAudioFocusForActiveHolders()
         publishSlotState(holder)
-        listeners.forEach {
-            it.onPlaybackStatusChanged(holder.slotId, SlotPlaybackStatus.ERROR)
-            it.onSlotError(holder.slotId, errEvent)
-            it.onPlaybackActivityChanged()
-        }
     }
 
     fun isCurrentOutput(holder: AndroidMpvSlotHolder): Boolean =

@@ -335,7 +335,7 @@ class DesktopOsBridgesHardeningTest {
         // Sensitive clipboard entry point respects headless & empty guards
         assertFalse(DesktopTrayManager.copySensitiveTextToClipboard("", isHeadless = { false }))
         assertFalse(DesktopTrayManager.copySensitiveTextToClipboard("secret-key", isHeadless = { true }))
-        assertFalse(DesktopTrayManager.copyTextToClipboard("secret-key", sensitive = true, isHeadless = { true }))
+        assertFalse(DesktopSensitiveClipboard.copy("secret-key", sensitive = true, isHeadless = { true }))
 
         val tunes = mutableListOf<String>()
         tray.setPendingNotificationActionForTest({ tunes += "A" }, timestampMs = 1_000L)
@@ -786,7 +786,7 @@ class DesktopOsBridgesHardeningTest {
             ),
         )
         try {
-            silentInhibitor.acquire()
+            silentInhibitor.setPlaybackActive(true)
             assertFalse("Process without READY handshake must not mark isInhibited=true", silentInhibitor.isInhibited)
             assertFalse("Must never fall back to broken short-lived gdbus call", launchedCmds.any { it.first() == "gdbus" })
         } finally {

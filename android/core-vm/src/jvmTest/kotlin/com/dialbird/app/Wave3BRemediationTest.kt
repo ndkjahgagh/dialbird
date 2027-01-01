@@ -78,18 +78,6 @@ import java.util.concurrent.atomic.AtomicReference
 
 class Wave3BRemediationTest {
 
-    private class NoOpPlaybackEngine : PlaybackEngine {
-        override val slots: StateFlow<Map<Int, PlayerSlotState>> = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap()).asStateFlow()
-        override fun acquireSlot(slotId: Int): PlayerSlotHandle = error("unused in Wave3BRemediationTest")
-        override fun releaseSlot(slotId: Int) = Unit
-        override fun setFocusedAudioSlot(slotId: Int) = Unit
-        override fun supportsSoftwareVideoDecoder(): Boolean = false
-        override fun recommendedMaxMultiViewSlots(): Int = 2
-        override fun addListener(listener: PlaybackEngineListener) = Unit
-        override fun removeListener(listener: PlaybackEngineListener) = Unit
-        override fun releaseAll() = Unit
-    }
-
     private class RecordingPlexPlatform : PlexPlatform {
         val watchNextCalls = CopyOnWriteArrayList<Pair<Int, String>>()
         @Volatile var clearedDeferred: CompletableDeferred<Unit>? = null
@@ -142,7 +130,7 @@ class Wave3BRemediationTest {
             plexSecretStore = plexSecrets,
             jellyfinSecretStore = secretStore,
             dbProvider = { db },
-            playbackEngine = NoOpPlaybackEngine(),
+            playbackEngine = NoOpPlaybackEngine(maxMultiViewSlots = 2, failOnAcquire = true),
             plexPlatform = plexPlatform,
             httpClient = effectiveHttp,
             autoStartStartupLoads = autoStartStartupLoads,

@@ -71,9 +71,9 @@ import com.dialbird.app.ui.isDirectoryFindShortcut
 import com.dialbird.app.ui.rememberPlatformNotificationPermissionRequester
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.requestFocusSafely
+import com.dialbird.app.ui.SnapshotKey
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.ClubhouseTextField
-import com.dialbird.app.ui.guide.SnapshotKey
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
@@ -89,12 +89,23 @@ import com.dialbird.app.ui.theme.formatEpochClock
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.ui.theme.rememberEpgNowBucketSecState
 import com.dialbird.app.ui.theme.rememberShimmerProgress
+import com.dialbird.app.ui.theme.simpleQualityBadge
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
 import java.util.TimeZone
+
+internal class DirectoryFilterKey(
+    val baseChannels: List<ChannelEntity>,
+    val query: String,
+    val ftsSearchChannelIds: Set<String>?,
+    val favoriteIds: Set<String>,
+    val favoritesOnly: Boolean,
+    val unhealthyChannelIds: Set<String> = emptySet(),
+    val showUnhealthyFeeds: Boolean = true,
+)
 
 /** Channels for one filter [key], with each channel's position in that same list. A null key means not filtered yet. */
 internal class DirectoryResult(val channels: List<ChannelEntity>, val positions: Map<String, Int>, val key: DirectoryFilterKey?)
@@ -453,13 +464,13 @@ fun AllChannelsScreen(
                 }
             } else if (filtered.isEmpty() && shelfCount == 0) {
                 val hasFilter = state.directorySearchQuery.isNotBlank() || state.directoryFavoritesOnly
-                val failingSources = remember(state.sources) {
+                val failingSources = remember(SnapshotKey(state.sources)) {
                     state.sources.filter { it.enabled && it.lastSyncError.isNotBlank() }
                 }
                 val hiddenCausesEmpty = !hasFilter && remember(
-                    state.hiddenGroups, state.allEnabledChannels, state.channelPrefs,
+                    SnapshotKey(state.hiddenGroups), SnapshotKey(state.allEnabledChannels), SnapshotKey(state.channelPrefs),
                     state.allowedCountries, state.countryFilterIncludeUntagged, state.countryFilterMode,
-                    state.effectiveParentRules, state.sources, state.favoriteChannelIds,
+                    state.effectiveParentRules, SnapshotKey(state.sources), SnapshotKey(state.favoriteChannelIds),
                 ) {
                     com.dialbird.app.data.mapping.CatalogSortPolicy.hiddenCausesEmpty(
                         state.hiddenGroups, state.allEnabledChannels, state.channelPrefs,
@@ -544,12 +555,7 @@ fun AllChannelsScreen(
                                         contentType = { _, _ -> "live_now_search_hit" },
                                     ) { _, hit ->
                                         val ch = hit.channel
-                                        val qualityTag = when {
-                                            ch.heightPx >= 2160 -> "4K"
-                                            ch.heightPx >= 720 -> "HD"
-                                            ch.heightPx in 1..719 -> "SD"
-                                            else -> null
-                                        }
+                                        val qualityTag = ch.simpleQualityBadge()
                                         val channelTitle = viewModel.resolveDisplayChannelTitle(ch, state)
                                         val headline = hit.verifiedGameLabel.ifBlank { hit.program?.title.orEmpty() }.ifBlank { channelTitle }
                                         val hitFocusKey = "live_now_${ch.channelId}"
@@ -641,15 +647,11 @@ fun AllChannelsScreen(
                                             modifier = Modifier.focusRequester(hitFocus),
                                             onClick = {
                                                 when {
-                                                    isFuture -> {
+                                                    isFuture || (isEnded && !isPastCatchup) -> {
                                                         overlayFocusRestore.mark(hitFocusKey)
                                                         selectedEpgHit = hit.channel to hit.program
                                                     }
                                                     isPastCatchup -> viewModel.openCatchupProgram(hit.channel, hit.program)
-                                                    isEnded -> {
-                                                        overlayFocusRestore.mark(hitFocusKey)
-                                                        selectedEpgHit = hit.channel to hit.program
-                                                    }
                                                     else -> viewModel.openChannelInSinglePlayer(hit.channel)
                                                 }
                                             },

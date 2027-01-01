@@ -1,6 +1,5 @@
 package com.dialbird.app
 
-import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.InMemoryPreferencesStore

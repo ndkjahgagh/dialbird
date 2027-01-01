@@ -865,20 +865,9 @@ class VodDownloadController(
     fun missingMandatorySubtitleWarning(entry: VodDownloadEntity): String? =
         strings.offlineSubtitleWarning(entry)
 
-    /** True only when [entry] is completed AND has no missing mandatory offline subtitles (P04). */
-    fun isOfflineDownloadReadyWithMandatorySubtitles(entry: VodDownloadEntity): Boolean =
-        VodDownloadManager.isOfflineDownloadReadyWithMandatorySubtitles(entry)
-
     /** Count of subtitle sidecars whose acquisition failed or went missing for [entry] (P04). */
     fun failedSidecarCount(entry: VodDownloadEntity): Int =
         Companion.failedSidecarCount(entry)
-
-    /** Completed downloads that have failed mandatory offline subtitles requiring warning before disconnect (P04). */
-    fun downloadsWithFailedMandatorySidecars(
-        downloads: List<VodDownloadEntity> = ui.value.vodDownloads,
-    ): List<VodDownloadEntity> = downloads.filter {
-        it.status == VodDownloadEntity.STATUS_COMPLETED && hasFailedMandatorySidecars(it)
-    }
 
     private fun refusedRouteMessage(tier: PlexRouteTier): VmStringKey =
         if (tier == PlexRouteTier.RELAY) VmStringKey.PLEX_DOWNLOAD_RELAY else VmStringKey.PLEX_ENDPOINT_UNREACHABLE
@@ -1946,9 +1935,6 @@ class VodDownloadController(
             val env = OfflineDownloadMetadataCodec.decode(entry.markersJson)
             return env.hasFailedMandatorySidecars || OfflineSidecarCodec.hasFailedMandatorySidecars(entry.subtitleSidecarsJson)
         }
-
-        fun missingMandatorySubtitleWarning(entry: VodDownloadEntity): String? =
-            VodDownloadManager.missingMandatorySubtitleWarning(entry)
 
         fun failedSidecarCount(entry: VodDownloadEntity): Int {
             val env = OfflineDownloadMetadataCodec.decode(entry.markersJson)

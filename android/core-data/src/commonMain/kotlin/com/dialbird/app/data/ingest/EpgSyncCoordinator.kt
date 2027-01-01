@@ -1,6 +1,7 @@
 package com.dialbird.app.data.ingest
 
 import androidx.room.useReaderConnection
+import com.dialbird.app.data.StreamingSha256
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -27,10 +28,7 @@ import kotlin.concurrent.Volatile
 import kotlin.math.abs
 import kotlin.math.roundToLong
 import kotlin.time.Clock
-import okio.HashingSink
 import okio.IOException
-import okio.blackholeSink
-import okio.buffer
 import okio.use
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -366,25 +364,14 @@ internal object GuideCoverageGuard {
         )
     }
 
-    @OptIn(ExperimentalEncodingApi::class)
     fun computeMappingSignature(
         includedGroupsJson: String?,
         activeTvgIdsLower: Collection<String>,
-    ): String {
-        val hashingSink = HashingSink.sha256(blackholeSink())
-        hashingSink.buffer().use { sink ->
-            sink.writeUtf8("t01-map-v1")
-            sink.writeByte(0)
-            sink.writeUtf8(includedGroupsJson.orEmpty())
-            sink.writeByte(0)
-            activeTvgIdsLower.asSequence().distinct().sorted().forEach { id ->
-                sink.writeUtf8(id)
-                sink.writeByte(0)
-            }
-            sink.flush()
-        }
-        return Base64.encode(hashingSink.hash.toByteArray())
-    }
+    ): String = StreamingSha256().apply {
+        addField("t01-map-v1")
+        addField(includedGroupsJson.orEmpty())
+        activeTvgIdsLower.asSequence().distinct().sorted().forEach(::addField)
+    }.base64()
 
     fun isSevereContraction(
         prevStations: Int,
@@ -397,20 +384,12 @@ internal object GuideCoverageGuard {
         return stationContraction || horizonContraction
     }
 
-    @OptIn(ExperimentalEncodingApi::class)
     fun computeStationDigest(sortedDistinctStations: Collection<String>): String {
         if (sortedDistinctStations.isEmpty()) return ""
-        val hashingSink = HashingSink.sha256(blackholeSink())
-        hashingSink.buffer().use { sink ->
-            sink.writeUtf8("t01-stations-v1")
-            sink.writeByte(0)
-            for (id in sortedDistinctStations) {
-                sink.writeUtf8(id)
-                sink.writeByte(0)
-            }
-            sink.flush()
-        }
-        return Base64.encode(hashingSink.hash.toByteArray())
+        return StreamingSha256().apply {
+            addField("t01-stations-v1")
+            for (id in sortedDistinctStations) addField(id)
+        }.base64()
     }
 
     /**
@@ -794,11 +773,10 @@ internal object EpgSyncCoordinator {
     }
 
     /**
-     * Streams the catalog portion of the EPG cache-scope digest directly through [HashingSink.sha256] (`P2-21`)
+     * Streams the catalog portion of the EPG cache-scope digest directly through [StreamingSha256] (`P2-21`)
      * in O(1) memory, allowing callers (e.g. `syncExtraEpgSources`) to compute the 150k-ID/alias sort+hash once
      * and combine it per feed URL via [computeEpgScopeForCatalogHash].
      */
-    @OptIn(ExperimentalEncodingApi::class)
     internal fun computeEpgCatalogScopeHash(
         day: Long,
         catchupDays: Int,
@@ -806,62 +784,44 @@ internal object EpgSyncCoordinator {
         displayNameToTvgLower: Map<String, String>,
         fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
         catchupDaysById: Map<String, Int> = emptyMap(),
-    ): String {
-        val hashingSink = HashingSink.sha256(blackholeSink())
-        hashingSink.buffer().use { sink ->
-            fun add(s: String) {
-                sink.writeUtf8(s)
-                sink.writeByte(0)
+    ): String = StreamingSha256().apply {
+        addField("v4-a7-cat")
+        addField(day.toString())
+        if (catchupDaysById.isEmpty()) {
+            addField(catchupDays.toString())
+        } else {
+            addField("per-id")
+            catchupDaysById.entries.sortedBy { it.key }.forEach { (id, days) ->
+                addField(id)
+                addField(days.toString())
             }
-            add("v4-a7-cat")
-            add(day.toString())
-            if (catchupDaysById.isEmpty()) {
-                add(catchupDays.toString())
-            } else {
-                add("per-id")
-                catchupDaysById.entries.sortedBy { it.key }.forEach { (id, days) ->
-                    add(id)
-                    add(days.toString())
-                }
-            }
-            ids.sorted().forEach(::add)
-            displayNameToTvgLower.entries.sortedBy { it.key }.forEach { (name, id) ->
-                add(name)
-                add(id)
-            }
-            fallbackTargets
-                .sortedBy { it.tvgIdLower }
-                .forEach { t ->
-                    add(t.tvgIdLower)
-                    add(t.title)
-                    add(t.tvgName)
-                    add(t.rawGroup)
-                }
-            sink.flush()
         }
-        return Base64.encode(hashingSink.hash.toByteArray())
-    }
+        ids.sorted().forEach(::addField)
+        displayNameToTvgLower.entries.sortedBy { it.key }.forEach { (name, id) ->
+            addField(name)
+            addField(id)
+        }
+        fallbackTargets
+            .sortedBy { it.tvgIdLower }
+            .forEach { t ->
+                addField(t.tvgIdLower)
+                addField(t.title)
+                addField(t.tvgName)
+                addField(t.rawGroup)
+            }
+    }.base64()
 
-    @OptIn(ExperimentalEncodingApi::class)
     internal fun computeEpgScopeForCatalogHash(
         url: String,
         catalogScopeHash: String,
-    ): String {
-        val hashingSink = HashingSink.sha256(blackholeSink())
-        hashingSink.buffer().use { sink ->
-            sink.writeUtf8("v4-a7-url")
-            sink.writeByte(0)
-            sink.writeUtf8(url)
-            sink.writeByte(0)
-            sink.writeUtf8(catalogScopeHash)
-            sink.writeByte(0)
-            sink.flush()
-        }
-        return Base64.encode(hashingSink.hash.toByteArray())
-    }
+    ): String = StreamingSha256()
+        .addField("v4-a7-url")
+        .addField(url)
+        .addField(catalogScopeHash)
+        .base64()
 
     /**
-     * Streams the EPG cache-scope digest directly through [HashingSink.sha256] (`P2-21`) in O(1)
+     * Streams the EPG cache-scope digest directly through [StreamingSha256] (`P2-21`) in O(1)
      * memory instead of materializing a 20–30 MiB intermediate `okio.Buffer` + `ByteArray`.
      */
     internal fun computeEpgScope(

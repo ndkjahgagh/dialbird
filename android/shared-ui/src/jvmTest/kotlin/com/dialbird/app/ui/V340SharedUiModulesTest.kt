@@ -2,10 +2,8 @@ package com.dialbird.app.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -22,72 +20,35 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.PlexUiState
 import com.dialbird.app.data.config.EnabledAppModules
-import com.dialbird.app.data.config.InMemoryPreferencesStore
-import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ParentRules
-import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
-import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
-import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.i18n.DialbirdLocales
-import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.MultiViewBudget
-import com.dialbird.app.player.StreamDiagnosticsSnapshot
-import com.dialbird.app.player.TrackType
-import com.dialbird.app.player.VideoDecoderMode
-import com.dialbird.app.player.api.PlaybackEngine
-import com.dialbird.app.player.api.PlaybackEngineListener
-import com.dialbird.app.player.api.PlayerSlotHandle
-import com.dialbird.app.player.api.PlayerSlotState
-import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexMediaStream
 import com.dialbird.app.plex.PlexMediaVersion
-import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.ui.guide.TvGuideScreen
 import com.dialbird.app.OnboardingStepKind
 import com.dialbird.app.resolveOnboardingSteps
 import com.dialbird.app.ui.settings.SettingsScreen
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.vod.PlexQuickSignInCard
 import com.dialbird.app.ui.vod.plexFormatBadges
-import com.dialbird.app.vm.core.EspnFetcher
-import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.shared.ui.generated.resources.*
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
-import kotlinx.coroutines.test.setMain
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.jetbrains.compose.resources.getString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.nio.file.Files
 import java.util.Locale
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
 
 @OptIn(ExperimentalTestApi::class)
 class V340SharedUiModulesTest {
@@ -335,25 +296,21 @@ class V340SharedUiModulesTest {
         try {
             Locale.setDefault(Locale.ENGLISH)
             val getPinLabel = runBlocking { getString(Res.string.plex_get_pin_btn) }
-            setContent {
-                CompositionLocalProvider(LocalIsTvDevice provides false) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(720.dp, 540.dp)) {
-                            PlexQuickSignInCard(
-                                plex = PlexUiState(
-                                    isSigningIn = true,
-                                    pinCode = "ABCD",
-                                    pinLinkUrl = "https://plex.tv/link",
-                                    activeRouteTier = PlexRouteTier.LAN_SMB,
-                                    preferredPlaybackMode = PlexPlaybackMode.AUTO,
-                                ),
-                                qrMatrixProvider = { null },
-                                onStartPinAuth = { started++ },
-                                onCancelPinAuth = {},
-                                onConfigureManualServer = { _, _, _, _ -> },
-                            )
-                        }
-                    }
+            setDialbirdContent {
+                Box(Modifier.size(720.dp, 540.dp)) {
+                    PlexQuickSignInCard(
+                        plex = PlexUiState(
+                            isSigningIn = true,
+                            pinCode = "ABCD",
+                            pinLinkUrl = "https://plex.tv/link",
+                            activeRouteTier = PlexRouteTier.LAN_SMB,
+                            preferredPlaybackMode = PlexPlaybackMode.AUTO,
+                        ),
+                        qrMatrixProvider = { null },
+                        onStartPinAuth = { started++ },
+                        onCancelPinAuth = {},
+                        onConfigureManualServer = { _, _, _, _ -> },
+                    )
                 }
             }
             waitForIdle()
@@ -366,25 +323,13 @@ class V340SharedUiModulesTest {
         }
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun tvGuideSearchShowsChannelsWithoutEpgAndSettingsShowsFullSourceErrorCallout() {
-        val prevLocale = Locale.getDefault()
-        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-v340-ui-search") }
-        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
-        var mainSet = false
-        var tempDir: java.io.File? = null
-        var db: DialbirdDatabase? = null
-        var parentScope: CoroutineScope? = null
-        var store: DialbirdStore? = null
-        try {
-            Locale.setDefault(Locale.ENGLISH)
-            Dispatchers.setMain(mainDispatcher)
-            mainSet = true
-            val createdDir = Files.createTempDirectory("dialbird-v340-ui-search-").toFile().also { tempDir = it }
-            val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
-            val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
-            runBlocking {
+        withTestDialbirdStore(
+            seedDefaultSource = false,
+            threadName = "dialbird-v340-ui-search",
+            tempDirPrefix = "dialbird-v340-ui-search-",
+            seedDb = { openedDb ->
                 openedDb.playlistSourceDao().upsert(
                     PlaylistSourceEntity(
                         id = "src-err",
@@ -415,59 +360,14 @@ class V340SharedUiModulesTest {
                         ),
                     ),
                 )
-            }
-            val prefs = InMemoryPreferencesStore().apply {
-                edit(commit = true) {
-                    putBoolean("onboarding_completed", true)
+            },
+            configurePrefs = { prefs ->
+                prefs.edit(commit = true) {
                     putBoolean("sync_on_launch", false)
                     putBoolean("bg_sync_enabled", false)
                 }
-            }
-            val noOpEspn = EspnFetcher { _, _, _, _, _ ->
-                EspnFetchSnapshot(
-                    scoreboardEventsByLeague = emptyMap(),
-                    teamSchedules = emptyMap(),
-                    allEvents = emptyList(),
-                    scoresStale = false,
-                    lastSuccessEpochSec = 0.0,
-                )
-            }
-            val noOpEngine = object : PlaybackEngine {
-                private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
-                private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
-                override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
-                override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
-                    override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) = Unit
-                    override fun play() = Unit
-                    override fun pause() = Unit
-                    override fun seekTo(positionMs: Long) = Unit
-                    override fun stop() = Unit
-                    override fun setVolume(volume: Float) = Unit
-                    override fun setPlaybackSpeed(speed: Float) = Unit
-                    override fun setAudioDelayMs(delayMs: Long) = Unit
-                    override fun setLoudnessMode(mode: BroadcastLoudnessMode) = Unit
-                    override fun selectTrack(type: TrackType, trackId: String?) = Unit
-                    override fun setVideoDecoderOverride(mode: VideoDecoderMode?) = Unit
-                    override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
-                }
-                override fun releaseSlot(slotId: Int) = Unit
-                override fun supportsSoftwareVideoDecoder(): Boolean = false
-                override fun recommendedMaxMultiViewSlots(): Int = 2
-                override fun addListener(listener: PlaybackEngineListener) { listeners.addIfAbsent(listener) }
-                override fun removeListener(listener: PlaybackEngineListener) { listeners.remove(listener) }
-            }
-            val createdStore = DialbirdStore(
-                parentScope = activeScope,
-                prefs = prefs,
-                parental = ParentalControls(prefs),
-                secretStore = InMemorySecretStore(),
-                dbProvider = { openedDb },
-                playbackEngine = noOpEngine,
-                storePlatform = JvmStorePlatformHost(),
-                espnFetcher = noOpEspn,
-                mainImmediate = mainDispatcher,
-            )
-            store = createdStore
+            },
+        ) { createdStore, _ ->
             runBlocking {
                 withTimeout(10_000) {
                     createdStore.uiState.first { st ->
@@ -484,28 +384,22 @@ class V340SharedUiModulesTest {
             runComposeUiTest {
                 setContent {
                     val st by createdStore.uiState.collectAsStateMultiplatform()
-                    val bridge = remember { object : PlatformUiBridge {} }
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides false,
-                        LocalDialbirdPlatformUi provides bridge,
-                    ) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            if (!showSettings) {
-                                Box(Modifier.size(width = 720.dp, height = 840.dp)) {
-                                    TvGuideScreen(
-                                        state = st,
-                                        viewModel = createdStore,
-                                        isPhoneCompact = true,
-                                    )
-                                }
-                            } else {
-                                Box(Modifier.size(width = 1280.dp, height = 900.dp)) {
-                                    SettingsScreen(
-                                        state = st,
-                                        viewModel = createdStore,
-                                        isPhoneCompact = false,
-                                    )
-                                }
+                    DialbirdUiTestHost {
+                        if (!showSettings) {
+                            Box(Modifier.size(width = 720.dp, height = 840.dp)) {
+                                TvGuideScreen(
+                                    state = st,
+                                    viewModel = createdStore,
+                                    isPhoneCompact = true,
+                                )
+                            }
+                        } else {
+                            Box(Modifier.size(width = 1280.dp, height = 900.dp)) {
+                                SettingsScreen(
+                                    state = st,
+                                    viewModel = createdStore,
+                                    isPhoneCompact = false,
+                                )
                             }
                         }
                     }
@@ -534,22 +428,6 @@ class V340SharedUiModulesTest {
                 }
                 onAllNodesWithText("Line 2 diagnostic", substring = true)[0].assertIsDisplayed()
             }
-        } finally {
-            runCatching { store?.onCleared() }
-            runCatching {
-                runBlocking {
-                    withContext(NonCancellable) {
-                        parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
-                    }
-                }
-            }
-            runCatching { db?.close() }
-            if (mainSet) {
-                runCatching { Dispatchers.resetMain() }
-            }
-            runCatching { mainExecutor.shutdownNow() }
-            runCatching { tempDir?.deleteRecursively() }
-            Locale.setDefault(prevLocale)
         }
     }
 }

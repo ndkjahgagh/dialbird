@@ -342,7 +342,6 @@
     <string name="guide_ctx_per_channel_audio_sync_ms">Sincronia de áudio do canal (%1$dms)</string>
     <string name="guide_ctx_epg_offset_min">Ajuste de horário EPG do canal (%1$d min)</string>
     <string name="guide_ctx_epg_picker_active">Seletor de canal EPG (Ativo: %1$s)</string>
-    <string name="guide_ctx_manual_tvgid_default">Substituição manual de TVG-ID do EPG (Padrão do provedor: %1$s)</string>
     <string name="guide_ctx_search_epg_channels">Buscar canais EPG indexados</string>
     <string name="guide_ctx_find_seed">Buscar "%1$s"</string>
     <string name="guide_ctx_clear_search">Limpar busca</string>
@@ -1363,9 +1362,6 @@
 
     <!-- Dialbird 2.5.0 -->
     <string name="common_hide">Ocultar</string>
-    <string name="guide_ctx_backup_active">Feed reserva: %1$s</string>
-    <string name="guide_ctx_backup_auto">Feed reserva: Automático (pares equivalentes)</string>
-    <string name="guide_ctx_backup_choose">Escolher feed reserva</string>
     <string name="guide_ctx_backup_cleared">Feed reserva redefinido para automático.</string>
     <string name="guide_ctx_backup_saved">Feed reserva definido para %1$s.</string>
     <string name="guide_ctx_backup_search">Buscar por canal ou provedor</string>

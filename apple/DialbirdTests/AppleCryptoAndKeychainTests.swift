@@ -324,33 +324,18 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
         )
         XCTAssertFalse(AppleKeychainError.stringEncodingFailed.localizedDescription.isEmpty)
 
-        let rec = Recording(
+        let rec = AppleTestFixtures.makeRecording(
             id: "rec-new",
             channelId: "ch1",
             sourceId: "src1",
-            channelTitle: "News",
             groupKey: "grp1",
             feedKey: "feed1",
-            title: "Evening News",
             startMs: 1_000_000,
             endMs: 2_000_000,
             status: Recording.Companion.shared.SCHEDULED,
-            detail: "",
-            safDocumentUri: nil,
             prePaddingMinutes: 2,
             postPaddingMinutes: 5,
-            detailCode: nil,
-            smbRelativePath: nil,
-            adMarkersJson: nil,
-            failoverCount: 0,
-            originDevice: "iPhone",
-            smbTargetId: nil,
-            contentRating: "TV-14",
-            autoRuleId: nil,
-            userOverridden: false,
-            programUid: "",
-            alarmRevision: 0,
-            appliedAlarmRevision: 0
+            contentRating: "TV-14"
         )
         let trim = ScheduledWindowTrim(
             recordingId: "rec-prev",

@@ -54,7 +54,7 @@ import com.dialbird.app.data.db.FavoriteChannelEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.sports.GameEventItem
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.io.IOException
@@ -213,10 +213,7 @@ class V343ProfileSecurityTest {
             val parental = ParentalControls(prefs)
             fun build(): ControllerHarness {
                 val uiFlow = MutableStateFlow(MainUiState())
-                val ui = object : UiStateAccess {
-                    override val value: MainUiState get() = uiFlow.value
-                    override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-                }
+                val ui = TestUiStateAccess(uiFlow)
                 val controller = ProfileController(
                     parent = scope,
                     ui = ui,
@@ -955,10 +952,7 @@ class V343ProfileSecurityTest {
             val parental = ParentalControls(prefs, elapsed = { uptime.get() }, wall = { now.get() })
             fun buildProcess(): Pair<ProfileController, MutableStateFlow<MainUiState>> {
                 val flow = MutableStateFlow(MainUiState())
-                val ui = object : UiStateAccess {
-                    override val value: MainUiState get() = flow.value
-                    override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-                }
+                val ui = TestUiStateAccess(flow)
                 // Deliberately omit bootCount to exercise ProfileController's default ({ -1 }):
                 // force-closing & relaunching with high device uptime must NEVER wipe the active lockout.
                 val controller = ProfileController(
@@ -1012,10 +1006,7 @@ class V343ProfileSecurityTest {
             val beforeCalls = CopyOnWriteArrayList<Pair<UserProfileEntity, UserProfileEntity>>()
             val switchedCalls = CopyOnWriteArrayList<Pair<UserProfileEntity, UserProfileEntity>>()
             val flow = MutableStateFlow(MainUiState())
-            val ui = object : UiStateAccess {
-                override val value: MainUiState get() = flow.value
-                override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-            }
+            val ui = TestUiStateAccess(flow)
             val controller = ProfileController(
                 parent = scope,
                 ui = ui,

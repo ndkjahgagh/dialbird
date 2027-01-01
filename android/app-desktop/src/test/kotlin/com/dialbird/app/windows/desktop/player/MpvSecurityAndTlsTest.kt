@@ -188,7 +188,7 @@ class MpvSecurityAndTlsTest {
             ),
         )
         assertFalse(
-            LibMpvPlaybackEngine.isAllowedNativeNetworkTarget(
+            MpvSlotSecurity.isAllowedNativeNetworkTarget(
                 "rtsp://rebind.example.com/stream",
                 allowPrivateLan = true,
                 dns = mixedRebindDns,
@@ -198,7 +198,7 @@ class MpvSecurityAndTlsTest {
 
     @Test
     fun runtimeLavfAndSecurityOptionsDisableDrefsUnsafePlaylistsLinkedSegmentsAndNativeRedirects() {
-        val secOpts = LibMpvPlaybackEngine.buildMpvSecurityOptions(null)
+        val secOpts = MpvSlotSecurity.buildMpvSecurityOptions(null)
         assertEquals("no", secOpts["load-unsafe-playlists"])
         assertEquals("no", secOpts["ordered-chapters"])
         assertEquals("yes", secOpts["tls-verify"])

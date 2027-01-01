@@ -10,7 +10,7 @@ import com.dialbird.app.vm.core.ReminderStore
 import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,7 +18,6 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -41,12 +40,6 @@ class ReminderControllerTest {
 
     @BeforeTest fun setUp() { Dispatchers.setMain(dispatcher) }
     @AfterTest fun tearDown() { Dispatchers.resetMain() }
-
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
 
     private class FakeHost : ReminderHost {
         var foreground = true
@@ -125,7 +118,7 @@ class ReminderControllerTest {
     private class Env(
         val c: ReminderController,
         val parent: CoroutineScope,
-        val ui: FakeUi,
+        val ui: TestUiStateAccess,
         val host: FakeHost,
         val store: FakeStore,
         val alarms: FakeAlarms,
@@ -141,7 +134,7 @@ class ReminderControllerTest {
         // (delay(10_000) while foreground) cannot keep the virtual-time drain spinning and hang the
         // Gradle test worker. The explicit e.parent.cancel() calls in the tests stay for clarity.
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[Job]) + dispatcher)
-        val ui = FakeUi(); val host = FakeHost(); val store = FakeStore(); val alarms = FakeAlarms().apply { warnsInexact = warnsOnInexact }
+        val ui = TestUiStateAccess(); val host = FakeHost(); val store = FakeStore(); val alarms = FakeAlarms().apply { warnsInexact = warnsOnInexact }
         val toasts = ToastController(parent, mainImmediate = dispatcher)
         val c = ReminderController(
             parent, ui, host, store, alarms, toasts, FakeStrings,

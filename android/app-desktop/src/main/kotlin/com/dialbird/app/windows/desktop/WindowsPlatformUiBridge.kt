@@ -48,17 +48,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getString
-import java.awt.Desktop
 import java.awt.GraphicsEnvironment
 import java.awt.KeyboardFocusManager
 import java.awt.Toolkit
 import java.awt.Window
 import java.awt.datatransfer.DataFlavor
 import java.io.File
-import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -157,12 +154,8 @@ internal object Win32WindowStyle {
         val selectedFile: File?,
     )
 
-    internal interface Win32FolderDialogBridge {
-        fun pickFolder(initialDir: File?, title: String, ownerHwnd: Long?): ComFolderPickOutcome
-    }
-
-    internal interface Win32FileDialogBridge {
-        fun pickFile(initialDir: File?, title: String, ownerHwnd: Long?): ComFolderPickOutcome
+    internal fun interface Win32PathDialogBridge {
+        fun pick(initialDir: File?, title: String, ownerHwnd: Long?): ComFolderPickOutcome
     }
 
     fun applyTitlebarTheme(window: Window?, isDark: Boolean) {
@@ -183,8 +176,6 @@ internal object Win32WindowStyle {
             )
         }
     }
-
-    fun isSystemDarkMode(): Boolean = DesktopOsDarkModeMonitor.isSystemDarkMode()
 
     internal fun requiredFolderDialogOptions(existingOptions: Int = 0): Int =
         existingOptions or FOS_PICKFOLDERS or FOS_FORCEFILESYSTEM or FOS_PATHMUSTEXIST or FOS_NOCHANGEDIR
@@ -319,55 +310,57 @@ internal object Win32WindowStyle {
         return resultRef.get()
     }
 
-    private val jnaComFolderDialogBridge = object : Win32FolderDialogBridge {
-        override fun pickFolder(initialDir: File?, title: String, ownerHwnd: Long?): ComFolderPickOutcome =
-            runComOpenDialog(
-                initialDir = initialDir,
-                title = title,
-                ownerHwnd = ownerHwnd,
-                pickFolders = true,
-                threadName = "dialbird-win32-folder-picker",
-            )
+    private val jnaComFolderDialogBridge = Win32PathDialogBridge { initialDir, title, ownerHwnd ->
+        runComOpenDialog(
+            initialDir = initialDir,
+            title = title,
+            ownerHwnd = ownerHwnd,
+            pickFolders = true,
+            threadName = "dialbird-win32-folder-picker",
+        )
     }
 
-    private val jnaComFileDialogBridge = object : Win32FileDialogBridge {
-        override fun pickFile(initialDir: File?, title: String, ownerHwnd: Long?): ComFolderPickOutcome =
-            runComOpenDialog(
-                initialDir = initialDir,
-                title = title,
-                ownerHwnd = ownerHwnd,
-                pickFolders = false,
-                threadName = "dialbird-win32-file-picker",
-            )
+    private val jnaComFileDialogBridge = Win32PathDialogBridge { initialDir, title, ownerHwnd ->
+        runComOpenDialog(
+            initialDir = initialDir,
+            title = title,
+            ownerHwnd = ownerHwnd,
+            pickFolders = false,
+            threadName = "dialbird-win32-file-picker",
+        )
     }
+
+    private fun pickPathWindowsCom(
+        initialDir: File?,
+        title: String,
+        ownerHwnd: Long?,
+        bridge: Win32PathDialogBridge,
+    ): ComFolderPickOutcome = runCatching {
+        bridge.pick(initialDir, title, ownerHwnd)
+    }.getOrDefault(ComFolderPickOutcome(completed = false, selectedFile = null))
 
     internal fun pickDirectoryWindowsCom(
         initialDir: File?,
         title: String,
         ownerHwnd: Long?,
-        bridge: Win32FolderDialogBridge = jnaComFolderDialogBridge,
-    ): ComFolderPickOutcome = runCatching {
-        bridge.pickFolder(initialDir, title, ownerHwnd)
-    }.getOrDefault(ComFolderPickOutcome(completed = false, selectedFile = null))
+        bridge: Win32PathDialogBridge = jnaComFolderDialogBridge,
+    ): ComFolderPickOutcome = pickPathWindowsCom(initialDir, title, ownerHwnd, bridge)
 
     internal fun pickFileWindowsCom(
         initialDir: File?,
         title: String,
         ownerHwnd: Long?,
-        bridge: Win32FileDialogBridge = jnaComFileDialogBridge,
-    ): ComFolderPickOutcome = runCatching {
-        bridge.pickFile(initialDir, title, ownerHwnd)
-    }.getOrDefault(ComFolderPickOutcome(completed = false, selectedFile = null))
+        bridge: Win32PathDialogBridge = jnaComFileDialogBridge,
+    ): ComFolderPickOutcome = pickPathWindowsCom(initialDir, title, ownerHwnd, bridge)
 
-    fun pickDirectoryNative(
+    private fun pickPathNative(
         initialDir: File?,
-        dialogTitle: String = DesktopTrayAndDialogStrings.forLanguageTag("en").selectDvrFolderTitle,
-        owner: Window? = null,
+        effectiveTitle: String,
+        owner: Window?,
+        comBridge: Win32PathDialogBridge,
+        configureChooser: JFileChooser.() -> Unit,
     ): File? {
         if (GraphicsEnvironment.isHeadless()) return null
-        val effectiveTitle = dialogTitle.ifBlank {
-            DesktopTrayAndDialogStrings.forLanguageTag("en").selectDvrFolderTitle
-        }
         val resolveOwner = java.util.concurrent.FutureTask<Pair<Window?, Long?>> {
             val active = owner?.takeIf { it.isShowing }
                 ?: KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow?.takeIf { it.isShowing }
@@ -381,18 +374,19 @@ internal object Win32WindowStyle {
         if (SwingUtilities.isEventDispatchThread()) resolveOwner.run() else SwingUtilities.invokeAndWait(resolveOwner)
         val (activeOwner, ownerHwnd) = resolveOwner.get()
         if (Platform.isWindows()) {
-            val outcome = pickDirectoryWindowsCom(
+            val outcome = pickPathWindowsCom(
                 initialDir = initialDir,
                 title = effectiveTitle,
                 ownerHwnd = ownerHwnd,
+                bridge = comBridge,
             )
             if (outcome.completed) return outcome.selectedFile
         }
         var chosen: File? = null
         val showChooser = {
             val chooser = JFileChooser(initialDir).apply {
-                fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
                 setDialogTitle(effectiveTitle)
+                configureChooser()
             }
             if (chooser.showOpenDialog(activeOwner) == JFileChooser.APPROVE_OPTION) {
                 chosen = chooser.selectedFile
@@ -404,56 +398,39 @@ internal object Win32WindowStyle {
             SwingUtilities.invokeAndWait(showChooser)
         }
         return chosen
+    }
+
+    fun pickDirectoryNative(
+        initialDir: File?,
+        dialogTitle: String = DesktopTrayAndDialogStrings.forLanguageTag("en").selectDvrFolderTitle,
+        owner: Window? = null,
+    ): File? = pickPathNative(
+        initialDir = initialDir,
+        effectiveTitle = dialogTitle.ifBlank {
+            DesktopTrayAndDialogStrings.forLanguageTag("en").selectDvrFolderTitle
+        },
+        owner = owner,
+        comBridge = jnaComFolderDialogBridge,
+    ) {
+        fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
     }
 
     fun pickMediaFileNative(
         initialDir: File?,
         dialogTitle: String = "Select local video file",
         owner: Window? = null,
-    ): File? {
-        if (GraphicsEnvironment.isHeadless()) return null
-        val effectiveTitle = dialogTitle.ifBlank { "Select local video file" }
-        val resolveOwner = java.util.concurrent.FutureTask<Pair<Window?, Long?>> {
-            val active = owner?.takeIf { it.isShowing }
-                ?: KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow?.takeIf { it.isShowing }
-                ?: Window.getWindows().firstOrNull { it.isShowing && it.isActive }
-                ?: Window.getWindows().firstOrNull { it.isShowing }
-            val hwnd = if (Platform.isWindows() && active != null) {
-                runCatching { Pointer.nativeValue(Native.getWindowPointer(active)) }.getOrNull()?.takeIf { it != 0L }
-            } else null
-            active to hwnd
-        }
-        if (SwingUtilities.isEventDispatchThread()) resolveOwner.run() else SwingUtilities.invokeAndWait(resolveOwner)
-        val (activeOwner, ownerHwnd) = resolveOwner.get()
-        if (Platform.isWindows()) {
-            val outcome = pickFileWindowsCom(
-                initialDir = initialDir,
-                title = effectiveTitle,
-                ownerHwnd = ownerHwnd,
-            )
-            if (outcome.completed) return outcome.selectedFile
-        }
-        var chosen: File? = null
-        val showChooser = {
-            val chooser = JFileChooser(initialDir).apply {
-                fileSelectionMode = JFileChooser.FILES_ONLY
-                isMultiSelectionEnabled = false
-                setDialogTitle(effectiveTitle)
-                fileFilter = javax.swing.filechooser.FileNameExtensionFilter(
-                    "Video files",
-                    "mp4", "m4v", "mkv", "mov", "avi", "ts", "m2ts", "webm", "mpg", "mpeg", "wmv", "flv",
-                )
-            }
-            if (chooser.showOpenDialog(activeOwner) == JFileChooser.APPROVE_OPTION) {
-                chosen = chooser.selectedFile
-            }
-        }
-        if (SwingUtilities.isEventDispatchThread()) {
-            showChooser()
-        } else {
-            SwingUtilities.invokeAndWait(showChooser)
-        }
-        return chosen
+    ): File? = pickPathNative(
+        initialDir = initialDir,
+        effectiveTitle = dialogTitle.ifBlank { "Select local video file" },
+        owner = owner,
+        comBridge = jnaComFileDialogBridge,
+    ) {
+        fileSelectionMode = JFileChooser.FILES_ONLY
+        isMultiSelectionEnabled = false
+        fileFilter = javax.swing.filechooser.FileNameExtensionFilter(
+            "Video files",
+            "mp4", "m4v", "mkv", "mov", "avi", "ts", "m2ts", "webm", "mpg", "mpeg", "wmv", "flv",
+        )
     }
 }
 
@@ -618,15 +595,6 @@ class WindowsPlatformUiBridge(
 
     override fun sharePlainText(title: String, text: String): Boolean =
         copyToClipboard(title, text, sensitive = false)
-
-    override fun openExternalUrl(url: String): Boolean = validateAndOpenExternalUrl(url) { uri ->
-        if (Desktop.isDesktopSupported()) {
-            Desktop.getDesktop().browse(uri)
-            true
-        } else {
-            false
-        }
-    }
 
     override fun copyPlaybackDetails(store: DialbirdStore) {
         val st = store.uiState.value
@@ -937,23 +905,6 @@ class WindowsPlatformUiBridge(
             OssComponent("Java Native Access (JNA & jna-platform)", OssLicense.APACHE_2),
             OssComponent("OpenJDK Runtime (GPL-2.0 with Classpath Exception)", OssLicense.GPL_2_CPE),
         )
-
-        internal fun parseSafeExternalUri(url: String): URI? {
-            val trimmed = url.trim()
-            if (trimmed.isEmpty()) return null
-            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
-            val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
-            if ((scheme != "http" && scheme != "https") || uri.isOpaque || uri.host.isNullOrBlank()) {
-                return null
-            }
-            trimmed.toHttpUrlOrNull() ?: return null
-            return uri
-        }
-
-        internal fun validateAndOpenExternalUrl(url: String, launcher: (URI) -> Boolean): Boolean {
-            val uri = parseSafeExternalUri(url) ?: return false
-            return runCatching { launcher(uri) }.getOrDefault(false)
-        }
 
         /** Classpath prefix for assets shared with Android (copied from android/app/src/main/assets at build time). */
         internal const val SHARED_ASSET_PREFIX = "dialbird/"

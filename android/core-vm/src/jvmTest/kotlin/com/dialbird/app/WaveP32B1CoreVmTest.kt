@@ -193,27 +193,7 @@ class WaveP32B1CoreVmTest {
         dbProvider = { db },
         playbackEngine = engine,
         storePlatform = storePlatform,
-        tvHomeHook = tvHomeHook ?: object : TvHomeHook {
-            override val isSupported: Boolean = false
-            override fun invalidateCache() = Unit
-            override suspend fun syncHomeChannel(
-                favoriteChannels: List<ChannelEntity>,
-                liveGames: List<GameEventItem>,
-                allEnabledChannels: List<ChannelEntity>,
-                channelPrefs: Map<String, ChannelPrefEntity>,
-            ) = Unit
-            override suspend fun publishWatchNext(
-                progressItems: List<PlaybackProgressEntity>,
-                recordings: List<Recording>,
-                allEnabledChannels: List<ChannelEntity>,
-                liveReplayIds: Set<String>,
-                channelPrefs: Map<String, ChannelPrefEntity>,
-                channelsByIdOverride: Map<String, ChannelEntity>?,
-                channelsByFeedKey: Map<String, List<ChannelEntity>>?,
-                channelsByNormTitle: Map<String, List<ChannelEntity>>?,
-                canPublishDownload: (com.dialbird.app.data.db.VodDownloadEntity) -> Boolean,
-            ) = Unit
-        },
+        tvHomeHook = tvHomeHook ?: TvHomeHook.NoOp,
         sourceSyncPlatform = sourceSyncPlatform,
         ioDispatcher = Dispatchers.IO,
         defaultDispatcher = Dispatchers.Default,

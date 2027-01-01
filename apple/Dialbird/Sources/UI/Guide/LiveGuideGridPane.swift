@@ -103,7 +103,7 @@ extension LiveGuideView {
     func epgTimeGridPane(_ channels: [ChannelEntity], liveNowMatches: [LiveNowSearchHit], programMatches: [EpgSearchResult], state st: MainUiState, selectedId: String?) -> some View {
         let nowSec = guideNowSec
         let geometry = activeGridGeometry
-        let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
+        let tz = DialbirdTimeFormatter.resolvedTimeZone(for: st)
         let slotFloorSec = geometry.localSlotFloorSec(nowSec: nowSec, timeZone: tz)
         let request = replayReturn(st)
         let destination = request.map { replayDestination($0, state: st) }

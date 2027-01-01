@@ -35,10 +35,8 @@ import com.dialbird.app.shutdownForTest
 import com.dialbird.app.store.CatalogIndex
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.SmbDvrSecretStore
-import com.dialbird.app.vm.core.Strings
-import com.dialbird.app.vm.core.UiStateAccess
-import com.dialbird.app.vm.core.VmPluralKey
-import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.core.KeyTokenStrings
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vm.dvr.AutoDvrDelegate
 import com.dialbird.app.vm.dvr.DispatcharrDvrDelegate
 import com.dialbird.app.vm.dvr.DvrSharedContext
@@ -47,7 +45,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -79,12 +76,6 @@ import kotlin.test.assertTrue
  * - S06: Deleting a non-default profile clears lingering child tombstones while preserving `profileTombstones`.
  */
 class Wave2ADvrAndProfileRemediationTest {
-
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
 
     private class StubDvrHost : DvrHost {
         override fun openSettings() = Unit
@@ -135,11 +126,6 @@ class Wave2ADvrAndProfileRemediationTest {
         override fun clearSmbDvrConfig() {
             cfg = SmbDvrConfig()
         }
-    }
-
-    private object StubStrings : Strings {
-        override fun str(key: VmStringKey, vararg args: Any) = key.name
-        override fun quantity(key: VmPluralKey, count: Int, vararg args: Any) = "${key.name}#$count"
     }
 
     @Test
@@ -225,7 +211,7 @@ class Wave2ADvrAndProfileRemediationTest {
                     ),
                 )
             }
-            val ui = FakeUi(MainUiState(sources = listOf(src), allEnabledChannels = listOf(ch), visibleChannels = listOf(ch)))
+            val ui = TestUiStateAccess(MainUiState(sources = listOf(src), allEnabledChannels = listOf(ch), visibleChannels = listOf(ch)))
             fun buildDelegate() = DispatcharrDvrDelegate(
                 DvrSharedContext(
                     scope = parent,
@@ -236,7 +222,7 @@ class Wave2ADvrAndProfileRemediationTest {
                     dbProvider = { db },
                     configMutex = Mutex(),
                     toasts = ToastController(parent, mainImmediate = mainDisp),
-                    strings = StubStrings,
+                    strings = KeyTokenStrings,
                     ioDispatcher = Dispatchers.IO,
                     mainImmediate = mainDisp,
                     nowMs = { nowMs },
@@ -389,7 +375,7 @@ class Wave2ADvrAndProfileRemediationTest {
             )
 
             // Parental controls LOCKED and auto_dvr_rules EMPTY.
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     sources = listOf(src),
                     allEnabledChannels = listOf(ch),
@@ -407,7 +393,7 @@ class Wave2ADvrAndProfileRemediationTest {
                     dbProvider = { db },
                     configMutex = Mutex(),
                     toasts = ToastController(parent, mainImmediate = mainDisp),
-                    strings = StubStrings,
+                    strings = KeyTokenStrings,
                     ioDispatcher = Dispatchers.IO,
                     mainImmediate = mainDisp,
                     nowMs = { nowMs },
@@ -513,7 +499,7 @@ class Wave2ADvrAndProfileRemediationTest {
             )
 
             // 1. When source s1 has a T01-held guide feed, booking must NOT be retimed and explanation must report T01_GUIDE_HELD.
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     sources = listOf(src),
                     allEnabledChannels = listOf(ch),
@@ -534,7 +520,7 @@ class Wave2ADvrAndProfileRemediationTest {
                     dbProvider = { db },
                     configMutex = Mutex(),
                     toasts = ToastController(parent, mainImmediate = mainDisp),
-                    strings = StubStrings,
+                    strings = KeyTokenStrings,
                     ioDispatcher = Dispatchers.IO,
                     mainImmediate = mainDisp,
                     nowMs = { nowMs },
@@ -645,7 +631,7 @@ class Wave2ADvrAndProfileRemediationTest {
                 putString("user_sync_tombstones_v1", json.encodeToString(seededTombstones))
             }
 
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     activeProfile = defaultProfile,
                     profiles = listOf(defaultProfile, deletedProfile, keptProfile),

@@ -15,15 +15,12 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.io.FileInputStream
-import java.io.IOException
-import java.io.RandomAccessFile
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.UUID
-import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Production Android [LocalMediaPlatform] implementing strictly read-only access to both
@@ -385,13 +382,13 @@ class AndroidLocalMediaPlatform internal constructor(
         ) {
             val trimmed = platformAccessRef.trim()
             check(trimmed.isNotEmpty() && !hasControlChars(trimmed)) { "Invalid local folder" }
-            val step = batchSize.coerceIn(1, MAX_BATCH_SIZE)
+            val step = batchSize.coerceIn(1, LOCAL_MEDIA_MAX_BATCH_SIZE)
             if (trimmed.startsWith("content://", ignoreCase = true)) {
                 enumerateSafTreeBatches(trimmed, step, onBatch)
             } else {
                 val rootDir = checkNotNull(parseLocalFileRef(trimmed)) { "Invalid local folder" }
                 check(rootDir.isDirectory && rootDir.canRead()) { "Local media folder is unavailable" }
-                enumerateLocalDirectoryBatches(rootDir, step, onBatch)
+                walkLocalDirectoryBatches(rootDir = rootDir, batchSize = step, onBatch = onBatch)
             }
         }
 
@@ -415,8 +412,8 @@ class AndroidLocalMediaPlatform internal constructor(
             while (queue.isNotEmpty()) {
                 currentCoroutineContext().ensureActive()
                 val (parentId, parentRel, depth) = queue.removeFirst()
-                check(depth < MAX_WALK_DEPTH) { "Local library folder depth limit exceeded" }
-                when (val childrenRes = safBridge.listChildren(treeUriString, parentId, MAX_ENTRIES - seenEntries)) {
+                check(depth < LOCAL_MEDIA_MAX_WALK_DEPTH) { "Local library folder depth limit exceeded" }
+                when (val childrenRes = safBridge.listChildren(treeUriString, parentId, LOCAL_MEDIA_MAX_ENTRIES - seenEntries)) {
                     is SafChildrenResult.Failed -> {
                         if (depth == 0) error(childrenRes.reason)
                         batch.add(
@@ -433,7 +430,7 @@ class AndroidLocalMediaPlatform internal constructor(
                     is SafChildrenResult.Entries -> {
                         val sorted = childrenRes.children.sortedBy { it.displayName.lowercase(Locale.ROOT) }
                         for (child in sorted) {
-                            check(seenEntries < MAX_ENTRIES) { "Local library entry limit exceeded" }
+                            check(seenEntries < LOCAL_MEDIA_MAX_ENTRIES) { "Local library entry limit exceeded" }
                             currentCoroutineContext().ensureActive()
                             val safeName = sanitizeDisplayName(child.displayName)
                             if (safeName.isEmpty()) continue
@@ -469,101 +466,6 @@ class AndroidLocalMediaPlatform internal constructor(
                 if (batch.size >= batchSize) {
                     onBatch(batch.toList())
                     batch.clear()
-                }
-            }
-            if (batch.isNotEmpty()) {
-                currentCoroutineContext().ensureActive()
-                onBatch(batch.toList())
-            }
-        }
-
-        private suspend fun enumerateLocalDirectoryBatches(
-            rootDir: File,
-            batchSize: Int,
-            onBatch: suspend (List<LocalMediaFsEntry>) -> Unit,
-        ) {
-            val rootCanonical = runCatching { rootDir.canonicalFile }.getOrNull() ?: return
-            val rootPath = rootCanonical.toPath().normalize()
-            val queue = ArrayDeque<Pair<File, Int>>()
-            val visitedCanonicalDirs = HashSet<String>()
-            queue.add(rootCanonical to 0)
-            visitedCanonicalDirs.add(rootCanonical.path)
-            val batch = ArrayList<LocalMediaFsEntry>(batchSize)
-            var seenEntries = 0
-
-            while (queue.isNotEmpty()) {
-                currentCoroutineContext().ensureActive()
-                val (dir, depth) = queue.removeFirst()
-                check(depth < MAX_WALK_DEPTH) { "Local library folder depth limit exceeded" }
-                val children = try {
-                    readLocalDirectory(dir, MAX_ENTRIES - seenEntries)
-                } catch (err: CancellationException) {
-                    throw err
-                } catch (err: Exception) {
-                    if (depth == 0 || err is IllegalStateException) throw err
-                    val rel = relativizeSafe(rootPath, dir)
-                    batch.add(
-                        LocalMediaFsEntry(
-                            relativePath = rel,
-                            fileName = dir.name,
-                            isDirectory = true,
-                            accessible = false,
-                            inaccessibleReason = err.message ?: "Unreadable directory",
-                        ),
-                    )
-                    if (batch.size >= batchSize) {
-                        onBatch(batch.toList())
-                        batch.clear()
-                    }
-                    continue
-                }
-                for (child in children) {
-                    check(seenEntries < MAX_ENTRIES) { "Local library entry limit exceeded" }
-                    currentCoroutineContext().ensureActive()
-                    val childPath = child.toPath()
-                    if (Files.isSymbolicLink(childPath)) continue
-                    val childCanonical = runCatching { child.canonicalFile }.getOrNull() ?: continue
-                    val childNormPath = childCanonical.toPath().normalize()
-                    if (!childNormPath.startsWith(rootPath) || childNormPath == rootPath) continue
-                    val relPath = relativizeSafe(rootPath, childCanonical)
-                    if (relPath.isEmpty() || !LocalMediaFileUtils.isSafeRelativeMediaPath(relPath)) continue
-                    if (childCanonical.isDirectory) {
-                        if (!childCanonical.canRead()) {
-                            seenEntries++
-                            batch.add(
-                                LocalMediaFsEntry(
-                                    relativePath = relPath,
-                                    fileName = childCanonical.name,
-                                    isDirectory = true,
-                                    accessible = false,
-                                    inaccessibleReason = "Directory is not readable",
-                                ),
-                            )
-                        } else if (visitedCanonicalDirs.add(childCanonical.path)) {
-                            seenEntries++
-                            queue.add(childCanonical to (depth + 1))
-                        }
-                    } else if (childCanonical.isFile) {
-                        seenEntries++
-                        val readable = childCanonical.canRead()
-                        batch.add(
-                            LocalMediaFsEntry(
-                                providerFileId = "",
-                                relativePath = relPath,
-                                fileName = childCanonical.name,
-                                isDirectory = false,
-                                sizeBytes = if (readable) childCanonical.length().coerceAtLeast(0L) else 0L,
-                                modifiedEpochMs = if (readable) childCanonical.lastModified().coerceAtLeast(0L) else 0L,
-                                mimeType = LocalMediaFileUtils.guessMimeType(childCanonical.name),
-                                accessible = readable,
-                                inaccessibleReason = if (readable) "" else "File is not readable",
-                            ),
-                        )
-                    }
-                    if (batch.size >= batchSize) {
-                        onBatch(batch.toList())
-                        batch.clear()
-                    }
                 }
             }
             if (batch.isNotEmpty()) {
@@ -629,8 +531,8 @@ class AndroidLocalMediaPlatform internal constructor(
                     tailBytes = sample.tailBytes,
                 )
             }
-            val targetFile = resolveContainedLocalFile(trimmed, relativePath) ?: return ""
-            return computeLocalFileFingerprint(targetFile)
+            val targetFile = parseLocalFileRef(trimmed)?.let { resolveContainedFile(it, relativePath) } ?: return ""
+            return computeBoundedHeadTailFingerprint(targetFile)
         }
 
         override fun resolvePlayableUri(rootAccessRef: String, asset: LocalMediaAssetEntity): String? {
@@ -656,7 +558,7 @@ class AndroidLocalMediaPlatform internal constructor(
                 return targetUri
             }
 
-            val resolved = resolveContainedLocalFile(trimmed, asset.relativePath) ?: return null
+            val resolved = parseLocalFileRef(trimmed)?.let { resolveContainedFile(it, asset.relativePath) } ?: return null
             if (!resolved.isFile || !resolved.canRead()) return null
             return resolved.toURI().toString()
         }
@@ -664,9 +566,6 @@ class AndroidLocalMediaPlatform internal constructor(
 
     companion object {
         private const val PREF_ANDROID_DEVICE_ID = "local_media_android_device_id"
-        private const val MAX_BATCH_SIZE = 256
-        private const val MAX_WALK_DEPTH = 32
-        internal const val MAX_ENTRIES = 50_000
         private const val CONTENT_SCHEME_PREFIX = "content://"
         private val deviceIdLock = Any()
 
@@ -745,62 +644,12 @@ class AndroidLocalMediaPlatform internal constructor(
             return runCatching { candidate.canonicalFile }.getOrNull()
         }
 
-        internal fun resolveContainedLocalFile(rootRef: String, relativePath: String): File? {
-            if (hasControlChars(relativePath) || ':' in relativePath) return null
-            val rootFile = parseLocalFileRef(rootRef) ?: return null
-            val normRel = normalizeRelativePath(relativePath)
-            if (rootFile.isFile) {
-                // Single-file root: ONLY that exact file is accessible, never siblings.
-                if (normRel.isNotEmpty()) {
-                    if (!LocalMediaFileUtils.isSafeRelativeMediaPath(normRel)) return null
-                    if (normRel.contains('/') || normRel != rootFile.name) return null
-                }
-                return rootFile
-            }
-            if (!rootFile.isDirectory) return null
-            if (!LocalMediaFileUtils.isSafeRelativeMediaPath(normRel)) return null
-            val rootPath = rootFile.toPath().normalize()
-            val candidate = runCatching { File(rootFile, normRel).canonicalFile }.getOrNull() ?: return null
-            val candidatePath = candidate.toPath().normalize()
-            if (!candidatePath.startsWith(rootPath) || candidatePath == rootPath) return null
-            return candidate
-        }
-
-        internal fun computeLocalFileFingerprint(file: File): String {
-            if (!file.isFile || !file.canRead()) return ""
-            return runCatching {
-                RandomAccessFile(file, "r").use { raf ->
-                    LocalMediaFileUtils.computeBoundedHeadTailFingerprint(
-                        sizeBytes = raf.length(),
-                        readAt = { offset, dst ->
-                            raf.seek(offset)
-                            LocalMediaFileUtils.readFixedPrefixFully(
-                                readFn = { b, off, len -> raf.read(b, off, len) },
-                                buffer = dst,
-                                targetLength = dst.size,
-                            )
-                        },
-                    )
-                }
-            }.getOrDefault("")
-        }
-
         private fun resolveLocalFileVolumeId(file: File): String = runCatching {
             val store = Files.getFileStore(file.toPath())
             val type = store.type().orEmpty().trim().lowercase(Locale.ROOT)
             val name = store.name().orEmpty().trim()
             if (name.isNotEmpty() || type.isNotEmpty()) "android-fs:$type:$name" else "android-fs:local"
         }.getOrDefault("android-fs:local")
-
-        private fun relativizeSafe(rootPath: java.nio.file.Path, childCanonical: File): String = runCatching {
-            rootPath.relativize(childCanonical.toPath().normalize()).toString().replace('\\', '/')
-        }.getOrDefault("")
-
-        private fun normalizeRelativePath(raw: String): String {
-            val replaced = raw.trim().replace('\\', '/')
-            if (replaced.isEmpty()) return ""
-            return replaced.split('/').filter { it.isNotEmpty() && it != "." }.joinToString("/")
-        }
 
         private fun sanitizeDisplayName(raw: String): String =
             LocalMediaFileUtils.sanitizeDisplayName(raw)

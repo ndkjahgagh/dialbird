@@ -24,8 +24,6 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.db.ChannelEntity
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import java.util.Locale
 import kotlinx.coroutines.runBlocking
@@ -85,14 +83,9 @@ class HomeDirectionalLayoutTest {
                 var plays = 0
                 val watch = runBlocking { getString(Res.string.guide_watch_live) }
                 setContent {
-                    DialbirdAppTheme(locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides true,
-                            LocalDensity provides Density(1f, fontScale = fontScale),
-                        ) {
-                            Box(Modifier.fillMaxSize().padding(top = 72.dp, bottom = 24.dp)) {
-                                Feed(store, tv = true, hero = true) { plays++ }
-                            }
+                    DialbirdUiTestHost(isTv = true, extraLocals = listOf(LocalDensity provides Density(1f, fontScale = fontScale))) {
+                        Box(Modifier.fillMaxSize().padding(top = 72.dp, bottom = 24.dp)) {
+                            Feed(store, tv = true, hero = true) { plays++ }
                         }
                     }
                 }
@@ -148,10 +141,8 @@ class HomeDirectionalLayoutTest {
             var active by mutableStateOf(NavSection.TV_GUIDE)
             var openedMore = 0
             setContent {
-                DialbirdAppTheme(locale = locale) {
-                    CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = 2f)) {
-                        PhoneBottomNavBar(layout, modules, active, { active = it }, { openedMore++ })
-                    }
+                DialbirdUiTestHost(locale = locale, extraLocals = listOf(LocalDensity provides Density(1f, fontScale = 2f))) {
+                    PhoneBottomNavBar(layout, modules, active, { active = it }, { openedMore++ })
                 }
             }
             val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
@@ -206,18 +197,16 @@ class HomeDirectionalLayoutTest {
             var section by mutableStateOf(NavSection.HOME)
             val label = runBlocking { getString(Res.string.nav_recordings) }
             setContent {
-                DialbirdAppTheme(locale = locale) {
-                    CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = fontScale)) {
-                        Row(Modifier.fillMaxSize()) {
-                            DialbirdNavigationRail(
-                                sections = listOf(NavSection.HOME, NavSection.RECORDINGS),
-                                modules = EnabledAppModules(iptvLive = true, dvrRecordings = true),
-                                activeSection = section,
-                                onSelectSection = { section = it },
-                                modifier = Modifier.fillMaxHeight(),
-                                compact = compact,
-                            )
-                        }
+                DialbirdUiTestHost(locale = locale, extraLocals = listOf(LocalDensity provides Density(1f, fontScale = fontScale))) {
+                    Row(Modifier.fillMaxSize()) {
+                        DialbirdNavigationRail(
+                            sections = listOf(NavSection.HOME, NavSection.RECORDINGS),
+                            modules = EnabledAppModules(iptvLive = true, dvrRecordings = true),
+                            activeSection = section,
+                            onSelectSection = { section = it },
+                            modifier = Modifier.fillMaxHeight(),
+                            compact = compact,
+                        )
                     }
                 }
             }
@@ -252,24 +241,19 @@ class HomeDirectionalLayoutTest {
                     getString(DialbirdNavPolicy.navLabelRes(NavSection.ALL_CHANNELS, modules))
                 }
                 setContent {
-                    DialbirdAppTheme(locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalLayoutDirection provides direction,
-                            LocalIsTvDevice provides false,
-                        ) {
-                            focus = LocalFocusManager.current
-                            Row(Modifier.fillMaxSize()) {
-                                DialbirdNavigationRail(
-                                    sections = listOf(NavSection.HOME),
-                                    modules = modules,
-                                    activeSection = NavSection.HOME,
-                                    onSelectSection = { selected = it },
-                                    modifier = Modifier.fillMaxHeight(),
-                                    compact = true,
-                                )
-                                Box(Modifier.weight(1f)) {
-                                    Feed(store, tv = false, hero = false) { error("Unexpected playback") }
-                                }
+                    DialbirdUiTestHost(extraLocals = listOf(LocalLayoutDirection provides direction)) {
+                        focus = LocalFocusManager.current
+                        Row(Modifier.fillMaxSize()) {
+                            DialbirdNavigationRail(
+                                sections = listOf(NavSection.HOME),
+                                modules = modules,
+                                activeSection = NavSection.HOME,
+                                onSelectSection = { selected = it },
+                                modifier = Modifier.fillMaxHeight(),
+                                compact = true,
+                            )
+                            Box(Modifier.weight(1f)) {
+                                Feed(store, tv = false, hero = false) { error("Unexpected playback") }
                             }
                         }
                     }

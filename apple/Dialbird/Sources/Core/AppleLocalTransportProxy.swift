@@ -1462,11 +1462,6 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
     private static let maxPooledPinnedSessions = 16
     private static let pinnedSessionIdleTtlSeconds: TimeInterval = 60.0
     private static let maxConcurrentLeasesPerPinnedSession = 8
-    /// Matches both quoted (`URI="..."`) and unquoted (`URI=http://...`) attributes case-insensitively.
-    private static let hlsUriAttrRegex = try? NSRegularExpression(
-        pattern: #"(?i)\bURI\s*=\s*(?:"([^"]*)"|([^,\s]+))"#,
-        options: []
-    )
     private static let dashMpdRootRegex = try? NSRegularExpression(
         pattern: #"<(?:[A-Za-z_][\w.\-]*:)?MPD\b"#,
         options: [.caseInsensitive]
@@ -1707,89 +1702,18 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         return "http://127.0.0.1:\(boundPort)/\(proxySecret)/\(routeId)/d/\(encodedDir)/\(templateTail)"
     }
 
-    private static func isPerEntryHlsTag(_ upperTrimmed: String) -> Bool {
-        upperTrimmed.hasPrefix("#EXTINF:") ||
-            upperTrimmed.hasPrefix("#EXT-X-STREAM-INF:") ||
-            upperTrimmed.hasPrefix("#EXT-X-BYTERANGE:") ||
-            upperTrimmed.hasPrefix("#EXT-X-PROGRAM-DATE-TIME:") ||
-            upperTrimmed.hasPrefix("#EXT-X-BITRATE:") ||
-            upperTrimmed.hasPrefix("#EXT-X-GAP") ||
-            upperTrimmed.hasPrefix("#EXT-X-DISCONTINUITY")
-    }
-
     static func rewriteHlsPlaylist(
         _ playlistText: String,
         playlistUrl: URL,
         rewriteUri: (URL) -> URL?
     ) -> String {
-        let lineBreak = playlistText.contains("\r\n") ? "\r\n" : "\n"
-        let lines = playlistText.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-        var outLines: [String] = []
-        outLines.reserveCapacity(lines.count)
-        var pendingEntryTagIndices: [Int] = []
-
-        for rawLine in lines {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                outLines.append("")
-                continue
+        AppleHlsPrefix.rewritePlaylistLines(playlistText, stripBlockedEntries: true) { rawUri in
+            guard let resolved = resolveSafeManifestUrl(rawUri, relativeTo: playlistUrl),
+                  let proxied = rewriteUri(resolved) else {
+                return nil
             }
-            if trimmed.hasPrefix("#") {
-                if let regex = hlsUriAttrRegex {
-                    let nsLine = rawLine as NSString
-                    let matches = regex.matches(in: rawLine, options: [], range: NSRange(location: 0, length: nsLine.length))
-                    if !matches.isEmpty {
-                        var rewrittenLine = rawLine
-                        var blockedTag = false
-                        for match in matches.reversed() {
-                            guard match.numberOfRanges >= 3 else { continue }
-                            let quotedRange = match.range(at: 1)
-                            let unquotedRange = match.range(at: 2)
-                            let uriRange = quotedRange.location != NSNotFound ? quotedRange : unquotedRange
-                            guard uriRange.location != NSNotFound else { continue }
-                            let rawUri = nsLine.substring(with: uriRange).trimmingCharacters(in: .whitespacesAndNewlines)
-                            if let resolved = resolveSafeManifestUrl(rawUri, relativeTo: playlistUrl),
-                               let proxied = rewriteUri(resolved) {
-                                rewrittenLine = (rewrittenLine as NSString).replacingCharacters(
-                                    in: uriRange,
-                                    with: proxied.absoluteString
-                                )
-                            } else {
-                                blockedTag = true
-                                break
-                            }
-                        }
-                        if blockedTag {
-                            outLines.append("#EXT-X-COMMENT:blocked-unsafe-uri")
-                        } else {
-                            outLines.append(rewrittenLine)
-                        }
-                        continue
-                    }
-                }
-                let upper = trimmed.uppercased()
-                if isPerEntryHlsTag(upper) {
-                    pendingEntryTagIndices.append(outLines.count)
-                } else {
-                    pendingEntryTagIndices.removeAll(keepingCapacity: true)
-                }
-                outLines.append(rawLine)
-                continue
-            }
-
-            if let resolved = resolveSafeManifestUrl(trimmed, relativeTo: playlistUrl),
-               let proxied = rewriteUri(resolved) {
-                outLines.append(proxied.absoluteString)
-            } else {
-                // Strip orphaned per-entry tags (#EXTINF, #EXT-X-STREAM-INF, etc.) bound to the blocked URI.
-                for idx in pendingEntryTagIndices.reversed() where idx < outLines.count {
-                    outLines.remove(at: idx)
-                }
-                outLines.append("#EXT-X-COMMENT:blocked-unsafe-uri")
-            }
-            pendingEntryTagIndices.removeAll(keepingCapacity: true)
+            return proxied.absoluteString
         }
-        return outLines.joined(separator: lineBreak)
     }
 
     private static func resolveSafeManifestUrl(_ rawUri: String, relativeTo baseUrl: URL) -> URL? {

@@ -1118,26 +1118,6 @@ class DesktopTrayManager(
             else -> strings.dvrScheduledFmt(scheduledCount)
         }
 
-        fun copyTextToClipboard(
-            text: String,
-            sensitive: Boolean = false,
-            isHeadless: () -> Boolean = { GraphicsEnvironment.isHeadless() },
-            clipboardWriter: ((String) -> Unit)? = null,
-        ): Boolean {
-            if (text.isEmpty() || isHeadless()) return false
-            if (clipboardWriter != null) {
-                return runCatching {
-                    clipboardWriter(text)
-                    true
-                }.getOrDefault(false)
-            }
-            return DesktopSensitiveClipboard.copy(
-                text = text,
-                sensitive = sensitive,
-                isHeadless = isHeadless,
-            )
-        }
-
         fun copySensitiveTextToClipboard(
             text: String,
             ttlMs: Long = DesktopSensitiveClipboard.DEFAULT_SENSITIVE_TTL_MS,
@@ -1159,8 +1139,6 @@ class DesktopTrayManager(
         }
 
         fun loadTrayAwtImage(): Image = DesktopPlayIcon.image
-
-        fun createFallbackTrayIcon(): BufferedImage = DesktopPlayIcon.render(64)
     }
 }
 
@@ -1351,80 +1329,22 @@ internal data class DesktopTrayAndDialogStrings(
 }
 
 /**
- * Pure testable state machine + AWT helper for hiding the mouse cursor after ~3 seconds of
- * inactivity during fullscreen playback and restoring it immediately on mouse motion, key press,
- * or exiting fullscreen.
+ * AWT blank cursor helper for hiding the mouse cursor after [DEFAULT_IDLE_HIDE_DELAY_MS] of
+ * inactivity during fullscreen playback.
  */
-class IdleCursorController(
-    val idleTimeoutMs: Long = DEFAULT_IDLE_HIDE_DELAY_MS,
-    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
-) {
-    @Volatile
-    var lastActivityMs: Long = nowMs()
-        private set
+object IdleCursorController {
+    const val DEFAULT_IDLE_HIDE_DELAY_MS = 3_000L
 
-    @Volatile
-    var isFullscreen: Boolean = false
-        private set
-
-    @Volatile
-    var isPlaybackActive: Boolean = false
-        private set
-
-    @Volatile
-    var isCursorHidden: Boolean = false
-        private set
-
-    fun onUserActivity(timestampMs: Long = nowMs()): Boolean {
-        lastActivityMs = timestampMs
-        val wasHidden = isCursorHidden
-        isCursorHidden = false
-        return wasHidden
-    }
-
-    fun updatePlaybackContext(
-        fullscreen: Boolean,
-        playbackActive: Boolean,
-        timestampMs: Long = nowMs(),
-    ): Boolean {
-        val enteredFullscreen = fullscreen && !isFullscreen
-        isFullscreen = fullscreen
-        isPlaybackActive = playbackActive
-        if (!fullscreen || !playbackActive) {
-            isCursorHidden = false
-            return false
-        }
-        if (enteredFullscreen) {
-            lastActivityMs = timestampMs
-            isCursorHidden = false
-        }
-        return evaluate(timestampMs)
-    }
-
-    fun evaluate(timestampMs: Long = nowMs()): Boolean {
-        if (!isFullscreen || !isPlaybackActive) {
-            isCursorHidden = false
-            return false
-        }
-        val shouldHide = (timestampMs - lastActivityMs) >= idleTimeoutMs
-        isCursorHidden = shouldHide
-        return shouldHide
-    }
-
-    companion object {
-        const val DEFAULT_IDLE_HIDE_DELAY_MS = 3_000L
-
-        fun createTransparentBlankCursor(): Cursor? {
-            if (GraphicsEnvironment.isHeadless()) return null
-            return runCatching {
-                val blankImg = BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB)
-                Toolkit.getDefaultToolkit().createCustomCursor(
-                    blankImg,
-                    Point(0, 0),
-                    "dialbird-blank-cursor",
-                )
-            }.getOrNull()
-        }
+    fun createTransparentBlankCursor(): Cursor? {
+        if (GraphicsEnvironment.isHeadless()) return null
+        return runCatching {
+            val blankImg = BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB)
+            Toolkit.getDefaultToolkit().createCustomCursor(
+                blankImg,
+                Point(0, 0),
+                "dialbird-blank-cursor",
+            )
+        }.getOrNull()
     }
 }
 

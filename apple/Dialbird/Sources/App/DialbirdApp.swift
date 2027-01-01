@@ -2,27 +2,8 @@ import SwiftUI
 import UIKit
 import DialbirdCore
 
-/// Forwards system background URLSession completion events into `AppleVodDownloadManager` (`A-BUG-3`).
-@MainActor
-final class DialbirdAppDelegate: NSObject, UIApplicationDelegate {
-    #if !os(tvOS)
-    func application(
-        _ application: UIApplication,
-        handleEventsForBackgroundURLSession identifier: String,
-        completionHandler: @escaping () -> Void
-    ) {
-        let manager = AppModel.running?.vodDownloadManager ?? AppleVodDownloadManager.shared
-        manager.handleBackgroundSessionEvents(
-            identifier: identifier,
-            completionHandler: completionHandler
-        )
-    }
-    #endif
-}
-
 @main
 struct DialbirdApp: App {
-    @UIApplicationDelegateAdaptor(DialbirdAppDelegate.self) private var appDelegate
     @State private var model = AppModel()
     @Environment(\.scenePhase) private var scenePhase
 

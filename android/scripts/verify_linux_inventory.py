@@ -6,23 +6,14 @@ recipe, source archives, component configurations and library hashes stay fixed.
 Run with --portable to check the exact public baseline artifacts offline.
 """
 import argparse
-import hashlib
 import json
 from pathlib import Path
+import sys
 import tarfile
 import zipfile
 
-
-def digest(stream):
-    h = hashlib.sha256()
-    for part in iter(lambda: stream.read(1 << 20), b""):
-        h.update(part)
-    return h.hexdigest()
-
-
-def require(condition, reason):
-    if not condition:
-        raise ValueError(reason)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release_common import require, sha256_stream as digest  # noqa: E402
 
 
 def verify_sources(pin, source_zip):

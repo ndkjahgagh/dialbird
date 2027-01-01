@@ -5,7 +5,7 @@ import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.detectDesktopOs
-import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
+import com.dialbird.app.windows.desktop.player.MpvSlotSecurity
 import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import com.sun.jna.platform.win32.Advapi32Util
 import com.sun.jna.platform.win32.WinReg
@@ -70,7 +70,7 @@ object DesktopExternalPlayer {
      * engine's allow-list so the hand-off never forwards a transport the in-app player would refuse.
      */
     private val NATIVE_STREAM_SCHEMES: Set<String> =
-        LibMpvPlaybackEngine.ALLOWED_REMOTE_PLAYBACK_SCHEMES - setOf("http", "https", "smb", "plexsmb")
+        MpvSlotSecurity.ALLOWED_REMOTE_PLAYBACK_SCHEMES - setOf("http", "https", "smb", "plexsmb")
 
     /** Cleartext native transport schemes subject to strict-HTTPS credential checks (excludes rtsps/rtmps). */
     private val CLEARTEXT_NATIVE_SCHEMES: Set<String> = setOf("rtsp", "rtmp", "srt", "udp", "rtp")
@@ -228,7 +228,7 @@ object DesktopExternalPlayer {
      * Sender-side checks before an address leaves Dialbird (mirrors Android `ExternalPlayerLauncher.validateDestination`):
      * syntactically safe http(s) URL, credentials never over plain HTTP or cleartext native schemes (`rtsp`, `rtmp`,
      * `srt`, `udp`, `rtp`) when strict-HTTPS applies, and no link-local / metadata / embedded-IPv4 destinations.
-     * Native rtsp/rtmp/udp/rtp/srt URLs (D-08) also pass [LibMpvPlaybackEngine.isAllowedNativeNetworkTarget].
+     * Native rtsp/rtmp/udp/rtp/srt URLs (D-08) also pass [MpvSlotSecurity.isAllowedNativeNetworkTarget].
      * Returns null when the request may be handed off.
      */
     fun validateDestination(
@@ -254,7 +254,7 @@ object DesktopExternalPlayer {
             val dns = object : Dns {
                 override fun lookup(hostname: String): List<InetAddress> = dnsLookup(hostname).toList()
             }
-            return if (LibMpvPlaybackEngine.isAllowedNativeNetworkTarget(trimmed, request.allowPrivateLan, dns)) null else Block.BLOCKED_DESTINATION
+            return if (MpvSlotSecurity.isAllowedNativeNetworkTarget(trimmed, request.allowPrivateLan, dns)) null else Block.BLOCKED_DESTINATION
         }
         if (!StreamUrlResolver.isSafeHttpUrl(trimmed)) return Block.INVALID_STREAM
         val parsed = trimmed.toHttpUrlOrNull() ?: return Block.INVALID_STREAM

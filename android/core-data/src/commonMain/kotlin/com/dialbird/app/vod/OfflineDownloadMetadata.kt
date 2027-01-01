@@ -384,41 +384,6 @@ object OfflineSidecarCodec {
 
     fun missingMandatorySubtitles(sidecars: List<OfflineSubtitleSidecar>): List<OfflineSubtitleSidecar> =
         sidecars.filter { it.isMandatory && (it.isFailed || it.isUnavailableForDownload) }
-
-    /**
-     * Returns a user-visible warning when any mandatory (forced or explicitly selected) external
-     * subtitle failed to download or lacked a delivery URL, or `null` when all mandatory tracks are
-     * available/acquired. Optional default tracks never trigger this warning (P04).
-     */
-    fun missingMandatorySubtitleWarning(sidecars: List<OfflineSubtitleSidecar>): String? {
-        val missing = missingMandatorySubtitles(sidecars)
-        if (missing.isEmpty()) return null
-        val labels = missing.map { sub ->
-            val base = sub.displayTitle.ifBlank { sub.language.ifBlank { "Track ${sub.streamId}" } }
-            val qualifier = when {
-                sub.isForced && sub.isUserSelected -> "forced, selected"
-                sub.isForced -> "forced"
-                sub.isUserSelected -> "selected"
-                else -> "required"
-            }
-            val reasonNote = when (sub.unavailableReason.trim()) {
-                "missing_delivery_url" -> " — server provided no download URL"
-                "unsafe_or_cross_origin_delivery_url" -> " — server download URL blocked"
-                "unsupported_subtitle_codec" -> " — unsupported subtitle format"
-                "invalid_sidecar_url" -> " — invalid subtitle reference"
-                else -> ""
-            }
-            "$base ($qualifier)$reasonNote"
-        }
-        return if (labels.size == 1) {
-            "Required offline subtitle unavailable: ${labels.single()}"
-        } else {
-            "Required offline subtitles unavailable (${labels.size}): ${labels.joinToString(", ")}"
-        }
-    }
-
-    fun missingMandatorySubtitleWarning(rawJson: String?): String? =
-        missingMandatorySubtitleWarning(decode(rawJson))
 }
 
 object OfflineDownloadMetadataCodec {

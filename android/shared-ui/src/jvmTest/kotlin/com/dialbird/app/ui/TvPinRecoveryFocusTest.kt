@@ -1,11 +1,8 @@
 package com.dialbird.app.ui
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runDesktopComposeUiTest
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import java.util.Locale
 import kotlinx.coroutines.runBlocking
@@ -32,24 +29,20 @@ class TvPinRecoveryFocusTest {
             var remaining = 0
             var submits = 0
             setContent {
-                CompositionLocalProvider(LocalIsTvDevice provides true) {
-                    DialbirdAppTheme(locale = Locale.getDefault()) {
-                        ProvidePlatformBackHost {
-                            ProfilePinPromptDialog(
-                                title = "Profile",
-                                subtitle = "Test profile",
-                                maxDigits = 4,
-                                onSubmitPin = {
-                                    submits++
-                                    remaining = 2
-                                    false
-                                },
-                                onSuccess = { error("The synthetic rejection cannot unlock") },
-                                onDismiss = { error("The prompt must stay open") },
-                                lockoutSeconds = { remaining.takeIf { it > 0 } },
-                            )
-                        }
-                    }
+                DialbirdUiTestHost(isTv = true, locale = Locale.getDefault()) {
+                    ProfilePinPromptDialog(
+                        title = "Profile",
+                        subtitle = "Test profile",
+                        maxDigits = 4,
+                        onSubmitPin = {
+                            submits++
+                            remaining = 2
+                            false
+                        },
+                        onSuccess = { error("The synthetic rejection cannot unlock") },
+                        onDismiss = { error("The prompt must stay open") },
+                        lockoutSeconds = { remaining.takeIf { it > 0 } },
+                    )
                 }
             }
 

@@ -2,7 +2,6 @@ package com.dialbird.app
 
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.player.AndroidDualPlaybackEngine
-import com.dialbird.app.player.AndroidMpvPlaybackEngine
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.DrmPlaybackConfig
 import com.dialbird.app.player.DrmScheme
@@ -94,7 +93,7 @@ class V330AndroidFeaturesTest {
     @Test
     fun mpvOptionSanitizerStripsCrLfAndNulCharacters() {
         val dirty = "  Dialbird/3.4\r\n:http-referrer=https://evil.example.com\n\u0000  "
-        val clean = AndroidMpvPlaybackEngine.sanitizeMpvOptionValue(dirty)
+        val clean = MpvOptionsBuilder.sanitizeMpvOptionValue(dirty)
         assertFalse(clean.contains('\r'))
         assertFalse(clean.contains('\n'))
         assertFalse(clean.contains('\u0000'))

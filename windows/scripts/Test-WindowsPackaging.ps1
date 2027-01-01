@@ -4,6 +4,12 @@ $tokens = $null
 $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($builder, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw "$errors" }
+$builderText = [IO.File]::ReadAllText($builder)
+foreach ($retired in @("Test-ReleaseArchiveMedia", "Find-ForbiddenMarkersInFile", "Publish-VerifiedOutputs")) {
+    if ($builderText -match [regex]::Escape($retired)) {
+        throw "Retired duplicate helper '$retired' must not reappear in build-msix.ps1"
+    }
+}
 # Load only the two helper functions so no certificate store or signer is used.
 foreach ($name in @("Invoke-DialbirdSignTool", "Get-DialbirdSigningStore")) {
     $definition = $ast.Find({

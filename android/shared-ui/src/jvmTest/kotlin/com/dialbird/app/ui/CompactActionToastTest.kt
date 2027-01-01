@@ -1,6 +1,5 @@
 package com.dialbird.app.ui
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
@@ -10,8 +9,6 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.ToastAction
 import com.dialbird.app.ToastState
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import java.util.Locale
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,24 +32,20 @@ class CompactActionToastTest {
             val action = ToastAction(undo) { actions++ }
             val active = MutableStateFlow<ToastState?>(ToastState(message, action))
             setContent {
-                DialbirdAppTheme(locale = Locale.getDefault()) {
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides false,
-                        LocalDensity provides Density(1f, fontScale = 2f),
-                    ) {
-                        ProvidePlatformBackHost {
-                            DialbirdToastOverlay(
-                                toastStateFlow = active,
-                                isTvDevice = false,
-                                onVideo = false,
-                                showMiniCastBar = true,
-                                showPhoneBottomBarGlobal = true,
-                                onSetDismissPaused = {},
-                                onInvokeAction = action.onAction,
-                                onDismiss = { dismissals++ },
-                            )
-                        }
-                    }
+                DialbirdUiTestHost(
+                    locale = Locale.getDefault(),
+                    extraLocals = listOf(LocalDensity provides Density(1f, fontScale = 2f)),
+                ) {
+                    DialbirdToastOverlay(
+                        toastStateFlow = active,
+                        isTvDevice = false,
+                        onVideo = false,
+                        showMiniCastBar = true,
+                        showPhoneBottomBarGlobal = true,
+                        onSetDismissPaused = {},
+                        onInvokeAction = action.onAction,
+                        onDismiss = { dismissals++ },
+                    )
                 }
             }
             val text = onNodeWithText(message).performScrollTo().assertIsDisplayed()

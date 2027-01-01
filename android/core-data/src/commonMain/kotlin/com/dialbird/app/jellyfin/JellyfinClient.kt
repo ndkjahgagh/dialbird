@@ -42,7 +42,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -79,9 +78,6 @@ class JellyfinClient(
     fun clearCache() {
         synchronized(cacheLock) { itemCache.clear() }
     }
-
-    suspend fun probeServerAsync(rawServerUrl: String): JellyfinPublicSystemInfo =
-        probeServerCanonicalAsync(rawServerUrl).first
 
     suspend fun probeServerCanonicalAsync(rawServerUrl: String): Pair<JellyfinPublicSystemInfo, String> {
         val base = normalizeServerUrl(rawServerUrl)
@@ -217,63 +213,65 @@ class JellyfinClient(
         } catch (e: Exception) {
             Result.failure(e)
         }
+        suspend fun fetchScope(
+            parentId: String?,
+            tag: String,
+        ): Triple<Result<List<JellyfinItem>>, Result<List<JellyfinItem>>, Result<List<JellyfinItem>>> {
+            val parentParam = parentId?.let { "ParentId=${urlEncodeFormUtf8(it)}&" }.orEmpty()
+            fun List<JellyfinItem>.tagView(): List<JellyfinItem> =
+                if (tag.isNotEmpty()) map { it.copy(libraryViewName = tag) } else this
+            return coroutineScope {
+                val resumeDeferred = async {
+                    runIsolatedHomeRow {
+                        permits.withPermit {
+                            executeJsonAsync(
+                                "GET",
+                                "$base/Users/$pathUid/Items/Resume?${parentParam}Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio,ChildCount,ProviderIds&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                base,
+                                config.accessToken,
+                                config.deviceId,
+                                deviceName,
+                            )
+                        }.let { page -> parseHomeRows(page).tagView() }
+                    }
+                }
+                val nextUpDeferred = async {
+                    runIsolatedHomeRow {
+                        permits.withPermit {
+                            executeJsonAsync(
+                                "GET",
+                                "$base/Shows/NextUp?UserId=$queryUid&${parentParam}Limit=20&Fields=Overview,Genres,DateCreated,ChildCount,ProviderIds&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                base,
+                                config.accessToken,
+                                config.deviceId,
+                                deviceName,
+                            )
+                        }.let { page -> parseHomeRows(page).tagView() }
+                    }
+                }
+                val latestDeferred = async {
+                    runIsolatedHomeRow {
+                        permits.withPermit {
+                            executeJsonAsync(
+                                "GET",
+                                "$base/Users/$pathUid/Items/Latest?${parentParam}Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated,ChildCount,ProviderIds&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                base,
+                                config.accessToken,
+                                config.deviceId,
+                                deviceName,
+                            )
+                        }.let { page -> parseHomeRows(page, allowArray = true).tagView() }
+                    }
+                }
+                Triple(resumeDeferred.await(), nextUpDeferred.await(), latestDeferred.await())
+            }
+        }
         val usePerViewScopedQueries = views.size < allViews.size || (tagMultiViewHomeItems && views.size > 1)
         val (resume, nextUp, latest) = if (usePerViewScopedQueries) {
             val scopedViews = views.take(MAX_SCOPED_HOME_VIEWS)
             coroutineScope {
                 val perView = scopedViews.map { view ->
-                    async {
-                        val encParent = urlEncodeFormUtf8(view.id)
-                        val viewResume = async {
-                            runIsolatedHomeRow {
-                                permits.withPermit {
-                                    executeJsonAsync(
-                                        "GET",
-                                        "$base/Users/$pathUid/Items/Resume?ParentId=$encParent&Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio,ChildCount,ProviderIds&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
-                                        base,
-                                        config.accessToken,
-                                        config.deviceId,
-                                        deviceName,
-                                    )
-                                }.let { page ->
-                                    parseHomeRows(page).map { it.copy(libraryViewName = view.name) }
-                                }
-                            }
-                        }
-                        val viewNextUp = async {
-                            runIsolatedHomeRow {
-                                permits.withPermit {
-                                    executeJsonAsync(
-                                        "GET",
-                                        "$base/Shows/NextUp?UserId=$queryUid&ParentId=$encParent&Limit=20&Fields=Overview,Genres,DateCreated,ChildCount,ProviderIds&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
-                                        base,
-                                        config.accessToken,
-                                        config.deviceId,
-                                        deviceName,
-                                    )
-                                }.let { page ->
-                                    parseHomeRows(page).map { it.copy(libraryViewName = view.name) }
-                                }
-                            }
-                        }
-                        val viewLatest = async {
-                            runIsolatedHomeRow {
-                                permits.withPermit {
-                                    executeJsonAsync(
-                                        "GET",
-                                        "$base/Users/$pathUid/Items/Latest?ParentId=$encParent&Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated,ChildCount,ProviderIds&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
-                                        base,
-                                        config.accessToken,
-                                        config.deviceId,
-                                        deviceName,
-                                    )
-                                }.let { page ->
-                                    parseHomeRows(page, allowArray = true).map { it.copy(libraryViewName = view.name) }
-                                }
-                            }
-                        }
-                        Triple(viewResume.await(), viewNextUp.await(), viewLatest.await())
-                    }
+                    async { fetchScope(parentId = view.id, tag = view.name) }
                 }.awaitAll()
                 val allResults = perView.flatMap { listOf(it.first, it.second, it.third) }
                 if (allResults.isNotEmpty() && allResults.none { it.isSuccess }) {
@@ -298,68 +296,16 @@ class JellyfinClient(
             // Single-view server: every Home item belongs to that sole view.
             // Unfiltered multi-view server without per-view queries: NEVER fake-tag with views.first().name.
             val homeScopeTag = if (views.size == 1 && allViews.size == 1) views[0].name else ""
-            coroutineScope {
-                val resumeDeferred = async {
-                    runIsolatedHomeRow {
-                        permits.withPermit {
-                            executeJsonAsync(
-                                "GET",
-                                "$base/Users/$pathUid/Items/Resume?Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio,ChildCount,ProviderIds&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
-                                base,
-                                config.accessToken,
-                                config.deviceId,
-                                deviceName,
-                            )
-                        }.let { page ->
-                            parseHomeRows(page).map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
-                        }
-                    }
-                }
-                val nextUpDeferred = async {
-                    runIsolatedHomeRow {
-                        permits.withPermit {
-                            executeJsonAsync(
-                                "GET",
-                                "$base/Shows/NextUp?UserId=$queryUid&Limit=20&Fields=Overview,Genres,DateCreated,ChildCount,ProviderIds&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
-                                base,
-                                config.accessToken,
-                                config.deviceId,
-                                deviceName,
-                            )
-                        }.let { page ->
-                            parseHomeRows(page).map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
-                        }
-                    }
-                }
-                val latestDeferred = async {
-                    runIsolatedHomeRow {
-                        permits.withPermit {
-                            executeJsonAsync(
-                                "GET",
-                                "$base/Users/$pathUid/Items/Latest?Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated,ChildCount,ProviderIds&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
-                                base,
-                                config.accessToken,
-                                config.deviceId,
-                                deviceName,
-                            )
-                        }.let { page ->
-                            parseHomeRows(page, allowArray = true).map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
-                        }
-                    }
-                }
-                val resumeRes = resumeDeferred.await()
-                val nextUpRes = nextUpDeferred.await()
-                val latestRes = latestDeferred.await()
-                val allResults = listOf(resumeRes, nextUpRes, latestRes)
-                if (allResults.none { it.isSuccess }) {
-                    throw allResults.firstNotNullOf { it.exceptionOrNull() }
-                }
-                Triple(
-                    resumeRes.getOrDefault(emptyList()),
-                    nextUpRes.getOrDefault(emptyList()),
-                    latestRes.getOrDefault(emptyList()),
-                )
+            val (resumeRes, nextUpRes, latestRes) = fetchScope(parentId = null, tag = homeScopeTag)
+            val allResults = listOf(resumeRes, nextUpRes, latestRes)
+            if (allResults.none { it.isSuccess }) {
+                throw allResults.firstNotNullOf { it.exceptionOrNull() }
             }
+            Triple(
+                resumeRes.getOrDefault(emptyList()),
+                nextUpRes.getOrDefault(emptyList()),
+                latestRes.getOrDefault(emptyList()),
+            )
         }
         cacheItems(config, resume)
         cacheItems(config, nextUp)
@@ -1529,14 +1475,6 @@ class JellyfinClient(
             rawOriginal = rawOriginal,
         )
 
-        fun buildBackdropImageUrl(serverUrl: String, itemId: String, tag: String, maxWidth: Int = 1280): String {
-            if (serverUrl.isBlank() || itemId.isBlank() || tag.isBlank()) return ""
-            val cleanBase = serverUrl.trim().trimEnd('/')
-            val encId = urlEncodePathSegmentUtf8(itemId)
-            val encTag = urlEncodeFormUtf8(tag)
-            return "$cleanBase/Items/$encId/Images/Backdrop/0?tag=$encTag&maxWidth=${maxWidth.coerceIn(360, 1920)}&quality=80&format=jpg"
-        }
-
         fun buildPlaybackInfoPayload(
             userId: String,
             maxStreamingBitrateBps: Int,
@@ -1955,7 +1893,7 @@ class JellyfinClient(
                 ?: throw MalformedHomeResponseException("Jellyfin returned an incomplete library")
         }
 
-        private fun parseHomeRows(raw: String, allowArray: Boolean = false): List<JellyfinItem> =
+        internal fun parseHomeRows(raw: String, allowArray: Boolean = false): List<JellyfinItem> =
             homeArray(raw, allowArray).map { row ->
                 (row as? JsonObject)?.let(::parseItemObject) ?: throw MalformedHomeResponseException("Invalid Jellyfin item")
             }
@@ -2028,15 +1966,6 @@ class JellyfinClient(
                 isPreviouslyShown = row.bool("IsRepeat") == true,
                 isPremiere = row.bool("IsPremiere") == true,
             )
-        }
-
-        fun parseItemsArrayOrEnvelope(rawJson: String): List<JellyfinItem> {
-            val elem = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() ?: return emptyList()
-            return when (elem) {
-                is JsonArray -> parseItemArray(elem)
-                is JsonObject -> parseItemArray(elem["Items"] as? JsonArray)
-                else -> emptyList()
-            }
         }
 
         fun parseMediaSegmentsResponse(rawJson: String): List<JellyfinMediaSegment> {

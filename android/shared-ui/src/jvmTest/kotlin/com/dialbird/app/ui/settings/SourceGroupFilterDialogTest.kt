@@ -1,6 +1,5 @@
 package com.dialbird.app.ui.settings
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ComposeUiTest
@@ -32,12 +31,7 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.ingest.SourceGroupSummary
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformUiBridge
-import com.dialbird.app.ui.ProvidePlatformBackHost
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
@@ -47,6 +41,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Locale
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class)
 class SourceGroupFilterDialogTest {
@@ -80,19 +75,15 @@ class SourceGroupFilterDialogTest {
             val store = InMemorySecretStore()
             val saved = mutableListOf<String>()
             setContent {
-                CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides object : PlatformUiBridge {}) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
-                        ProvidePlatformBackHost {
-                            SourceEditorDialog(
-                                target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
-                                secretStore = store,
-                                onDismiss = {},
-                                onSave = { _, secrets, _, done -> saved.add(secrets.playlistUrl); done(true) },
-                                onCatchupOffsetSaved = { _, _ -> },
-                                onLoadDraftGroups = { _, _ -> emptyList() },
-                            )
-                        }
-                    }
+                DialbirdUiTestHost(locale = Locale.getDefault()) {
+                    SourceEditorDialog(
+                        target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
+                        secretStore = store,
+                        onDismiss = {},
+                        onSave = { _, secrets, _, done -> saved.add(secrets.playlistUrl); done(true) },
+                        onCatchupOffsetSaved = { _, _ -> },
+                        onLoadDraftGroups = { _, _ -> emptyList() },
+                    )
                 }
             }
             val save = onNodeWithText(label(Res.string.source_save_and_sync))
@@ -122,19 +113,15 @@ class SourceGroupFilterDialogTest {
             var attempts = 0
             var dismissed = false
             setContent {
-                CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides object : PlatformUiBridge {}) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
-                        ProvidePlatformBackHost {
-                            SourceEditorDialog(
-                                target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
-                                secretStore = store,
-                                onDismiss = { dismissed = true },
-                                onSave = { _, _, _, done -> done(++attempts > 1) },
-                                onCatchupOffsetSaved = { _, _ -> },
-                                onLoadDraftGroups = { _, _ -> emptyList() },
-                            )
-                        }
-                    }
+                DialbirdUiTestHost(locale = Locale.getDefault()) {
+                    SourceEditorDialog(
+                        target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
+                        secretStore = store,
+                        onDismiss = { dismissed = true },
+                        onSave = { _, _, _, done -> done(++attempts > 1) },
+                        onCatchupOffsetSaved = { _, _ -> },
+                        onLoadDraftGroups = { _, _ -> emptyList() },
+                    )
                 }
             }
             val save = onNodeWithText(label(Res.string.source_save_and_sync))
@@ -161,19 +148,15 @@ class SourceGroupFilterDialogTest {
         val saved = mutableListOf<Int>()
         var catchup: Int? = null
         setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides object : PlatformUiBridge {}) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
-                    ProvidePlatformBackHost {
-                        SourceEditorDialog(
-                            target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
-                            secretStore = store,
-                            onDismiss = {},
-                            onSave = { source, _, _, done -> saved.add(source.epgOffsetMinutes); done(true) },
-                            onCatchupOffsetSaved = { _, minutes -> catchup = minutes },
-                            onLoadDraftGroups = { _, _ -> emptyList() },
-                        )
-                    }
-                }
+            DialbirdUiTestHost(locale = Locale.getDefault()) {
+                SourceEditorDialog(
+                    target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
+                    secretStore = store,
+                    onDismiss = {},
+                    onSave = { source, _, _, done -> saved.add(source.epgOffsetMinutes); done(true) },
+                    onCatchupOffsetSaved = { _, minutes -> catchup = minutes },
+                    onLoadDraftGroups = { _, _ -> emptyList() },
+                )
             }
         }
         onNode(hasSetTextAction() and hasText(label(Res.string.source_field_playlist_url)))
@@ -218,19 +201,15 @@ class SourceGroupFilterDialogTest {
         }
         val store = InMemorySecretStore()
         setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides bridge) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
-                    ProvidePlatformBackHost {
-                        SourceEditorDialog(
-                            target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
-                            secretStore = store,
-                            onDismiss = {},
-                            onSave = { _, _, _, _ -> error("Unexpected save") },
-                            onCatchupOffsetSaved = { _, _ -> },
-                            onLoadDraftGroups = { _, _ -> emptyList() },
-                        )
-                    }
-                }
+            DialbirdUiTestHost(locale = Locale.getDefault(), platformUi = bridge) {
+                SourceEditorDialog(
+                    target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
+                    secretStore = store,
+                    onDismiss = {},
+                    onSave = { _, _, _, _ -> error("Unexpected save") },
+                    onCatchupOffsetSaved = { _, _ -> },
+                    onLoadDraftGroups = { _, _ -> emptyList() },
+                )
             }
         }
         val field = onNode(hasSetTextAction() and hasText(label(Res.string.source_field_playlist_url)))
@@ -278,26 +257,22 @@ class SourceGroupFilterDialogTest {
         val attempts = mutableListOf<Pair<String, String>>()
         val saved = mutableListOf<PlaylistSourceEntity>()
         setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides bridge) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
-                    ProvidePlatformBackHost {
-                        SourceEditorDialog(
-                            target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
-                            secretStore = store,
-                            onDismiss = {},
-                            onSave = { source, _, _, done -> saved.add(source); done(true) },
-                            onCatchupOffsetSaved = { _, _ -> },
-                            onLoadDraftGroups = { source, secrets ->
-                                attempts.add(source.id to secrets.playlistUrl)
-                                when (attempts.size) {
-                                    1 -> error("offline")
-                                    2 -> emptyList()
-                                    else -> listOf(SourceGroupSummary("Local", -1), SourceGroupSummary("News", 8))
-                                }
-                            },
-                        )
-                    }
-                }
+            DialbirdUiTestHost(locale = Locale.getDefault(), platformUi = bridge) {
+                SourceEditorDialog(
+                    target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
+                    secretStore = store,
+                    onDismiss = {},
+                    onSave = { source, _, _, done -> saved.add(source); done(true) },
+                    onCatchupOffsetSaved = { _, _ -> },
+                    onLoadDraftGroups = { source, secrets ->
+                        attempts.add(source.id to secrets.playlistUrl)
+                        when (attempts.size) {
+                            1 -> error("offline")
+                            2 -> emptyList()
+                            else -> listOf(SourceGroupSummary("Local", -1), SourceGroupSummary("News", 8))
+                        }
+                    },
+                )
             }
         }
 
@@ -338,19 +313,15 @@ class SourceGroupFilterDialogTest {
         )
         val saved = mutableListOf<SourceSecrets>()
         setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides object : PlatformUiBridge {}) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
-                    ProvidePlatformBackHost {
-                        SourceEditorDialog(
-                            target = SourceEditorTarget(source, SourceType.STALKER),
-                            secretStore = InMemorySecretStore().apply { setSecrets(source.id, stored) },
-                            onDismiss = { check(saved.isNotEmpty()) { "Changes dropped without asking" } },
-                            onSave = { _, secrets, _, done -> saved.add(secrets); done(true) },
-                            onCatchupOffsetSaved = { _, _ -> },
-                            onLoadDraftGroups = { _, _ -> emptyList() },
-                        )
-                    }
-                }
+            DialbirdUiTestHost(locale = Locale.getDefault()) {
+                SourceEditorDialog(
+                    target = SourceEditorTarget(source, SourceType.STALKER),
+                    secretStore = InMemorySecretStore().apply { setSecrets(source.id, stored) },
+                    onDismiss = { check(saved.isNotEmpty()) { "Changes dropped without asking" } },
+                    onSave = { _, secrets, _, done -> saved.add(secrets); done(true) },
+                    onCatchupOffsetSaved = { _, _ -> },
+                    onLoadDraftGroups = { _, _ -> emptyList() },
+                )
             }
         }
         fun replace(old: String, new: String) =
@@ -378,19 +349,15 @@ class SourceGroupFilterDialogTest {
         )
         val saved = mutableListOf<PlaylistSourceEntity>()
         setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides object : PlatformUiBridge {}) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
-                    ProvidePlatformBackHost {
-                        SourceEditorDialog(
-                            target = SourceEditorTarget(source, SourceType.JELLYFIN_LIVE),
-                            secretStore = InMemorySecretStore(),
-                            onDismiss = {},
-                            onSave = { edited, _, _, done -> saved.add(edited); done(true) },
-                            onCatchupOffsetSaved = { _, _ -> },
-                            onLoadDraftGroups = { _, _ -> emptyList() },
-                        )
-                    }
-                }
+            DialbirdUiTestHost(locale = Locale.getDefault()) {
+                SourceEditorDialog(
+                    target = SourceEditorTarget(source, SourceType.JELLYFIN_LIVE),
+                    secretStore = InMemorySecretStore(),
+                    onDismiss = {},
+                    onSave = { edited, _, _, done -> saved.add(edited); done(true) },
+                    onCatchupOffsetSaved = { _, _ -> },
+                    onLoadDraftGroups = { _, _ -> emptyList() },
+                )
             }
         }
         // Existing sources load their secrets on Dispatchers.IO before the editor is composed.
@@ -415,17 +382,13 @@ class SourceGroupFilterDialogTest {
             includedGroupsJson = SourceGroupFilter.encodeAllowedGroups(listOf("Local")),
         )
         setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides object : PlatformUiBridge {}) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
-                    ProvidePlatformBackHost {
-                        SourceGroupFilterDialog(
-                            source = source,
-                            onLoadGroups = load,
-                            onSaveGroups = save,
-                            onDismiss = dismiss,
-                        )
-                    }
-                }
+            DialbirdUiTestHost(locale = Locale.getDefault()) {
+                SourceGroupFilterDialog(
+                    source = source,
+                    onLoadGroups = load,
+                    onSaveGroups = save,
+                    onDismiss = dismiss,
+                )
             }
         }
     }
@@ -503,19 +466,15 @@ class SourceGroupFilterDialogTest {
         }
         val store = InMemorySecretStore()
         setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides true, LocalDialbirdPlatformUi provides bridge) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
-                    ProvidePlatformBackHost {
-                        SourceEditorDialog(
-                            target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
-                            secretStore = store,
-                            onDismiss = { error("Editor dismissed") },
-                            onSave = { _, _, _, _ -> error("Draft saved") },
-                            onCatchupOffsetSaved = { _, _ -> },
-                            onLoadDraftGroups = { _, _ -> listOf(SourceGroupSummary("News", 1)) },
-                        )
-                    }
-                }
+            DialbirdUiTestHost(isTv = true, locale = Locale.getDefault(), platformUi = bridge) {
+                SourceEditorDialog(
+                    target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
+                    secretStore = store,
+                    onDismiss = { error("Editor dismissed") },
+                    onSave = { _, _, _, _ -> error("Draft saved") },
+                    onCatchupOffsetSaved = { _, _ -> },
+                    onLoadDraftGroups = { _, _ -> listOf(SourceGroupSummary("News", 1)) },
+                )
             }
         }
 

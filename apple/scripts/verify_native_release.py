@@ -1,7 +1,6 @@
 """Verify Apple release materials and inspect the exact IPAs supplied for upload."""
 
 import argparse
-import hashlib
 import json
 import mmap
 import os
@@ -10,9 +9,14 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from urllib.parse import urlsplit
 from zipfile import BadZipFile, ZipFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "android/scripts"))
+from release_common import require, sha256_stream as sha256, zip_members  # noqa: E402
+from release_media import LICENSE_FILES  # noqa: E402
 
 
 INVENTORY_NAME = "APPLE-NATIVE-INVENTORY.json"
@@ -50,37 +54,12 @@ SWIFT_LOC_KEY_RE = re.compile(
 )
 TOPSHELF_MAX_XCSTRINGS_BYTES = 65536
 SHARED_KOTLIN_MODULES = ("core-data", "core-model", "core-player-api", "core-vm")
-REQUIRED_APPLE_LICENSES = (
-    "Apache-2.0.txt",
-    "LGPL-2.1.txt",
-    "LGPL-3.0.txt",
-    "LGPL-3.0-GPL-reference.txt",
-    "OFL-IBM-Plex-Sans.txt",
-    "THIRD-PARTY-NOTICES.txt",
-)
+REQUIRED_APPLE_LICENSES = tuple(sorted(LICENSE_FILES))
 ATS_OVERRIDE_KEYS = {
     "NSAllowsArbitraryLoadsForMedia",
     "NSAllowsArbitraryLoadsInWebContent",
     "NSAllowsLocalNetworking",
 }
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
-def sha256(stream):
-    digest = hashlib.sha256()
-    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-        digest.update(chunk)
-    return digest.hexdigest()
-
-
-def zip_members(archive):
-    members = [item.filename for item in archive.infolist() if not item.is_dir()]
-    require(len(members) == len(set(members)), "ZIP contains duplicate file names")
-    return set(members)
 
 
 def verify_materials(path, inventory, revision, expected_sha, source_url):

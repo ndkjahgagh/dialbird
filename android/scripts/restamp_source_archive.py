@@ -1,12 +1,13 @@
 """Stream a reviewed desktop source companion, replacing only its small release metadata."""
 from contextlib import contextmanager
-import hashlib
 import json
 import re
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+from release_common import sha256_bytes
 
 
 @contextmanager
@@ -45,7 +46,7 @@ def restamp_sources(src, dst, version, platform, notices_path, validate=None):
                 if isinstance(item, dict):
                     name = item.get("path", default).replace("\\", "/")
                     if name in metadata:
-                        item["sha256"] = hashlib.sha256(metadata[name]).hexdigest()
+                        item["sha256"] = sha256_bytes(metadata[name])
             metadata["MANIFEST.json"] = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
             with ZipFile(staged, "w", compression=ZIP_DEFLATED) as target:
                 for name, original in entries.items():

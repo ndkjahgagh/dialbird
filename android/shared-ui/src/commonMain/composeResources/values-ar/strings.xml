@@ -411,7 +411,6 @@
     <string name="guide_ctx_per_channel_audio_sync_ms">مزامنة الصوت لهذه القناة (%1$d مللي ث)</string>
     <string name="guide_ctx_epg_offset_min">إزاحة توقيت EPG للقناة (%1$d دقيقة)</string>
     <string name="guide_ctx_epg_picker_active">منتقي قناة EPG (النشط: %1$s)</string>
-    <string name="guide_ctx_manual_tvgid_default">تجاوز يدوي لمعرّف EPG TVG-ID (افتراضي المزوّد: %1$s)</string>
     <string name="guide_ctx_search_epg_channels">البحث في قنوات EPG المفهرسة</string>
     <string name="guide_ctx_find_seed">بحث عن "%1$s"</string>
     <string name="guide_ctx_clear_search">مسح البحث</string>
@@ -1432,9 +1431,6 @@
 
     <!-- Dialbird 2.5.0 -->
     <string name="common_hide">إخفاء</string>
-    <string name="guide_ctx_backup_active">البث الاحتياطي: %1$s</string>
-    <string name="guide_ctx_backup_auto">البث الاحتياطي: تلقائي (القنوات المطابقة)</string>
-    <string name="guide_ctx_backup_choose">اختيار بث احتياطي</string>
     <string name="guide_ctx_backup_cleared">تمت إعادة تعيين البث الاحتياطي إلى الوضع التلقائي.</string>
     <string name="guide_ctx_backup_saved">تم تعيين البث الاحتياطي إلى %1$s.</string>
     <string name="guide_ctx_backup_search">ابحث باسم القناة أو المزوّد</string>

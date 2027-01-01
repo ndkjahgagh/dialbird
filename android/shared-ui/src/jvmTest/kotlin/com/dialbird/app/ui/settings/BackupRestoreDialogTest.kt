@@ -1,6 +1,5 @@
 package com.dialbird.app.ui.settings
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasSetTextAction
@@ -15,12 +14,7 @@ import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.ui.DocumentOpenOutcome
 import com.dialbird.app.ui.DocumentOpenResult
 import com.dialbird.app.ui.DocumentSaveOutcome
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformUiBridge
-import com.dialbird.app.ui.ProvidePlatformBackHost
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.compose.resources.getString
@@ -29,6 +23,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Locale
+import com.dialbird.app.ui.setDialbirdContent
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class)
 class BackupRestoreDialogTest {
@@ -54,25 +50,16 @@ class BackupRestoreDialogTest {
             val saveFileLbl = runBlocking { getString(Res.string.settings_backup_save_file) }
             val noDocSaverMsg = runBlocking { getString(Res.string.settings_backup_no_doc_saver) }
 
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            BackupRestoreDialog(
-                                onExportBackup = { _, _ -> sanitizedBackupJson },
-                                onImportBackup = { _, _ -> "ok" },
-                                onDismiss = {},
-                                rememberSaveLauncher = { onResult ->
-                                    { _, _ -> onResult(DocumentSaveOutcome.UNAVAILABLE) }
-                                },
-                                rememberOpenLauncher = { _, _ -> { _ -> } },
-                            )
-                        }
-                    }
-                }
+            setDialbirdContent {
+                BackupRestoreDialog(
+                    onExportBackup = { _, _ -> sanitizedBackupJson },
+                    onImportBackup = { _, _ -> "ok" },
+                    onDismiss = {},
+                    rememberSaveLauncher = { onResult ->
+                        { _, _ -> onResult(DocumentSaveOutcome.UNAVAILABLE) }
+                    },
+                    rememberOpenLauncher = { _, _ -> { _ -> } },
+                )
             }
             waitForIdle()
 
@@ -100,25 +87,16 @@ class BackupRestoreDialogTest {
             val readFailedMsg = runBlocking { getString(Res.string.settings_backup_read_failed) }
             var nextOpenResult = DocumentOpenResult(DocumentOpenOutcome.CANCELLED, null)
 
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            BackupRestoreDialog(
-                                onExportBackup = { _, _ -> sanitizedBackupJson },
-                                onImportBackup = { _, _ -> "ok" },
-                                onDismiss = {},
-                                rememberSaveLauncher = { _ -> { _, _ -> } },
-                                rememberOpenLauncher = { _, onResult ->
-                                    { _ -> onResult(nextOpenResult) }
-                                },
-                            )
-                        }
-                    }
-                }
+            setDialbirdContent {
+                BackupRestoreDialog(
+                    onExportBackup = { _, _ -> sanitizedBackupJson },
+                    onImportBackup = { _, _ -> "ok" },
+                    onDismiss = {},
+                    rememberSaveLauncher = { _ -> { _, _ -> } },
+                    rememberOpenLauncher = { _, onResult ->
+                        { _ -> onResult(nextOpenResult) }
+                    },
+                )
             }
             waitForIdle()
 
@@ -180,34 +158,27 @@ class BackupRestoreDialogTest {
             }
 
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides fakeBridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            BackupRestoreDialog(
-                                onExportBackup = { includeCreds, _ ->
-                                    if (includeCreds) encryptedJson else sanitizedBackupJson
-                                },
-                                onImportBackup = { json, pass ->
-                                    imports.add(json to pass)
-                                    if (imports.size > 1) throw com.dialbird.app.LocalizedBackupRestoreException("Invalid profile")
-                                    "restored"
-                                },
-                                onDismiss = {},
-                                rememberSaveLauncher = { onResult ->
-                                    { _, _ ->
-                                        saveInvocations++
-                                        onResult(DocumentSaveOutcome.SAVED)
-                                    }
-                                },
-                                rememberOpenLauncher = { _, onResult ->
-                                    { _ -> onResult(DocumentOpenResult(DocumentOpenOutcome.LOADED, sanitizedBackupJson)) }
-                                },
-                            )
-                        }
-                    }
+                DialbirdUiTestHost(platformUi = fakeBridge) {
+                    BackupRestoreDialog(
+                        onExportBackup = { includeCreds, _ ->
+                            if (includeCreds) encryptedJson else sanitizedBackupJson
+                        },
+                        onImportBackup = { json, pass ->
+                            imports.add(json to pass)
+                            if (imports.size > 1) throw com.dialbird.app.LocalizedBackupRestoreException("Invalid profile")
+                            "restored"
+                        },
+                        onDismiss = {},
+                        rememberSaveLauncher = { onResult ->
+                            { _, _ ->
+                                saveInvocations++
+                                onResult(DocumentSaveOutcome.SAVED)
+                            }
+                        },
+                        rememberOpenLauncher = { _, onResult ->
+                            { _ -> onResult(DocumentOpenResult(DocumentOpenOutcome.LOADED, sanitizedBackupJson)) }
+                        },
+                    )
                 }
             }
             waitForIdle()

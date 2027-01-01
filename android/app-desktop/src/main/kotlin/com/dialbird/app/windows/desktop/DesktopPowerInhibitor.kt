@@ -171,10 +171,6 @@ class DesktopPowerInhibitor(
         }
     }
 
-    fun acquire() = setPlaybackActive(true)
-
-    fun release() = setPlaybackActive(false)
-
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         val cleanupRan = AtomicBoolean(false)
@@ -236,14 +232,13 @@ class DesktopPowerInhibitor(
         override fun acquire(): Boolean = acquire(InhibitionLevel.DISPLAY_AND_SYSTEM)
 
         override fun acquire(level: InhibitionLevel): Boolean {
-            if (level == InhibitionLevel.NONE) {
-                release()
-                return false
-            }
             val flags = when (level) {
+                InhibitionLevel.NONE -> {
+                    release()
+                    return false
+                }
                 InhibitionLevel.DISPLAY_AND_SYSTEM -> ES_CONTINUOUS or ES_DISPLAY_REQUIRED or ES_SYSTEM_REQUIRED
                 InhibitionLevel.SYSTEM_ONLY -> ES_CONTINUOUS or ES_SYSTEM_REQUIRED
-                InhibitionLevel.NONE -> ES_CONTINUOUS
             }
             val ok = runCatching { invokeState(flags) != 0 }.getOrDefault(false)
             active = ok

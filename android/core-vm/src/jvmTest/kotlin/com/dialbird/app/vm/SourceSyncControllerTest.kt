@@ -28,12 +28,12 @@ import com.dialbird.app.sports.UserMarketPrefs
 import com.dialbird.app.vm.core.DispatcharrChangeChecker
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.SourceSyncPlatform
-import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.SyncPreferenceKeys
 import com.dialbird.app.vm.core.SyncPrefs
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -43,7 +43,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -77,12 +76,6 @@ class SourceSyncControllerTest {
 
     @Before fun setUp() { Dispatchers.setMain(dispatcher) }
     @After fun tearDown() { Dispatchers.resetMain() }
-
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
 
     private class FakeHost : SourceSyncHost {
         var foreground = true
@@ -150,14 +143,9 @@ class SourceSyncControllerTest {
         override fun putInt(key: String, value: Int) { values[key] = value }
     }
 
-    private object FakeStrings : Strings {
-        override fun str(key: VmStringKey, vararg args: Any) = if (args.isEmpty()) "${key.name}" else "${key.name}:${args.joinToString(",")}"
-        override fun quantity(key: VmPluralKey, count: Int, vararg args: Any) = "${key.name}#$count"
-    }
-
     private class Env(
         val c: SourceSyncController,
-        val ui: FakeUi,
+        val ui: TestUiStateAccess,
         val host: FakeHost,
         val platform: FakePlatform,
         val prefs: FakePrefs,
@@ -208,7 +196,7 @@ class SourceSyncControllerTest {
         provider: com.dialbird.app.data.config.SourceSecretProvider? = null,
     ): Env {
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
-        val ui = FakeUi(initial); val host = FakeHost(); val platform = FakePlatform(); val prefs = FakePrefs()
+        val ui = TestUiStateAccess(initial); val host = FakeHost(); val platform = FakePlatform(); val prefs = FakePrefs()
         val secrets = InMemorySecretStore()
         val toasts = ToastController(parent, mainImmediate = dispatcher)
         var repoCalls = 0
@@ -228,7 +216,7 @@ class SourceSyncControllerTest {
             },
             configMutex = Mutex(),
             toasts = toasts,
-            strings = FakeStrings,
+            strings = KeyTokenStrings,
             ioDispatcher = dispatcher,
             mainImmediate = dispatcher,
             nowMs = { 1_700_000_000_000L },
@@ -978,7 +966,7 @@ class SourceSyncControllerTest {
     private class ExtraGuideEnv(
         val c: SourceSyncController,
         val host: FakeHost,
-        val ui: FakeUi,
+        val ui: TestUiStateAccess,
         val requests: java.util.concurrent.CopyOnWriteArrayList<String>,
         val db: DialbirdDatabase,
         val secrets: InMemorySecretStore,
@@ -1041,7 +1029,7 @@ class SourceSyncControllerTest {
             val secrets = InMemorySecretStore().apply {
                 setSecrets("s1", SourceSecrets(playlistUrl = "https://list.example.com/list.m3u"))
             }
-            val ui = FakeUi(MainUiState(sources = db.playlistSourceDao().getAll()))
+            val ui = TestUiStateAccess(MainUiState(sources = db.playlistSourceDao().getAll()))
             val host = FakeHost()
             val c = SourceSyncController(
                 parent = parent,
@@ -1055,7 +1043,7 @@ class SourceSyncControllerTest {
                 syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets, httpClient = http) },
                 configMutex = Mutex(),
                 toasts = ToastController(parent, mainImmediate = mainDisp),
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,
             )
@@ -1296,7 +1284,7 @@ class SourceSyncControllerTest {
                 enabled = true,
             )
             db.playlistSourceDao().upsert(failingSource)
-            val ui = FakeUi(MainUiState(sources = listOf(failingSource)))
+            val ui = TestUiStateAccess(MainUiState(sources = listOf(failingSource)))
             val secrets = InMemorySecretStore()
             val toasts = ToastController(parent, mainImmediate = localDispatcher)
             val c = SourceSyncController(
@@ -1311,7 +1299,7 @@ class SourceSyncControllerTest {
                 syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets) },
                 configMutex = Mutex(),
                 toasts = toasts,
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = localDispatcher,
                 nowMs = { 1_700_000_000_000L },
@@ -1401,7 +1389,7 @@ class SourceSyncControllerTest {
             val host = FakeHost()
             val c = SourceSyncController(
                 parent = parent,
-                ui = FakeUi(MainUiState(sources = db.playlistSourceDao().getAll())),
+                ui = TestUiStateAccess(MainUiState(sources = db.playlistSourceDao().getAll())),
                 host = host,
                 playback = FakePlayback(),
                 platform = FakePlatform(),
@@ -1411,7 +1399,7 @@ class SourceSyncControllerTest {
                 syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets, httpClient = http) },
                 configMutex = Mutex(),
                 toasts = ToastController(parent, mainImmediate = mainDisp),
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,
             )
@@ -1489,7 +1477,7 @@ class SourceSyncControllerTest {
             }
             val c = SourceSyncController(
                 parent = parent,
-                ui = FakeUi(MainUiState(sources = db.playlistSourceDao().getAll())),
+                ui = TestUiStateAccess(MainUiState(sources = db.playlistSourceDao().getAll())),
                 host = FakeHost(),
                 playback = FakePlayback(),
                 platform = FakePlatform(),
@@ -1499,7 +1487,7 @@ class SourceSyncControllerTest {
                 syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets, httpClient = http) },
                 configMutex = Mutex(),
                 toasts = ToastController(parent, mainImmediate = mainDisp),
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,
             )
@@ -1576,7 +1564,7 @@ class SourceSyncControllerTest {
             }
             val c = SourceSyncController(
                 parent = parent,
-                ui = FakeUi(MainUiState(sources = db.playlistSourceDao().getAll())),
+                ui = TestUiStateAccess(MainUiState(sources = db.playlistSourceDao().getAll())),
                 host = FakeHost(),
                 playback = FakePlayback(),
                 platform = FakePlatform(),
@@ -1586,7 +1574,7 @@ class SourceSyncControllerTest {
                 syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets, httpClient = http) },
                 configMutex = Mutex(),
                 toasts = ToastController(parent, mainImmediate = mainDisp),
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,
             )
@@ -1661,7 +1649,7 @@ class SourceSyncControllerTest {
             val secrets = InMemorySecretStore()
             val c = SourceSyncController(
                 parent = parent,
-                ui = FakeUi(MainUiState(sources = db.playlistSourceDao().getAll())),
+                ui = TestUiStateAccess(MainUiState(sources = db.playlistSourceDao().getAll())),
                 host = FakeHost(),
                 playback = FakePlayback(),
                 platform = FakePlatform(),
@@ -1671,7 +1659,7 @@ class SourceSyncControllerTest {
                 syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets, httpClient = http) },
                 configMutex = Mutex(),
                 toasts = ToastController(parent, mainImmediate = mainDisp),
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,
             )

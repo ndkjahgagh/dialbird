@@ -1,6 +1,5 @@
 package com.dialbird.app.ui.vod
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -18,10 +17,6 @@ import com.dialbird.app.PlexUiState
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.plex.PlexHomeUser
-import com.dialbird.app.ui.ProvidePlatformBackHost
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
@@ -32,6 +27,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Locale
+import com.dialbird.app.ui.setDialbirdContent
 
 @OptIn(ExperimentalTestApi::class)
 class PlexLibraryProfileTest {
@@ -49,28 +45,22 @@ class PlexLibraryProfileTest {
         afterSelection: suspend (String, String?) -> Unit,
     ) {
         var state by mutableStateOf(MainUiState(plex = initial, isTvDevice = true))
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        PlexLibraryProfileAction(
-                            profiles = plexLibraryProfiles(state),
-                            popup = remember { PlexProfilePopup() },
-                            state = state,
-                            entryFocus = remember { FocusRequester() },
-                            onRefresh = {},
-                            onSwitch = { uuid, pin ->
-                                state = state.copy(plex = plex.copy(
-                                    activeHomeUserUuid = uuid,
-                                    sessionRevision = state.plex.sessionRevision + 1,
-                                ))
-                                afterSelection(uuid, pin)
-                                true
-                            },
-                        )
-                    }
-                }
-            }
+        setDialbirdContent(isTv = true) {
+            PlexLibraryProfileAction(
+                profiles = plexLibraryProfiles(state),
+                popup = remember { PlexProfilePopup() },
+                state = state,
+                entryFocus = remember { FocusRequester() },
+                onRefresh = {},
+                onSwitch = { uuid, pin ->
+                    state = state.copy(plex = plex.copy(
+                        activeHomeUserUuid = uuid,
+                        sessionRevision = state.plex.sessionRevision + 1,
+                    ))
+                    afterSelection(uuid, pin)
+                    true
+                },
+            )
         }
     }
 

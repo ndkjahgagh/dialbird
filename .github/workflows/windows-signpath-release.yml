@@ -40,7 +40,6 @@ jobs:
       run:
         shell: pwsh
     outputs:
-      version: ${{ steps.meta.outputs.version }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
       is_signing_run: ${{ steps.validate-ref.outputs.is_signing_run }}
       portable_zip_name: ${{ steps.meta.outputs.portable_zip_name }}
@@ -242,9 +241,7 @@ jobs:
       - name: Require native libmpv tests to execute
         working-directory: android
         run: |
-          python -B scripts/require_executed_tests.py app-desktop/build/test-results/test `
-            --require LibMpvPlaybackEngineIntegrationTest LibMpvLifecycleAndHttpStatusTest V340RemediationDesktopTest Wave6ADesktopEngineAndWasapiTest WindowsSavedRecordingPlayerTest `
-            --warn-skipped V343DesktopGlReadbackOrientationTest
+          python -B scripts/require_executed_tests.py app-desktop/build/test-results/test --preset windows-mpv
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build verified unsigned Windows Portable ZIP and MSIX
@@ -306,7 +303,6 @@ jobs:
           if-no-files-found: error
 
       - name: Upload verified Windows LGPL companion source archive artifact
-        id: upload-lgpl
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-lgpl-sources
@@ -346,7 +342,6 @@ jobs:
           path: lgpl-out
 
       - name: Submit Portable ZIP to SignPath Foundation
-        id: sign-portable
         uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -360,7 +355,6 @@ jobs:
           output-artifact-directory: signed-out/portable
 
       - name: Submit MSIX to SignPath Foundation
-        id: sign-msix
         uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -425,22 +419,18 @@ jobs:
 
           Assert-SignedArtifact -Path $signedMsix.FullName -Label "MSIX"
 
-          $verifyMsixDir = Join-Path $env:RUNNER_TEMP "verify-msix-sig"
-          if (Test-Path -LiteralPath $verifyMsixDir) { Remove-Item -LiteralPath $verifyMsixDir -Recurse -Force }
-          [System.IO.Compression.ZipFile]::ExtractToDirectory($signedMsix.FullName, $verifyMsixDir)
-          foreach ($exeName in @("DialbirdDesktop.exe", "dialbird-dvr-agent.exe")) {
-            $exe = Get-ChildItem -Path $verifyMsixDir -Recurse -Filter $exeName | Select-Object -First 1
-            if (-not $exe) { throw "Missing $exeName inside signed MSIX" }
-            Assert-SignedArtifact -Path $exe.FullName -Label "MSIX/$exeName"
-          }
-
-          $verifyPortableDir = Join-Path $env:RUNNER_TEMP "verify-portable-sig"
-          if (Test-Path -LiteralPath $verifyPortableDir) { Remove-Item -LiteralPath $verifyPortableDir -Recurse -Force }
-          [System.IO.Compression.ZipFile]::ExtractToDirectory($signedPortable.FullName, $verifyPortableDir)
-          foreach ($exeName in @("DialbirdDesktop.exe", "dialbird-dvr-agent.exe")) {
-            $exe = Get-ChildItem -Path $verifyPortableDir -Recurse -Filter $exeName | Select-Object -First 1
-            if (-not $exe) { throw "Missing $exeName inside signed Portable ZIP" }
-            Assert-SignedArtifact -Path $exe.FullName -Label "Portable/$exeName"
+          foreach ($pkg in @(
+            @{ Label = "MSIX"; Dir = "verify-msix-sig"; Path = $signedMsix.FullName },
+            @{ Label = "Portable"; Dir = "verify-portable-sig"; Path = $signedPortable.FullName }
+          )) {
+            $verifyDir = Join-Path $env:RUNNER_TEMP $pkg.Dir
+            if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force }
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($pkg.Path, $verifyDir)
+            foreach ($exeName in @("DialbirdDesktop.exe", "dialbird-dvr-agent.exe")) {
+              $exe = Get-ChildItem -Path $verifyDir -Recurse -Filter $exeName | Select-Object -First 1
+              if (-not $exe) { throw "Missing $exeName inside signed $($pkg.Label)" }
+              Assert-SignedArtifact -Path $exe.FullName -Label "$($pkg.Label)/$exeName"
+            }
           }
 
           $portableSha = (Get-FileHash -LiteralPath $signedPortable.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

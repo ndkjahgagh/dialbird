@@ -1,8 +1,8 @@
 package com.dialbird.app.data.config
 
-import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.withInMemoryDb
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -41,8 +41,7 @@ class SyncApplyBoundaryTest {
     fun moduleEditAfterExportSurvivesCheckpointRecovery() = checkModuleEdit(restart = true)
 
     private fun checkModuleEdit(restart: Boolean) = runBlocking {
-        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
-        try {
+        withInMemoryDb { db ->
             val prefs = InMemoryPreferencesStore()
             val interruptible = InterruptiblePrefs(prefs)
             val repo = UserSyncRepository(db, interruptible, InMemorySecretStore(), nowMs = { now + 100 })
@@ -79,15 +78,12 @@ class SyncApplyBoundaryTest {
             val nextExport = repo.exportLocalPayload("test-device", now + 600)
             assertEquals(edited, nextExport.enabledAppModules)
             assertEquals(now + 10, nextExport.enabledAppModulesUpdatedAtEpochMs)
-        } finally {
-            db.close()
         }
     }
 
     @Test
     fun unchangedLocalSettingsAcceptRemoteChangesOnRecovery() = runBlocking {
-        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
-        try {
+        withInMemoryDb { db ->
             val prefs = InMemoryPreferencesStore()
             val interruptible = InterruptiblePrefs(prefs)
             val repo = UserSyncRepository(db, interruptible, InMemorySecretStore(), nowMs = { now })
@@ -110,15 +106,12 @@ class SyncApplyBoundaryTest {
             assertEquals(incoming.enabledAppModulesUpdatedAtEpochMs, exported.enabledAppModulesUpdatedAtEpochMs)
             assertEquals(incoming.uxSettings, exported.uxSettings)
             assertFalse(recovered.recoverPendingApplyCheckpointIfNeeded())
-        } finally {
-            db.close()
         }
     }
 
     @Test
     fun firstLocalSettingsDuringUploadAndLaterModuleChangeSurviveRestart() = runBlocking {
-        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
-        try {
+        withInMemoryDb { db ->
             val prefs = InMemoryPreferencesStore()
             val interruptible = InterruptiblePrefs(prefs)
             val repo = UserSyncRepository(db, interruptible, InMemorySecretStore(), nowMs = { now })
@@ -149,15 +142,12 @@ class SyncApplyBoundaryTest {
             val nextMerge = UserSyncRepository.mergeSyncPayloads(exported, incoming)
             assertEquals(editedAgain, nextMerge.enabledAppModules)
             assertEquals(expectedUx, nextMerge.uxSettings)
-        } finally {
-            db.close()
         }
     }
 
     @Test
     fun skewedModuleEditDuringUploadAndUxEditAfterCrashWinNextMerge() = runBlocking {
-        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
-        try {
+        withInMemoryDb { db ->
             val prefs = InMemoryPreferencesStore()
             val interruptible = InterruptiblePrefs(prefs)
             val repo = UserSyncRepository(db, interruptible, InMemorySecretStore(), nowMs = { now })
@@ -185,15 +175,12 @@ class SyncApplyBoundaryTest {
             val nextMerge = UserSyncRepository.mergeSyncPayloads(exported, incoming)
             assertEquals(modules, nextMerge.enabledAppModules)
             assertEquals(ux.copy(updatedAtEpochMs = remoteRevision + 1), nextMerge.uxSettings)
-        } finally {
-            db.close()
         }
     }
 
     @Test
     fun profileRemovedDuringPostCommitFileCleanupCannotRegainPersonalization() = runBlocking {
-        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
-        try {
+        withInMemoryDb { db ->
             val prefs = InMemoryPreferencesStore()
             for (id in listOf("purged", "concurrent")) {
                 db.userProfileDao().upsert(UserProfileEntity(id = id, name = id, createdAtEpochMs = now - 5_000))
@@ -234,8 +221,6 @@ class SyncApplyBoundaryTest {
             assertTrue(UxPreferencesStore.readVodWatchlist(prefs, "concurrent", includeDeleted = true).isEmpty())
             assertTrue(UxPreferencesStore.readFollowedProgrammes(prefs, "concurrent", includeDeleted = true).isEmpty())
             assertTrue(repo.loadTombstones().followedDeletionPublishedAt.isEmpty())
-        } finally {
-            db.close()
         }
     }
 
@@ -246,8 +231,7 @@ class SyncApplyBoundaryTest {
     fun profileDeletionWithUnrelatedSettingsEditAlsoPreventsOrphans() = checkProfileDeletion(editUx = true)
 
     private fun checkProfileDeletion(editUx: Boolean) = runBlocking {
-        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
-        try {
+        withInMemoryDb { db ->
             val prefs = InMemoryPreferencesStore()
             val interruptible = InterruptiblePrefs(prefs)
             val repo = UserSyncRepository(db, interruptible, InMemorySecretStore(), nowMs = { now })
@@ -309,8 +293,6 @@ class SyncApplyBoundaryTest {
             val tombstones = recovered.loadTombstones()
             assertTrue(tombstones.watchlistDeletionPublishedAt.isEmpty())
             assertTrue(tombstones.followedDeletionPublishedAt.isEmpty())
-        } finally {
-            db.close()
         }
     }
 }

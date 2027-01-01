@@ -1,6 +1,5 @@
 package com.dialbird.app.vm
 
-import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.DiscoveredCloneTv
 import com.dialbird.app.data.config.LanOnboardingEndpoint
 import com.dialbird.app.data.config.QrMatrix
@@ -10,15 +9,11 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.vm.core.LanHost
 import com.dialbird.app.vm.core.LanOnboardingCallbacks
 import com.dialbird.app.vm.core.LanPlatform
-import com.dialbird.app.vm.core.Strings
-import com.dialbird.app.vm.core.UiStateAccess
-import com.dialbird.app.vm.core.VmPluralKey
-import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.core.KeyTokenStrings
+import com.dialbird.app.vm.core.TestUiStateAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.test.StandardTestDispatcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -26,12 +21,6 @@ import org.junit.Test
 
 /** D-09: a platform that does not bundle lan_editor.html must yield a null page (the server answers 404). */
 class V343LanEditorAssetTest {
-    private class Ui : UiStateAccess {
-        val flow = MutableStateFlow(MainUiState())
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
-
     private object NoHost : LanHost {
         override fun openSettings() = Unit
         override suspend fun persistSource(source: PlaylistSourceEntity, secrets: SourceSecrets) = Unit
@@ -63,18 +52,13 @@ class V343LanEditorAssetTest {
         }
     }
 
-    private object NoStrings : Strings {
-        override fun str(key: VmStringKey, vararg args: Any) = key.name
-        override fun quantity(key: VmPluralKey, count: Int, vararg args: Any) = key.name
-    }
-
     private fun editorHtmlFor(asset: String): String? {
         val dispatcher = StandardTestDispatcher()
         val parent = CoroutineScope(SupervisorJob() + dispatcher)
         try {
             val platform = AssetPlatform(asset)
             val c = LanOnboardingController(
-                parent, Ui(), NoHost, platform, ToastController(parent, mainImmediate = dispatcher), NoStrings,
+                parent, TestUiStateAccess(), NoHost, platform, ToastController(parent, mainImmediate = dispatcher), KeyTokenStrings,
                 editorHandlerFactory = { null },
                 ioDispatcher = dispatcher, mainImmediate = dispatcher,
             )

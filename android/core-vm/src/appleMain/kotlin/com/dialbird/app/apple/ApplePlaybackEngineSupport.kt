@@ -54,6 +54,7 @@ import com.dialbird.app.recording.SmbTestResult
 import com.dialbird.app.recording.SmbTextReadResult
 import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.recording.StreamConsumerKind
+import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.vm.core.HostConnectivityGate
 import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmAtomicLong
@@ -250,31 +251,14 @@ class AppleViewerCapacityLeases(
         if (tokenToRelease != null) capacity.release(tokenToRelease)
     }
 
-    fun forget(slotId: Int) {
-        val tokensToRelease: List<ViewerLease> = synchronized(lock) {
-            slotGenerations[slotId] = generationCounter.incrementAndGet()
-            leaseRequired.remove(slotId)
-            held.remove(slotId)
-            val removed = ArrayList<ViewerLease>()
-            val it = tokensByKey.entries.iterator()
-            while (it.hasNext()) {
-                val entry = it.next()
-                if (entry.key.first == slotId) {
-                    removed.add(entry.value)
-                    it.remove()
-                }
-            }
-            activeTokens.remove(slotId)?.let { active ->
-                if (removed.none { it === active }) removed.add(active)
-            }
-            removed
-        }
-        for (tok in tokensToRelease) capacity.release(tok)
-    }
+    fun forget(slotId: Int) = releaseSlotLeases(slotId, clearRequired = true)
 
-    fun release(slotId: Int) {
+    fun release(slotId: Int) = releaseSlotLeases(slotId, clearRequired = false)
+
+    private fun releaseSlotLeases(slotId: Int, clearRequired: Boolean) {
         val tokensToRelease: List<ViewerLease> = synchronized(lock) {
             slotGenerations[slotId] = generationCounter.incrementAndGet()
+            if (clearRequired) leaseRequired.remove(slotId)
             held.remove(slotId)
             val removed = ArrayList<ViewerLease>()
             val it = tokensByKey.entries.iterator()
@@ -499,18 +483,22 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         )
     }
 
-    fun emitStreamUnavailable(slotId: Int, errorCode: PlaybackErrorCode, message: String) {
+    private inline fun updateSlot(slotId: Int, transform: (PlayerSlotState) -> PlayerSlotState) {
         _slots.update { cur ->
             val prev = cur[slotId] ?: return@update cur
-            cur + (
-                slotId to prev.copy(
-                    status = SlotPlaybackStatus.ERROR,
-                    isPlaying = false,
-                    isBuffering = false,
-                    isConnecting = false,
-                    errorCode = errorCode,
-                    errorMessage = message,
-                )
+            cur + (slotId to transform(prev))
+        }
+    }
+
+    fun emitStreamUnavailable(slotId: Int, errorCode: PlaybackErrorCode, message: String) {
+        updateSlot(slotId) { prev ->
+            prev.copy(
+                status = SlotPlaybackStatus.ERROR,
+                isPlaying = false,
+                isBuffering = false,
+                isConnecting = false,
+                errorCode = errorCode,
+                errorMessage = message,
             )
         }
         snapshotListeners().forEach { it.onStreamUnavailable(slotId, errorCode, message) }
@@ -590,18 +578,12 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
     }
 
     fun updateSlotEngineBackend(slotId: Int, backendName: String) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
-            cur + (slotId to prev.copy(activeEngineBackend = backendName))
-        }
+        updateSlot(slotId) { it.copy(activeEngineBackend = backendName) }
     }
 
     fun updateSlotAudioGainPercent(slotId: Int, percent: Int) {
         val clamped = PlaybackConstants.clampAudioGainPercent(percent)
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
-            cur + (slotId to prev.copy(audioGainPercent = clamped))
-        }
+        updateSlot(slotId) { it.copy(audioGainPercent = clamped) }
     }
 
     fun updateSlotPlaybackStatus(
@@ -611,26 +593,22 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         isBuffering: Boolean,
         isConnecting: Boolean = false,
     ) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
-            cur + (
-                slotId to prev.copy(
-                    status = status,
-                    isPlaying = isPlaying,
-                    isBuffering = isBuffering,
-                    isConnecting = isConnecting,
-                )
+        updateSlot(slotId) { prev ->
+            prev.copy(
+                status = status,
+                isPlaying = isPlaying,
+                isBuffering = isBuffering,
+                isConnecting = isConnecting,
             )
         }
         snapshotListeners().forEach { it.onPlaybackStatusChanged(slotId, status) }
     }
 
     fun updateSlotPlayWhenReady(slotId: Int, playWhenReady: Boolean, isPlaying: Boolean) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
+        updateSlot(slotId) { prev ->
             // U06: Clamp isPlaying so ended/error/idle/buffering slots never report active playback.
             val clampedPlaying = playWhenReady && isPlaying && prev.status == SlotPlaybackStatus.READY
-            cur + (slotId to prev.copy(playWhenReady = playWhenReady, isPlaying = clampedPlaying))
+            prev.copy(playWhenReady = playWhenReady, isPlaying = clampedPlaying)
         }
         snapshotListeners().forEach { it.onPlayWhenReadyChanged(slotId, playWhenReady) }
         notifyPlaybackActivityChanged()
@@ -645,17 +623,14 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         displayAspectRatio: Float,
         hdrFormat: String,
     ) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
-            cur + (
-                slotId to prev.copy(
-                    videoWidth = width,
-                    videoHeight = height,
-                    videoFps = fps,
-                    videoFpsFloat = fpsFloat,
-                    displayAspectRatio = displayAspectRatio,
-                    hdrFormat = hdrFormat,
-                )
+        updateSlot(slotId) { prev ->
+            prev.copy(
+                videoWidth = width,
+                videoHeight = height,
+                videoFps = fps,
+                videoFpsFloat = fpsFloat,
+                displayAspectRatio = displayAspectRatio,
+                hdrFormat = hdrFormat,
             )
         }
         snapshotListeners().forEach {
@@ -684,67 +659,43 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         audioTracks: List<com.dialbird.app.player.MediaTrackOption>,
         subtitleTracks: List<com.dialbird.app.player.MediaTrackOption>,
     ) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
-            cur + (slotId to prev.copy(audioTracks = audioTracks, subtitleTracks = subtitleTracks))
-        }
+        updateSlot(slotId) { it.copy(audioTracks = audioTracks, subtitleTracks = subtitleTracks) }
         snapshotListeners().forEach { it.onTracksChanged(slotId) }
     }
 
     fun updateSlotCues(slotId: Int, cues: List<TextCue>) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
-            cur + (slotId to prev.copy(cues = cues))
-        }
+        updateSlot(slotId) { it.copy(cues = cues) }
         snapshotListeners().forEach { it.onCuesChanged(slotId, cues) }
     }
 
     fun updateSlotSeekable(slotId: Int, isSeekable: Boolean) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
-            cur + (slotId to prev.copy(isSeekable = isSeekable))
-        }
+        updateSlot(slotId) { it.copy(isSeekable = isSeekable) }
         snapshotListeners().forEach { it.onSeekableChanged(slotId, isSeekable) }
     }
 
     fun markSlotFormatFlipAttempted(slotId: Int) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
-            cur + (slotId to prev.copy(formatFlipAttempted = true))
-        }
+        updateSlot(slotId) { it.copy(formatFlipAttempted = true) }
     }
 
     fun markSlotAudioExtensionRetryAttempted(slotId: Int) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
-            cur + (slotId to prev.copy(audioExtensionRetryAttempted = true))
-        }
+        updateSlot(slotId) { it.copy(audioExtensionRetryAttempted = true) }
     }
 
     fun markSlotCodecRetryAttempted(slotId: Int) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
-            cur + (slotId to prev.copy(codecRetryAttempted = true))
-        }
+        updateSlot(slotId) { it.copy(codecRetryAttempted = true) }
     }
 
     fun markSlotJellyfinTranscodeFallbackAttempted(slotId: Int) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
-            cur + (slotId to prev.copy(jellyfinTranscodeFallbackAttempted = true))
-        }
+        updateSlot(slotId) { it.copy(jellyfinTranscodeFallbackAttempted = true) }
     }
 
     fun resetSlotRetryFlags(slotId: Int) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
-            cur + (
-                slotId to prev.copy(
-                    formatFlipAttempted = false,
-                    audioExtensionRetryAttempted = false,
-                    codecRetryAttempted = false,
-                    jellyfinTranscodeFallbackAttempted = false,
-                )
+        updateSlot(slotId) { prev ->
+            prev.copy(
+                formatFlipAttempted = false,
+                audioExtensionRetryAttempted = false,
+                codecRetryAttempted = false,
+                jellyfinTranscodeFallbackAttempted = false,
             )
         }
     }
@@ -854,17 +805,14 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         retryAfterHeader: String?,
         isDrmUnsupported: Boolean,
     ) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
-            cur + (
-                slotId to prev.copy(
-                    status = SlotPlaybackStatus.ERROR,
-                    isPlaying = false,
-                    isBuffering = false,
-                    isConnecting = false,
-                    errorCode = errorCode,
-                    errorMessage = localizedMessage ?: transportErrorMessage,
-                )
+        updateSlot(slotId) { prev ->
+            prev.copy(
+                status = SlotPlaybackStatus.ERROR,
+                isPlaying = false,
+                isBuffering = false,
+                isConnecting = false,
+                errorCode = errorCode,
+                errorMessage = localizedMessage ?: transportErrorMessage,
             )
         }
         val gate = connectivityGate.get()
@@ -904,35 +852,6 @@ object AppleModelBuilders {
     fun dispatcharrBase(url: String): String? = DispatcharrUrls.normalizeBaseUrl(url)?.baseUrl
 
     fun dispatcharrProfileFromUrl(url: String): String = DispatcharrUrls.normalizeBaseUrl(url)?.profileFromPath.orEmpty()
-
-    fun makePlaylistSource(
-        id: String,
-        name: String,
-        sourceType: String,
-        classificationMode: String,
-        priority: Int,
-        maxConnections: Int,
-        includeUnmatchedGroups: Boolean,
-        includeSportsReplayVod: Boolean,
-        userAgent: String,
-        epgOffsetMinutes: Int,
-        enabled: Boolean,
-        includedGroupsJson: String?,
-    ): PlaylistSourceEntity = makePlaylistSource(
-        id = id,
-        name = name,
-        sourceType = sourceType,
-        classificationMode = classificationMode,
-        priority = priority,
-        maxConnections = maxConnections,
-        includeUnmatchedGroups = includeUnmatchedGroups,
-        includeSportsReplayVod = includeSportsReplayVod,
-        userAgent = userAgent,
-        epgOffsetMinutes = epgOffsetMinutes,
-        enabled = enabled,
-        includedGroupsJson = includedGroupsJson,
-        manualExpiryEpochSec = null,
-    )
 
     fun makePlaylistSource(
         id: String,
@@ -1055,34 +974,6 @@ object AppleModelBuilders {
         mimeType: String,
         isDefault: Boolean,
         trackId: String,
-    ): MediaTrackOption = makeMediaTrackOption(
-        groupIndex = groupIndex,
-        trackIndex = trackIndex,
-        label = label,
-        language = language,
-        isSelected = isSelected,
-        trackType = trackType,
-        rawLabel = rawLabel,
-        channelCount = channelCount,
-        mimeType = mimeType,
-        isDefault = isDefault,
-        trackId = trackId,
-        isForced = false,
-        isHearingImpaired = false,
-    )
-
-    fun makeMediaTrackOption(
-        groupIndex: Int,
-        trackIndex: Int,
-        label: String,
-        language: String,
-        isSelected: Boolean,
-        trackType: Int,
-        rawLabel: String,
-        channelCount: Int,
-        mimeType: String,
-        isDefault: Boolean,
-        trackId: String,
         isForced: Boolean,
         isHearingImpaired: Boolean,
     ): MediaTrackOption = MediaTrackOption(
@@ -1109,18 +1000,10 @@ object AppleModelBuilders {
 
     /** Bounded current + next EPG pair avoiding bridging full 7-day schedules to Swift. */
     fun nowAndNextProgram(state: MainUiState, channelId: String, nowSec: Long): AppleNowNextProgram {
-        val progs = state.epgByChannelId[channelId] ?: return AppleNowNextProgram(null, null)
-        var current: EpgProgramEntity? = null
-        var next: EpgProgramEntity? = null
-        for (p in progs) {
-            if (current == null && p.startEpochSec <= nowSec && p.endEpochSec > nowSec) {
-                current = p
-            } else if (p.startEpochSec > nowSec) {
-                if (next == null || p.startEpochSec < next.startEpochSec) {
-                    next = p
-                }
-            }
-        }
+        val (current, next) = EpgSelectionPolicy.selectCurrentAndNext(
+            state.epgByChannelId[channelId].orEmpty(),
+            nowSec,
+        )
         return AppleNowNextProgram(current = current, next = next)
     }
 
@@ -1181,9 +1064,6 @@ object AppleModelBuilders {
 
     private fun MainUiState.listed(id: String) = showUnhealthyFeeds || id !in unhealthyChannelIds
 
-    fun homeRecentAndFavoriteChannels(state: MainUiState, recentLimit: Int = 10): AppleHomeChannels =
-        homeChannels(state, recentLimit, state.visibleChannels.withIndex().associate { it.value.channelId to it.index })
-
     internal fun homeChannels(state: MainUiState, recentLimit: Int, positions: Map<String, Int>): AppleHomeChannels {
         if (!state.enabledModules.iptvLive) return AppleHomeChannels(emptyList(), emptyList())
         fun visible(id: String) = positions[id]?.let { state.visibleChannels.getOrNull(it) }
@@ -1193,9 +1073,6 @@ object AppleModelBuilders {
             recents = state.recentChannelIds.asSequence().mapNotNull(::visible).take(recentLimit.coerceAtLeast(0)).toList(),
         )
     }
-
-    fun topShelfChannels(state: MainUiState, limit: Int = 8): AppleTopShelfChannels =
-        shelfChannels(state, limit, state.visibleChannels.withIndex().associate { it.value.channelId to it.index })
 
     internal fun shelfChannels(state: MainUiState, limit: Int, positions: Map<String, Int>): AppleTopShelfChannels {
         val cap = limit.coerceAtLeast(1)
@@ -1333,20 +1210,6 @@ object AppleModelBuilders {
             }
         }
         return out
-    }
-
-    /** Bounded channel slice for PlayerSideGuide centered on the active channel so 40k lists never bridge on @MainActor. */
-    fun sideGuideChannels(
-        state: MainUiState,
-        activeChannelId: String,
-        query: String = "",
-        limit: Int = 250,
-    ): List<ChannelEntity> {
-        if (query.isNotBlank()) return searchVisibleChannels(state, query.trim(), limit.coerceAtLeast(1))
-        val index = if (activeChannelId.isBlank()) -1 else state.visibleChannels.indexOfFirst {
-            it.channelId == activeChannelId
-        }
-        return sideGuideWindow(state, index, limit)
     }
 
     internal fun sideGuideWindow(state: MainUiState, activeIndex: Int, limit: Int): List<ChannelEntity> {
@@ -1538,9 +1401,6 @@ object AppleResultFactories {
     fun recordingNasMismatch(): RecordingRemoveResult = RecordingRemoveResult.NasTargetMismatch
     fun recordingStorageDeleteFailed(storage: String, reason: String): RecordingRemoveResult =
         RecordingRemoveResult.StorageDeleteFailed(storage = storage, reason = reason)
-
-    fun dvrScheduled(recording: Recording): AppleDvrScheduleResult =
-        AppleDvrScheduleResult.Scheduled(recording)
 
     fun dvrScheduled(recording: Recording, appliedTrims: List<Recording>): AppleDvrScheduleResult =
         AppleDvrScheduleResult.Scheduled(recording = recording, appliedTrims = appliedTrims)

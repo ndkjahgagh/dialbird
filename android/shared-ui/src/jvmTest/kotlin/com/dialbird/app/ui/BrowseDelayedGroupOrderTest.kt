@@ -1,6 +1,5 @@
 package com.dialbird.app.ui
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -20,9 +19,6 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.ui.browse.BrowseGroupsAndOrderDialog
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import java.util.Locale
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -71,18 +67,14 @@ class BrowseDelayedGroupOrderTest {
                 val target = initial[12]
                 val move = "Move $target down"
                 val toggle = "Show $target"
-                setContent {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(LocalIsTvDevice provides true) {
-                            BrowseGroupsAndOrderDialog(
-                                state = store.uiState.collectAsState().value,
-                                viewModel = store,
-                                reorderGroupName = null,
-                                onChangeReorderGroup = {},
-                                onDismiss = {},
-                            )
-                        }
-                    }
+                setDialbirdContent(isTv = true) {
+                    BrowseGroupsAndOrderDialog(
+                        state = store.uiState.collectAsState().value,
+                        viewModel = store,
+                        reorderGroupName = null,
+                        onChangeReorderGroup = {},
+                        onDismiss = {},
+                    )
                 }
                 waitUntil(timeoutMillis = 5_000) {
                     onAllNodes(hasContentDescription("Move ${initial.first()} down")).fetchSemanticsNodes().isNotEmpty()

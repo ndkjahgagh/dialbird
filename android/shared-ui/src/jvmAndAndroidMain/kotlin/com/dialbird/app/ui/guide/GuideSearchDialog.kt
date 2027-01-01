@@ -13,11 +13,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,14 +64,13 @@ import com.dialbird.app.GuideCombinedSearchResult
 import com.dialbird.app.MainUiState
 import com.dialbird.app.SavedGuideSearch
 import com.dialbird.app.data.db.ChannelEntity
-import com.dialbird.app.data.db.ChannelPrefEntity
-import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.LocalIsVoiceSearchAvailable
 import com.dialbird.app.ui.LocalLaunchVoiceSearch
+import com.dialbird.app.ui.SnapshotKey
 import com.dialbird.app.ui.dialbirdRepeatCount
 import com.dialbird.app.ui.isBackOrEscapeKey
 import com.dialbird.app.ui.isChannelDownKey
@@ -91,6 +92,7 @@ import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.formatEpochClock
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
+import com.dialbird.app.ui.theme.simpleQualityBadge
 import com.dialbird.shared.ui.generated.resources.*
 import androidx.compose.runtime.mutableIntStateOf
 import kotlinx.coroutines.delay
@@ -145,12 +147,6 @@ internal fun canOpenGuideLibraryHit(
         }
         else -> false
     }
-}
-
-// Structural equality of immutable provider lists can scan the entire catalog on the UI thread.
-internal class SnapshotKey(private val value: Any?) {
-    override fun equals(other: Any?) = other is SnapshotKey && value === other.value
-    override fun hashCode() = System.identityHashCode(value)
 }
 
 private class FocusPress {
@@ -217,13 +213,6 @@ private fun GuideSearchViewport(
     }
 }
 
-private fun channelQualityBadgeLabel(channel: ChannelEntity): String? = when {
-    channel.heightPx >= 2160 -> "4K"
-    channel.heightPx >= 720 -> "HD"
-    channel.heightPx in 1..719 -> "SD"
-    else -> null
-}
-
 // A separate focus target keeps the Guide shortcut out of the playback card's semantics tree.
 @Composable
 private fun GuideChannelSearchRow(
@@ -253,18 +242,18 @@ internal fun GuideProgramSearchDialog(
     catalog: MainUiState,
     guideStore: DialbirdStore,
     onLibraryHit: (GuideLibraryHit) -> Unit,
-    initialQuery: String = "",
     nowSec: Long,
     activeTimeZone: TimeZone,
-    use24Hour: Boolean,
-    channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
-    epgByChannelId: Map<String, List<EpgProgramEntity>> = emptyMap(),
     onSearchChannels: suspend (String) -> List<ChannelEntity> = { emptyList() },
     onSelectChannel: (ChannelEntity) -> Unit = {},
     onJumpToGuideChannel: ((ChannelEntity) -> Unit)? = null,
     onSelectHit: (EpgSearchResult) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val initialQuery = catalog.guideSearchQuery
+    val use24Hour = catalog.use24HourTime
+    val channelPrefs = catalog.channelPrefs
+    val epgByChannelId = catalog.epgByChannelId
     val activeLocale = rememberActiveDialbirdLocale()
     val isVoiceAvailable = LocalIsVoiceSearchAvailable.current
     val launchVoice = LocalLaunchVoiceSearch.current
@@ -428,7 +417,7 @@ internal fun GuideProgramSearchDialog(
         GuideSearchTab.LIBRARY -> libraryOutcome
     } as? GuideSearchOutcome.Success<*>
     // A result loaded on a hidden tab must not include the time spent browsing another tab.
-    androidx.compose.runtime.SideEffect {
+    SideEffect {
         if (tv) {
             if (selectedTab != GuideSearchTab.CHANNELS) (channelOutcome as? GuideSearchOutcome.Success)?.inputTime = 0L
             if (selectedTab != GuideSearchTab.PROGRAMS) (combinedSearchOutcome as? GuideSearchOutcome.Success)?.inputTime = 0L
@@ -773,7 +762,7 @@ internal fun GuideProgramSearchDialog(
                                 val dispTitle = pref?.customTitle?.takeIf { it.isNotBlank() }
                                     ?: guideStore.resolveDisplayChannelTitle(ch, catalog)
                                 val numPrefix = ch.channelNumber?.let { "$it · " }.orEmpty()
-                                val qualityTag = channelQualityBadgeLabel(ch)
+                                val qualityTag = ch.simpleQualityBadge()
                                 val prog = hit.program
                                 val headline = hit.verifiedGameLabel.ifBlank { prog?.title.orEmpty() }.ifBlank { dispTitle }
                                 val timeSuffix = remember(prog, activeTimeZone, use24Hour, activeLocale, isRtl) {
@@ -832,11 +821,10 @@ internal fun GuideProgramSearchDialog(
                                     fontWeight = FontWeight.Bold,
                                 )
                             }
-                            items(channelResults, key = { "gs_ch_${it.channelId}" }, contentType = { "gs_channel" }) { ch ->
+                            val channelPages = channelResults as? GuideResultPages<*>
+                            itemsIndexed(channelResults, key = { _, ch -> "gs_ch_${ch.channelId}" }, contentType = { _, _ -> "gs_channel" }) { idx, ch ->
                                 val pref = channelPrefs[ch.channelId]
-                                val channelPages = channelResults as? GuideResultPages<*>
-                                val suggested = channelPages != null && channelPages.exactCount < channelPages.size &&
-                                    channelPages.keys.indexOf("gs_ch_${ch.channelId}") >= channelPages.exactCount
+                                val suggested = channelPages != null && idx >= channelPages.exactCount
                                 val dispTitle = pref?.customTitle?.takeIf { it.isNotBlank() }
                                     ?: guideStore.resolveDisplayChannelTitle(ch, catalog)
                                 val numPrefix = (if (suggested) stringResource(Res.string.guide_suggestion) + " · " else "") +

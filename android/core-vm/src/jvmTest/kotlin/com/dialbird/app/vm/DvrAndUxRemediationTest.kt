@@ -41,7 +41,7 @@ import com.dialbird.app.recording.SmbTestResult
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.SmbDvrSecretStore
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vm.dvr.SmbDvrDelegate
 import com.dialbird.app.vod.VodCatalogItem
 import kotlinx.coroutines.CoroutineScope
@@ -52,7 +52,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -82,12 +81,6 @@ import kotlin.test.assertTrue
  * and [UxPersonalizationAndDiagnosticsController] using distinct Main/IO/Default threads.
  */
 class DvrAndUxRemediationTest {
-
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
 
     private class FakeDvrHost : DvrHost {
         val raw = mutableMapOf<String, ChannelEntity>()
@@ -291,7 +284,7 @@ class DvrAndUxRemediationTest {
             val secrets = InMemorySecretStore().apply {
                 setSecrets("disp-1", SourceSecrets(dispatcharrUrl = "https://server.invalid", dispatcharrApiToken = "tok"))
             }
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     enabledModules = EnabledAppModules(iptvLive = true, dvrRecordings = true),
                     sources = listOf(src),
@@ -508,7 +501,7 @@ class DvrAndUxRemediationTest {
             val prefs = InMemoryPreferencesStore()
             val secrets = InMemorySecretStore()
             val ch = ChannelEntity(channelId = "ch-1", sourceId = "s1", streamRef = "https://example.invalid/live.ts", title = "Sports 1")
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     enabledModules = EnabledAppModules(iptvLive = true, dvrRecordings = true),
                     allEnabledChannels = listOf(ch),
@@ -788,7 +781,7 @@ class DvrAndUxRemediationTest {
                     }
                 }
             }.build().also { mockHttp = it }
-            val ui = FakeUi()
+            val ui = TestUiStateAccess()
             val created = UxPersonalizationAndDiagnosticsController(
                 parent = scope,
                 ui = ui,

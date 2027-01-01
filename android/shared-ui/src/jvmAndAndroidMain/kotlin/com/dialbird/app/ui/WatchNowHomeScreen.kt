@@ -228,11 +228,11 @@ fun WatchNowHomeScreen(
     val showJellyfin = mods.jellyfin && state.jellyfin.enabled && state.jellyfin.isConfigured && !vodParentalLocked
 
     val nowSecState = rememberEpgNowBucketSecState(state.epgSummaryEpochSec)
-    val visiblePositions = remember(viewModel, showIptv, state.visibleChannels) {
+    val visiblePositions = remember(viewModel, showIptv, SnapshotKey(state.visibleChannels)) {
         if (!showIptv) emptyMap() else viewModel.visiblePositions(state.visibleChannels)
     }
     val hideUnhealthy = !state.showUnhealthyFeeds && state.unhealthyChannelIds.isNotEmpty()
-    val availableCount = remember(showIptv, state.visibleChannels, visiblePositions, state.unhealthyChannelIds, hideUnhealthy) {
+    val availableCount = remember(showIptv, SnapshotKey(state.visibleChannels), SnapshotKey(visiblePositions), SnapshotKey(state.unhealthyChannelIds), hideUnhealthy) {
         if (!showIptv) {
             0
         } else if (!hideUnhealthy) {
@@ -241,7 +241,7 @@ fun WatchNowHomeScreen(
             (state.visibleChannels.size - state.unhealthyChannelIds.count { it in visiblePositions }).coerceAtLeast(0)
         }
     }
-    val availablePreview12 = remember(showIptv, state.visibleChannels, state.unhealthyChannelIds, hideUnhealthy) {
+    val availablePreview12 = remember(showIptv, SnapshotKey(state.visibleChannels), SnapshotKey(state.unhealthyChannelIds), hideUnhealthy) {
         if (!showIptv) {
             emptyList()
         } else if (!hideUnhealthy) {
@@ -260,7 +260,7 @@ fun WatchNowHomeScreen(
     val hasAvailableLive = availablePreview12.isNotEmpty()
     // AND-PERF-3: Resolve up to 12 favorites in O(|favorites|) via visiblePositions preserving favoriteChannelIds order.
     val (favorites, eligibleFavoriteCount) = remember(
-        showIptv, state.visibleChannels, visiblePositions, state.favoriteOrderIds, state.favoriteChannelIds, state.unhealthyChannelIds, hideUnhealthy,
+        showIptv, SnapshotKey(state.visibleChannels), SnapshotKey(visiblePositions), state.favoriteOrderIds, SnapshotKey(state.favoriteChannelIds), SnapshotKey(state.unhealthyChannelIds), hideUnhealthy,
     ) {
         var count = 0
         val preview = buildList(12) {

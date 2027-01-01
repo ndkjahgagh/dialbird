@@ -319,7 +319,6 @@
     <string name="guide_ctx_per_channel_audio_sync_ms">प्रति-चैनल ऑडियो सिंक (%1$d ms)</string>
     <string name="guide_ctx_epg_offset_min">चैनल EPG समय ऑफ़सेट (%1$d मिनट)</string>
     <string name="guide_ctx_epg_picker_active">EPG चैनल चयनकर्ता (सक्रिय: %1$s)</string>
-    <string name="guide_ctx_manual_tvgid_default">मैनुअल EPG TVG-ID ओवरराइड (प्रदाता डिफ़ॉल्ट: %1$s)</string>
     <string name="guide_ctx_search_epg_channels">इंडेक्स किए गए EPG चैनल खोजें</string>
     <string name="guide_ctx_find_seed">"%1$s" खोजें</string>
     <string name="guide_ctx_clear_search">खोज साफ़ करें</string>
@@ -1340,9 +1339,6 @@
 
     <!-- Dialbird 2.5.0 -->
     <string name="common_hide">छिपाएँ</string>
-    <string name="guide_ctx_backup_active">बैकअप फ़ीड: %1$s</string>
-    <string name="guide_ctx_backup_auto">बैकअप फ़ीड: ऑटो (मिलान किए गए चैनल)</string>
-    <string name="guide_ctx_backup_choose">बैकअप फ़ीड चुनें</string>
     <string name="guide_ctx_backup_cleared">बैकअप फ़ीड स्वचालित पर रीसेट हो गई।</string>
     <string name="guide_ctx_backup_saved">बैकअप फ़ीड %1$s पर सेट की गई।</string>
     <string name="guide_ctx_backup_search">चैनल या प्रदाता के नाम से खोजें</string>

@@ -72,7 +72,6 @@ import com.dialbird.app.ui.recording.resolveSuggestedPostPaddingMin
 import com.dialbird.app.ui.settings.OutboxProviderBadge
 import com.dialbird.app.ui.settings.ProviderDiagnosticsPanel
 import com.dialbird.app.ui.settings.UserSyncSettingsCard
-import com.dialbird.app.ui.settings.canKeepRecoverablePersonalization
 import com.dialbird.app.ui.settings.resolveOutboxProviderBadge
 import com.dialbird.app.ui.settings.resolvePersonalizationRepairUiPolicy
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
@@ -83,7 +82,6 @@ import com.dialbird.app.ui.theme.shouldReportChannelLogoLoadFailure
 import com.dialbird.app.ui.vod.VodDownloadsBody
 import com.dialbird.app.vod.OfflineSidecarCodec
 import com.dialbird.app.vod.OfflineSubtitleSidecar
-import com.dialbird.app.vod.VodDownloadManager
 import com.dialbird.app.vm.PlaybackDiagnosticsUiState
 import com.dialbird.app.vm.ux.UnifiedWorkCopyGroup
 import com.dialbird.app.vm.ux.WorkCopyAvailability
@@ -222,28 +220,26 @@ class Round2SharedUiRemediationTest {
         val seeks = mutableListOf<Long>()
 
         runDesktopComposeUiTest(width = 640, height = 240) {
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    Box(Modifier.size(480.dp, 180.dp)) {
-                        PlayerTimelineSection(
-                            activeChannelId = "ch-live-t04",
-                            isTvDevice = true,
-                            isLiveStream = true,
-                            isSeekable = true,
-                            liveTimeshiftSec = 120,
-                            progressState = progress,
-                            isRtl = false,
-                            tvTimelineFocusRequester = FocusRequester(),
-                            playPauseFocusRequester = FocusRequester(),
-                            seekMinus15Label = "-15s",
-                            seekPlus15Label = "+15s",
-                            onSeekTo = { error("Live scrub must seek relatively") },
-                            onSeekRelative = { delta, _ -> seeks += delta },
-                            onInteraction = {},
-                            liveSeekableRangeMs = SeekableRangeMs(startMs = 90_000L, endMs = 100_000L),
-                            confirmedPositionMs = 95_000L,
-                        )
-                    }
+            setDialbirdContent {
+                Box(Modifier.size(480.dp, 180.dp)) {
+                    PlayerTimelineSection(
+                        activeChannelId = "ch-live-t04",
+                        isTvDevice = true,
+                        isLiveStream = true,
+                        isSeekable = true,
+                        liveTimeshiftSec = 120,
+                        progressState = progress,
+                        isRtl = false,
+                        tvTimelineFocusRequester = FocusRequester(),
+                        playPauseFocusRequester = FocusRequester(),
+                        seekMinus15Label = "-15s",
+                        seekPlus15Label = "+15s",
+                        onSeekTo = { error("Live scrub must seek relatively") },
+                        onSeekRelative = { delta, _ -> seeks += delta },
+                        onInteraction = {},
+                        liveSeekableRangeMs = SeekableRangeMs(startMs = 90_000L, endMs = 100_000L),
+                        confirmedPositionMs = 95_000L,
+                    )
                 }
             }
             waitForIdle()
@@ -276,14 +272,14 @@ class Round2SharedUiRemediationTest {
             canKeepRecoverableWatchlist = false,
             canKeepRecoverableFollowed = false,
         )
-        assertFalse(canKeepRecoverablePersonalization(unreadableBase))
+        assertFalse(resolvePersonalizationRepairUiPolicy(unreadableBase).allowCombinedKeep)
 
         val recoverableBase = PersonalizationHealthState(
             watchlistDamaged = true,
             watchlistRecoverableCount = 3,
             canKeepRecoverableWatchlist = true,
         )
-        assertTrue(canKeepRecoverablePersonalization(recoverableBase))
+        assertTrue(resolvePersonalizationRepairUiPolicy(recoverableBase).allowCombinedKeep)
 
         val keepBtn = runBlocking { getString(Res.string.settings_personalization_keep_recoverable_btn) }
         val resetBtn = runBlocking { getString(Res.string.settings_personalization_reset_list_btn) }
@@ -291,35 +287,26 @@ class Round2SharedUiRemediationTest {
         val repairCalls = mutableListOf<Triple<Boolean, Boolean, Boolean>>()
 
         runDesktopComposeUiTest(width = 1280, height = 1400) {
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            UserSyncSettingsCard(
-                                syncConfig = UserSyncConfig(),
-                                syncStatus = UserSyncStatus(),
-                                smbDvr = SmbDvrUiState(),
-                                activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                use24HourTime = true,
-                                activeLocale = Locale.ENGLISH,
-                                onConfigureSmbDvr = {},
-                                onSaveSyncConfig = { _, _, _ -> true },
-                                onTestConnection = {},
-                                onSyncNow = {},
-                                syncPinOwner = null,
-                                hasParentOrAdminPin = false,
-                                onConfirmProfileSync = { _, _ -> UserSyncResult.NotConfigured },
-                                onDismissProfileSync = {},
-                                onClearSync = {},
-                                personalizationHealth = unreadableBase,
-                                onRepairPersonalization = { w, f, keep -> repairCalls += Triple(w, f, keep) },
-                            )
-                        }
-                    }
-                }
+            setDialbirdContent {
+                UserSyncSettingsCard(
+                    syncConfig = UserSyncConfig(),
+                    syncStatus = UserSyncStatus(),
+                    smbDvr = SmbDvrUiState(),
+                    activeTimeZone = TimeZone.getTimeZone("UTC"),
+                    use24HourTime = true,
+                    activeLocale = Locale.ENGLISH,
+                    onConfigureSmbDvr = {},
+                    onSaveSyncConfig = { _, _, _ -> true },
+                    onTestConnection = {},
+                    onSyncNow = {},
+                    syncPinOwner = null,
+                    hasParentOrAdminPin = false,
+                    onConfirmProfileSync = { _, _ -> UserSyncResult.NotConfigured },
+                    onDismissProfileSync = {},
+                    onClearSync = {},
+                    personalizationHealth = unreadableBase,
+                    onRepairPersonalization = { w, f, keep -> repairCalls += Triple(w, f, keep) },
+                )
             }
             waitForIdle()
             onNodeWithText(noBaseHint).assertIsDisplayed()
@@ -382,43 +369,34 @@ class Round2SharedUiRemediationTest {
         val retried = mutableListOf<String>()
 
         runDesktopComposeUiTest(width = 1280, height = 1800) {
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            UserSyncSettingsCard(
-                                syncConfig = UserSyncConfig(),
-                                syncStatus = UserSyncStatus(),
-                                smbDvr = SmbDvrUiState(),
-                                activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                use24HourTime = true,
-                                activeLocale = Locale.ENGLISH,
-                                onConfigureSmbDvr = {},
-                                onSaveSyncConfig = { _, _, _ -> true },
-                                onTestConnection = {},
-                                onSyncNow = {},
-                                syncPinOwner = null,
-                                hasParentOrAdminPin = false,
-                                onConfirmProfileSync = { _, _ -> UserSyncResult.NotConfigured },
-                                onDismissProfileSync = {},
-                                onClearSync = {},
-                                outboxSyncStatus = OutboxSyncStatus(
-                                    pendingCount = 0,
-                                    conflictCount = 2,
-                                    blockedCount = 1,
-                                    conflicts = listOf(plexConflict, jellyfinConflict),
-                                    blocked = listOf(jellyfinBlocked),
-                                ),
-                                onResolveOutboxUseLocal = { localResolved += "${it.serverMachineId}/${it.ratingKey}" },
-                                onResolveOutboxUseServer = { serverResolved += "${it.serverMachineId}/${it.ratingKey}" },
-                                onRetryBlockedOutbox = { retried += "${it.serverMachineId}/${it.ratingKey}" },
-                            )
-                        }
-                    }
-                }
+            setDialbirdContent {
+                UserSyncSettingsCard(
+                    syncConfig = UserSyncConfig(),
+                    syncStatus = UserSyncStatus(),
+                    smbDvr = SmbDvrUiState(),
+                    activeTimeZone = TimeZone.getTimeZone("UTC"),
+                    use24HourTime = true,
+                    activeLocale = Locale.ENGLISH,
+                    onConfigureSmbDvr = {},
+                    onSaveSyncConfig = { _, _, _ -> true },
+                    onTestConnection = {},
+                    onSyncNow = {},
+                    syncPinOwner = null,
+                    hasParentOrAdminPin = false,
+                    onConfirmProfileSync = { _, _ -> UserSyncResult.NotConfigured },
+                    onDismissProfileSync = {},
+                    onClearSync = {},
+                    outboxSyncStatus = OutboxSyncStatus(
+                        pendingCount = 0,
+                        conflictCount = 2,
+                        blockedCount = 1,
+                        conflicts = listOf(plexConflict, jellyfinConflict),
+                        blocked = listOf(jellyfinBlocked),
+                    ),
+                    onResolveOutboxUseLocal = { localResolved += "${it.serverMachineId}/${it.ratingKey}" },
+                    onResolveOutboxUseServer = { serverResolved += "${it.serverMachineId}/${it.ratingKey}" },
+                    onRetryBlockedOutbox = { retried += "${it.serverMachineId}/${it.ratingKey}" },
+                )
             }
             waitForIdle()
             onNodeWithText(plexLabel).assertIsDisplayed()
@@ -481,19 +459,17 @@ class Round2SharedUiRemediationTest {
         val retriedIds = mutableListOf<String>()
 
         runDesktopComposeUiTest(width = 960, height = 600) {
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    PendingDispatcharrBookingCard(
-                        booking = quarantinedBooking,
-                        zone = TimeZone.getTimeZone("UTC"),
-                        use24HourTime = true,
-                        activeLocale = Locale.ENGLISH,
-                        mutationRestricted = false,
-                        onRecheck = { error("Recheck must not be exposed on quarantined booking") },
-                        onRetry = { retriedIds += it },
-                        onDismiss = { dismissedIds += it },
-                    )
-                }
+            setDialbirdContent {
+                PendingDispatcharrBookingCard(
+                    booking = quarantinedBooking,
+                    zone = TimeZone.getTimeZone("UTC"),
+                    use24HourTime = true,
+                    activeLocale = Locale.ENGLISH,
+                    mutationRestricted = false,
+                    onRecheck = { error("Recheck must not be exposed on quarantined booking") },
+                    onRetry = { retriedIds += it },
+                    onDismiss = { dismissedIds += it },
+                )
             }
             waitForIdle()
             onNodeWithText("Late Championship Final").assertIsDisplayed()
@@ -566,25 +542,16 @@ class Round2SharedUiRemediationTest {
         val linkedCalls = mutableListOf<Pair<List<String>, String>>()
 
         runDesktopComposeUiTest(width = 1280, height = 1100) {
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            WorkCopyChooserDialog(
-                                group = plexGroup,
-                                allWorkCopyGroups = listOf(plexGroup, jellyfinGroup),
-                                onPlayCopy = { _, _ -> },
-                                onLinkCopies = { keys, targetId -> linkedCalls += keys to targetId },
-                                onUngroupCopy = {},
-                                onResetGrouping = {},
-                                onDismiss = {},
-                            )
-                        }
-                    }
-                }
+            setDialbirdContent {
+                WorkCopyChooserDialog(
+                    group = plexGroup,
+                    allWorkCopyGroups = listOf(plexGroup, jellyfinGroup),
+                    onPlayCopy = { _, _ -> },
+                    onLinkCopies = { keys, targetId -> linkedCalls += keys to targetId },
+                    onUngroupCopy = {},
+                    onResetGrouping = {},
+                    onDismiss = {},
+                )
             }
             waitForIdle()
             onNodeWithText(linkAnotherBtn).assertIsDisplayed().performClick()
@@ -644,25 +611,18 @@ class Round2SharedUiRemediationTest {
         val serverDeclaredLine = runBlocking { getString(Res.string.player_stats_server_declared_line, "Opaque HLS") }
 
         runDesktopComposeUiTest(width = 1280, height = 1000) {
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        StatsForNerdsOverlay(
-                            diag = null,
-                            sp = ActivePlaybackState(isSinglePlayerOpen = true, activeEngineBackend = "libmpv"),
-                            pgsHdrBrightnessPercent = 100,
-                            useLibassForAss = true,
-                            memorySample = null,
-                            playbackDiagnostics = PlaybackDiagnosticsUiState(
-                                routeSummary = opaqueRoute,
-                                viewerExplanation = "Jellyfin via local network. Conversion requested.",
-                            ),
-                        )
-                    }
-                }
+            setDialbirdContent {
+                StatsForNerdsOverlay(
+                    diag = null,
+                    sp = ActivePlaybackState(isSinglePlayerOpen = true, activeEngineBackend = "libmpv"),
+                    pgsHdrBrightnessPercent = 100,
+                    useLibassForAss = true,
+                    memorySample = null,
+                    playbackDiagnostics = PlaybackDiagnosticsUiState(
+                        routeSummary = opaqueRoute,
+                        viewerExplanation = "Jellyfin via local network. Conversion requested.",
+                    ),
+                )
             }
             waitForIdle()
             onNodeWithText(unverifiedRequested, substring = true).assertIsDisplayed()
@@ -710,26 +670,17 @@ class Round2SharedUiRemediationTest {
 
         withTestDialbirdStore(sourceId = "src-dsp", channels = listOf(ch181)) { store, _ ->
             runDesktopComposeUiTest(width = 1280, height = 1200) {
-                setContent {
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides false,
-                        LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                    ) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            ProvidePlatformBackHost {
-                                RecordDialog(
-                                    channel = ch181,
-                                    programTitle = "Late Feature",
-                                    startSec = nowSec,
-                                    endSec = nowSec + 3_600L,
-                                    zone = TimeZone.getTimeZone("UTC"),
-                                    viewModel = store,
-                                    isEndTimeInferred = true,
-                                    onDismiss = {},
-                                )
-                            }
-                        }
-                    }
+                setDialbirdContent {
+                    RecordDialog(
+                        channel = ch181,
+                        programTitle = "Late Feature",
+                        startSec = nowSec,
+                        endSec = nowSec + 3_600L,
+                        zone = TimeZone.getTimeZone("UTC"),
+                        viewModel = store,
+                        isEndTimeInferred = true,
+                        onDismiss = {},
+                    )
                 }
             waitForIdle()
             onNodeWithText(warningText).assertIsDisplayed()
@@ -759,26 +710,17 @@ class Round2SharedUiRemediationTest {
             configurePrefs = { prefs -> prefs.edit(commit = true) { putInt("dvr_post_padding_min", 90) } },
         ) { store, _ ->
             runDesktopComposeUiTest(width = 1280, height = 1200) {
-                setContent {
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides false,
-                        LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                    ) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            ProvidePlatformBackHost {
-                                RecordDialog(
-                                    channel = ch181,
-                                    programTitle = "Long Feature",
-                                    startSec = nowSec,
-                                    endSec = nowSec + 3_600L,
-                                    zone = TimeZone.getTimeZone("UTC"),
-                                    viewModel = store,
-                                    isEndTimeInferred = true,
-                                    onDismiss = {},
-                                )
-                            }
-                        }
-                    }
+                setDialbirdContent {
+                    RecordDialog(
+                        channel = ch181,
+                        programTitle = "Long Feature",
+                        startSec = nowSec,
+                        endSec = nowSec + 3_600L,
+                        zone = TimeZone.getTimeZone("UTC"),
+                        viewModel = store,
+                        isEndTimeInferred = true,
+                        onDismiss = {},
+                    )
                 }
                 waitForIdle()
                 onNodeWithText(warningText).assertIsDisplayed()
@@ -839,38 +781,36 @@ class Round2SharedUiRemediationTest {
         val logoDiagText = runBlocking { getString(Res.string.guide_health_logo_diagnostics, 112, 3) }
 
         runDesktopComposeUiTest(width = 1280, height = 720) {
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    GuideHealthBanner(
-                        health = GuideHealthSummary(
-                            status = GuideHealthStatus.GUIDE_STALE,
-                            latestGuideSyncEpochSec = 1_750_000_000L,
-                            shouldShowBanner = true,
-                            depthMetrics = GuideDepthMetrics(
-                                onNowCount = 293,
-                                hasImmediateNextCount = 276,
-                                continuous24hCount = 276,
-                                singleBlockStationCount = 17,
-                                inferredEndCount = 1,
-                            ),
-                            logoDiagnostics = LogoDiagnosticsSummary(
-                                totalVisibleChannels = 293,
-                                missingLogoUrlCount = 112,
-                                logoLoadFailureCount = 3,
-                            ),
+            setDialbirdContent {
+                GuideHealthBanner(
+                    health = GuideHealthSummary(
+                        status = GuideHealthStatus.GUIDE_STALE,
+                        latestGuideSyncEpochSec = 1_750_000_000L,
+                        shouldShowBanner = true,
+                        depthMetrics = GuideDepthMetrics(
+                            onNowCount = 293,
+                            hasImmediateNextCount = 276,
+                            continuous24hCount = 276,
+                            singleBlockStationCount = 17,
+                            inferredEndCount = 1,
                         ),
-                        isSyncing = false,
-                        isTvDevice = false,
-                        activeTimeZone = TimeZone.getTimeZone("UTC"),
-                        use24HourTime = true,
-                        primaryActionFocusRequester = null,
-                        onNavigateUp = { false },
-                        onNavigateDown = { false },
-                        onSyncAll = {},
-                        onRetryGuide = {},
-                        onOpenSettings = {},
-                    )
-                }
+                        logoDiagnostics = LogoDiagnosticsSummary(
+                            totalVisibleChannels = 293,
+                            missingLogoUrlCount = 112,
+                            logoLoadFailureCount = 3,
+                        ),
+                    ),
+                    isSyncing = false,
+                    isTvDevice = false,
+                    activeTimeZone = TimeZone.getTimeZone("UTC"),
+                    use24HourTime = true,
+                    primaryActionFocusRequester = null,
+                    onNavigateUp = { false },
+                    onNavigateDown = { false },
+                    onSyncAll = {},
+                    onRetryGuide = {},
+                    onOpenSettings = {},
+                )
             }
             waitForIdle()
             onNodeWithText(depthSummaryText).assertIsDisplayed()
@@ -895,8 +835,8 @@ class Round2SharedUiRemediationTest {
             canKeepRecoverableFollowed = true,
             followedRecoveryTruncated = true,
         )
-        assertFalse(canKeepRecoverablePersonalization(partial))
         val policy = resolvePersonalizationRepairUiPolicy(partial)
+        assertFalse(policy.allowCombinedKeep)
         assertTrue(policy.hasPartialMixedRecoverability)
         assertFalse(policy.canKeepWatchlist)
         assertTrue(policy.canKeepFollowed)
@@ -910,35 +850,26 @@ class Round2SharedUiRemediationTest {
         val repairCalls = mutableListOf<Triple<Boolean, Boolean, Boolean>>()
 
         runDesktopComposeUiTest(width = 1280, height = 1600) {
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            UserSyncSettingsCard(
-                                syncConfig = UserSyncConfig(),
-                                syncStatus = UserSyncStatus(),
-                                smbDvr = SmbDvrUiState(),
-                                activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                use24HourTime = true,
-                                activeLocale = Locale.ENGLISH,
-                                onConfigureSmbDvr = {},
-                                onSaveSyncConfig = { _, _, _ -> true },
-                                onTestConnection = {},
-                                onSyncNow = {},
-                                syncPinOwner = null,
-                                hasParentOrAdminPin = false,
-                                onConfirmProfileSync = { _, _ -> UserSyncResult.NotConfigured },
-                                onDismissProfileSync = {},
-                                onClearSync = {},
-                                personalizationHealth = partial,
-                                onRepairPersonalization = { w, f, keep -> repairCalls += Triple(w, f, keep) },
-                            )
-                        }
-                    }
-                }
+            setDialbirdContent {
+                UserSyncSettingsCard(
+                    syncConfig = UserSyncConfig(),
+                    syncStatus = UserSyncStatus(),
+                    smbDvr = SmbDvrUiState(),
+                    activeTimeZone = TimeZone.getTimeZone("UTC"),
+                    use24HourTime = true,
+                    activeLocale = Locale.ENGLISH,
+                    onConfigureSmbDvr = {},
+                    onSaveSyncConfig = { _, _, _ -> true },
+                    onTestConnection = {},
+                    onSyncNow = {},
+                    syncPinOwner = null,
+                    hasParentOrAdminPin = false,
+                    onConfirmProfileSync = { _, _ -> UserSyncResult.NotConfigured },
+                    onDismissProfileSync = {},
+                    onClearSync = {},
+                    personalizationHealth = partial,
+                    onRepairPersonalization = { w, f, keep -> repairCalls += Triple(w, f, keep) },
+                )
             }
             waitForIdle()
             onNodeWithText(partialHint).assertIsDisplayed()
@@ -988,8 +919,8 @@ class Round2SharedUiRemediationTest {
             subtitleSidecarsJson = OfflineSidecarCodec.encode(listOf(missingForcedSub)),
         )
         val english = ComposeResourceStrings { "en" }
-        val expectedSubWarning = checkNotNull(VodDownloadManager.missingMandatorySubtitleWarning(completedMissingSub))
-        assertEquals(expectedSubWarning, english.offlineSubtitleWarning(completedMissingSub))
+        val expectedSubWarning = checkNotNull(english.offlineSubtitleWarning(completedMissingSub))
+        assertEquals("Required offline subtitle unavailable: French Forced (forced)", expectedSubWarning)
         val spanish = ComposeResourceStrings { "es" }
         val twoTracks = completedMissingSub.copy(
             subtitleSidecarsJson = OfflineSidecarCodec.encode(listOf(
@@ -1016,22 +947,17 @@ class Round2SharedUiRemediationTest {
             setContent {
                 val ctx = LocalPlatformContext.current
                 val loader = androidx.compose.runtime.remember(ctx) { coil3.ImageLoader.Builder(ctx).build() }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(880.dp, 540.dp)) {
-                            VodDownloadsBody(
-                                downloads = listOf(completedMissingSub),
-                                subtitleWarning = english::offlineSubtitleWarning,
-                                imageLoader = loader,
-                                onPause = {},
-                                onResume = {},
-                                onPlayOffline = {},
-                                onDelete = {},
-                            )
-                        }
+                DialbirdUiTestHost {
+                    Box(Modifier.size(880.dp, 540.dp)) {
+                        VodDownloadsBody(
+                            downloads = listOf(completedMissingSub),
+                            subtitleWarning = english::offlineSubtitleWarning,
+                            imageLoader = loader,
+                            onPause = {},
+                            onResume = {},
+                            onPlayOffline = {},
+                            onDelete = {},
+                        )
                     }
                 }
             }
@@ -1050,68 +976,61 @@ class Round2SharedUiRemediationTest {
         )
         withTestDialbirdStore(sourceId = "src-osd", channels = listOf(ch)) { store, _ ->
             runDesktopComposeUiTest(width = 1280, height = 720) {
-                setContent {
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides false,
-                        LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                    ) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            PlayerBottomOsdBar(
-                                viewModel = store,
-                                state = store.uiState.value,
-                                sp = ActivePlaybackState(isSinglePlayerOpen = true, isLiveStream = false),
-                                playbackSessionKey = "sess-p04",
-                                activeChannel = ch,
-                                activeEpgProgs = emptyList(),
-                                isFavorite = false,
-                                prevAdjacentEpisode = null,
-                                nextAdjacentEpisode = null,
-                                adjacentEpisodeCount = 0,
-                                progressState = PlayerProgressState(),
-                                isRtl = false,
-                                canForceOrientation = false,
-                                seekMinus15Label = "-15s",
-                                seekPlus15Label = "+15s",
-                                trickplayImageLoader = null,
-                                trickplayCacheScope = "",
-                                tvTimelineFocusRequester = FocusRequester(),
-                                playPauseFocusRequester = FocusRequester(),
-                                osdMiniGuideFocus = FocusRequester(),
-                                osdRecordFocus = FocusRequester(),
-                                osdBroadcastsFocus = FocusRequester(),
-                                osdAudioFocus = FocusRequester(),
-                                osdCaptionsFocus = FocusRequester(),
-                                osdOptionsFocus = FocusRequester(),
-                                osdGoBackFocus = FocusRequester(),
-                                osdEpisodesFocus = FocusRequester(),
-                                osdVariantsFocus = FocusRequester(),
-                                osdChaptersFocus = FocusRequester(),
-                                onBumpOsdTimer = {},
-                                onRememberFocusTarget = {},
-                                moreControlsExpanded = false,
-                                onToggleMore = {},
-                                onSeekTo = {},
-                                onSeekRelative = { _, _ -> },
-                                onJumpToLive = {},
-                                onStartOver = {},
-                                onOpenGoBackTo = {},
-                                onOpenMiniGuide = {},
-                                onOpenRecordDialog = {},
-                                onOpenBroadcastPicker = {},
-                                onOpenEpisodeSwitcher = {},
-                                onOpenStreamVariants = {},
-                                onOpenChapters = {},
-                                onOpenAudioTracks = {},
-                                onOpenCaptionsTracks = {},
-                                onOpenOptions = {},
-                                onRotatePlayback = {},
-                                onLockControls = {},
-                                onEnterPip = {},
-                                onBoundsMeasured = { _, _ -> },
-                                unavailableSubtitleNote = expectedSubWarning,
-                            )
-                        }
-                    }
+                setDialbirdContent {
+                    PlayerBottomOsdBar(
+                        viewModel = store,
+                        state = store.uiState.value,
+                        sp = ActivePlaybackState(isSinglePlayerOpen = true, isLiveStream = false),
+                        playbackSessionKey = "sess-p04",
+                        activeChannel = ch,
+                        activeEpgProgs = emptyList(),
+                        isFavorite = false,
+                        prevAdjacentEpisode = null,
+                        nextAdjacentEpisode = null,
+                        adjacentEpisodeCount = 0,
+                        progressState = PlayerProgressState(),
+                        isRtl = false,
+                        canForceOrientation = false,
+                        seekMinus15Label = "-15s",
+                        seekPlus15Label = "+15s",
+                        trickplayImageLoader = null,
+                        trickplayCacheScope = "",
+                        tvTimelineFocusRequester = FocusRequester(),
+                        playPauseFocusRequester = FocusRequester(),
+                        osdMiniGuideFocus = FocusRequester(),
+                        osdRecordFocus = FocusRequester(),
+                        osdBroadcastsFocus = FocusRequester(),
+                        osdAudioFocus = FocusRequester(),
+                        osdCaptionsFocus = FocusRequester(),
+                        osdOptionsFocus = FocusRequester(),
+                        osdGoBackFocus = FocusRequester(),
+                        osdEpisodesFocus = FocusRequester(),
+                        osdVariantsFocus = FocusRequester(),
+                        osdChaptersFocus = FocusRequester(),
+                        onBumpOsdTimer = {},
+                        onRememberFocusTarget = {},
+                        moreControlsExpanded = false,
+                        onToggleMore = {},
+                        onSeekTo = {},
+                        onSeekRelative = { _, _ -> },
+                        onJumpToLive = {},
+                        onStartOver = {},
+                        onOpenGoBackTo = {},
+                        onOpenMiniGuide = {},
+                        onOpenRecordDialog = {},
+                        onOpenBroadcastPicker = {},
+                        onOpenEpisodeSwitcher = {},
+                        onOpenStreamVariants = {},
+                        onOpenChapters = {},
+                        onOpenAudioTracks = {},
+                        onOpenCaptionsTracks = {},
+                        onOpenOptions = {},
+                        onRotatePlayback = {},
+                        onLockControls = {},
+                        onEnterPip = {},
+                        onBoundsMeasured = { _, _ -> },
+                        unavailableSubtitleNote = expectedSubWarning,
+                    )
                 }
                 waitForIdle()
                 onNodeWithText(osdPrefix).assertIsDisplayed()
@@ -1184,25 +1103,16 @@ class Round2SharedUiRemediationTest {
         val linkedCalls = mutableListOf<Pair<List<String>, String>>()
 
         runDesktopComposeUiTest(width = 640, height = 360) {
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            WorkCopyChooserDialog(
-                                group = mainGroup,
-                                allWorkCopyGroups = listOf(mainGroup, jfGroup),
-                                onPlayCopy = { _, _ -> },
-                                onLinkCopies = { keys, targetId -> linkedCalls += keys to targetId },
-                                onUngroupCopy = {},
-                                onResetGrouping = {},
-                                onDismiss = {},
-                            )
-                        }
-                    }
-                }
+            setDialbirdContent {
+                WorkCopyChooserDialog(
+                    group = mainGroup,
+                    allWorkCopyGroups = listOf(mainGroup, jfGroup),
+                    onPlayCopy = { _, _ -> },
+                    onLinkCopies = { keys, targetId -> linkedCalls += keys to targetId },
+                    onUngroupCopy = {},
+                    onResetGrouping = {},
+                    onDismiss = {},
+                )
             }
             waitForIdle()
             onNode(hasScrollToIndexAction()).performScrollToNode(hasText(linkAnotherBtn))
@@ -1306,19 +1216,17 @@ class Round2SharedUiRemediationTest {
         val quarantinedBody = runBlocking { getString(Res.string.recordings_dispatcharr_quarantined_body) }
 
         runDesktopComposeUiTest(width = 960, height = 600) {
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    PendingDispatcharrBookingCard(
-                        booking = base,
-                        zone = TimeZone.getTimeZone("UTC"),
-                        use24HourTime = true,
-                        activeLocale = Locale.ENGLISH,
-                        mutationRestricted = false,
-                        onRecheck = {},
-                        onRetry = {},
-                        onDismiss = {},
-                    )
-                }
+            setDialbirdContent {
+                PendingDispatcharrBookingCard(
+                    booking = base,
+                    zone = TimeZone.getTimeZone("UTC"),
+                    use24HourTime = true,
+                    activeLocale = Locale.ENGLISH,
+                    mutationRestricted = false,
+                    onRecheck = {},
+                    onRetry = {},
+                    onDismiss = {},
+                )
             }
             waitForIdle()
             onNodeWithText(recheckBtn).assertIsDisplayed()
@@ -1327,19 +1235,17 @@ class Round2SharedUiRemediationTest {
         }
 
         runDesktopComposeUiTest(width = 960, height = 600) {
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    PendingDispatcharrBookingCard(
-                        booking = base.copy(status = DispatcharrPendingBookingEntity.STATUS_QUARANTINED),
-                        zone = TimeZone.getTimeZone("UTC"),
-                        use24HourTime = true,
-                        activeLocale = Locale.ENGLISH,
-                        mutationRestricted = true,
-                        onRecheck = {},
-                        onRetry = {},
-                        onDismiss = {},
-                    )
-                }
+            setDialbirdContent {
+                PendingDispatcharrBookingCard(
+                    booking = base.copy(status = DispatcharrPendingBookingEntity.STATUS_QUARANTINED),
+                    zone = TimeZone.getTimeZone("UTC"),
+                    use24HourTime = true,
+                    activeLocale = Locale.ENGLISH,
+                    mutationRestricted = true,
+                    onRecheck = {},
+                    onRetry = {},
+                    onDismiss = {},
+                )
             }
             waitForIdle()
             val bodyNode = onNodeWithText(quarantinedBody).assertIsDisplayed().fetchSemanticsNode()
@@ -1378,15 +1284,10 @@ class Round2SharedUiRemediationTest {
             runDesktopComposeUiTest(width = 1280, height = 900) {
                 setContent {
                     val reporter = { cid: String, sid: String -> store.onChannelLogoLoadFailed(cid, sid) }
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides false,
-                        LocalChannelLogoLoadFailureReporter provides reporter,
-                    ) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            reporter("ch-diag-1", "src-diag")
-                            reporter("ch-diag-1", "src-diag")
-                            ProviderDiagnosticsPanel(state = stateWithDiag, viewModel = store)
-                        }
+                    DialbirdUiTestHost(extraLocals = listOf(LocalChannelLogoLoadFailureReporter provides reporter)) {
+                        reporter("ch-diag-1", "src-diag")
+                        reporter("ch-diag-1", "src-diag")
+                        ProviderDiagnosticsPanel(state = stateWithDiag, viewModel = store)
                     }
                 }
                 waitForIdle()

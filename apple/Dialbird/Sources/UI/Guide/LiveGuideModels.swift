@@ -16,6 +16,15 @@ struct AppleGuideProgramSearchKey: Equatable {
     let replaysOnly: Bool
     let bucket: String?
     var hiddenUnhealthy: Set<String> = []
+
+    func matchesSearchContext(query: String, queryRevision: UInt64, state st: MainUiState) -> Bool {
+        self.query == query &&
+            self.queryRevision == queryRevision &&
+            profileId == st.activeProfile.id &&
+            rules == st.effectiveParentRules &&
+            hiddenUnhealthy == (st.showUnhealthyFeeds ? [] : st.unhealthyChannelIds) &&
+            epgRevision == st.epgRevision
+    }
 }
 
 struct AppleGuideProgramSearchSnapshot {
@@ -27,10 +36,6 @@ struct AppleGuideProgramSearchSnapshot {
         self.key = key
         self.hits = hits
         self.liveNowHits = liveNowHits
-    }
-
-    func results(for currentKey: AppleGuideProgramSearchKey) -> [EpgSearchResult] {
-        key == currentKey ? hits : []
     }
 }
 
@@ -117,18 +122,9 @@ struct GuideTimelineGeometry: Equatable {
         return nowSec - ((minute % 30) * 60 + second)
     }
 
-    /// UTC-aligned window start preserved for deterministic callers without an explicit `timeZone`.
-    func windowStart(nowSec: Int64, offsetSteps: Int) -> Int64 {
-        (nowSec / slotSeconds + Int64(offsetSteps)) * slotSeconds
-    }
-
     /// Local-timezone-aligned window start (`A-PARITY-1`).
     func windowStart(nowSec: Int64, offsetSteps: Int, timeZone: TimeZone) -> Int64 {
         localSlotFloorSec(nowSec: nowSec, timeZone: timeZone) + Int64(offsetSteps) * slotSeconds
-    }
-
-    func offsetSteps(to epochSec: Int64, nowSec: Int64) -> Int {
-        Int(max(-336, min(336, epochSec / slotSeconds - nowSec / slotSeconds)))
     }
 
     func offsetSteps(to epochSec: Int64, nowSec: Int64, timeZone: TimeZone) -> Int {
@@ -149,13 +145,6 @@ struct GuideTimelineGeometry: Equatable {
         }
         let targetSec = Int64(targetDate.timeIntervalSince1970.rounded())
         return Int(Self.floorDiv(targetSec - slotFloorSec, slotSeconds))
-    }
-
-    /// Day deltas from +2..+6 covered by a guide ending at `guideEndSec`.
-    func laterDays(slotFloorSec: Int64, timeZone: TimeZone, guideEndSec: Int64) -> [Int] {
-        (2...6).filter { delta in
-            slotFloorSec + Int64(dayJumpStep(slotFloorSec: slotFloorSec, timeZone: timeZone, dayDelta: delta)) * slotSeconds < guideEndSec
-        }
     }
 
     /// Highlights "Now" (`dayDelta == 0`) only at offset 0; highlights relative day pills by local calendar day.
@@ -224,10 +213,6 @@ struct GuideTimelineGeometry: Equatable {
         return rightToLeft ? min(0, viewport.maxX - columnWidth) : max(0, viewport.minX)
     }
 
-    func slotHeaderX(slotIndex: Int) -> CGFloat {
-        timelineOriginX + CGFloat(slotIndex) * slotWidth
-    }
-
     func clampedOffsetX(for epochSec: Int64, windowStart: Int64) -> CGFloat? {
         let windowEnd = windowStart + windowDurationSeconds
         guard epochSec >= windowStart && epochSec <= windowEnd else { return nil }
@@ -257,11 +242,6 @@ struct AppleGuideReplayReturn: Equatable {
     let sequence: Int32
     let target: AppleGuideProgramFocusKey
     var hasProgram: Bool { target.programStartEpochSec != AppleGuideProgramFocusKey.emptyRow }
-
-    func offsetSteps(nowSec: Int64, geometry: GuideTimelineGeometry) -> Int {
-        guard hasProgram else { return 0 }
-        return geometry.offsetSteps(to: target.programStartEpochSec, nowSec: nowSec)
-    }
 
     func offsetSteps(nowSec: Int64, geometry: GuideTimelineGeometry, timeZone: TimeZone) -> Int {
         guard hasProgram else { return 0 }

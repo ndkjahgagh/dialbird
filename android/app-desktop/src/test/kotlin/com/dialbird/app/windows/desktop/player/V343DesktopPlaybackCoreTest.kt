@@ -122,21 +122,21 @@ class V343DesktopPlaybackCoreTest {
                 listOf(InetAddress.getByAddress(hostname, byteArrayOf(192.toByte(), 168.toByte(), 1, 50)))
         }
         // Multicast udp/rtp: no DNS lookup is needed (failing resolver still allows).
-        assertTrue(LibMpvPlaybackEngine.isAllowedNativeNetworkTarget("udp://239.0.0.1:5000", false, failingDns))
-        assertTrue(LibMpvPlaybackEngine.isAllowedNativeNetworkTarget("udp://@239.1.1.1:1234", false, failingDns))
-        assertTrue(LibMpvPlaybackEngine.isAllowedNativeNetworkTarget("rtp://@232.1.2.3:5004", false, failingDns))
+        assertTrue(MpvSlotSecurity.isAllowedNativeNetworkTarget("udp://239.0.0.1:5000", false, failingDns))
+        assertTrue(MpvSlotSecurity.isAllowedNativeNetworkTarget("udp://@239.1.1.1:1234", false, failingDns))
+        assertTrue(MpvSlotSecurity.isAllowedNativeNetworkTarget("rtp://@232.1.2.3:5004", false, failingDns))
         // Local-scope groups (239.255/16 is the RFC 2365 IPv4 Local Scope) follow the private-LAN switch.
-        assertTrue(LibMpvPlaybackEngine.isAllowedNativeNetworkTarget("rtp://@239.255.0.1:5004", true, failingDns))
+        assertTrue(MpvSlotSecurity.isAllowedNativeNetworkTarget("rtp://@239.255.0.1:5004", true, failingDns))
         // Credentialed hosts are validated on the host part.
-        assertTrue(LibMpvPlaybackEngine.isAllowedNativeNetworkTarget("rtsp://user:p%40ss@cam.lan:8554/live", true, lanDns))
-        assertTrue(LibMpvPlaybackEngine.isAllowedNativeNetworkTarget("srt://user:pass@192.168.1.50:9000", true, lanDns))
-        assertFalse(LibMpvPlaybackEngine.isAllowedNativeNetworkTarget("rtsp://user:pass@cam.lan/live", false, lanDns))
-        assertFalse(LibMpvPlaybackEngine.isAllowedNativeNetworkTarget("rtsp://user:pass@example.invalid/live", true, failingDns))
+        assertTrue(MpvSlotSecurity.isAllowedNativeNetworkTarget("rtsp://user:p%40ss@cam.lan:8554/live", true, lanDns))
+        assertTrue(MpvSlotSecurity.isAllowedNativeNetworkTarget("srt://user:pass@192.168.1.50:9000", true, lanDns))
+        assertFalse(MpvSlotSecurity.isAllowedNativeNetworkTarget("rtsp://user:pass@cam.lan/live", false, lanDns))
+        assertFalse(MpvSlotSecurity.isAllowedNativeNetworkTarget("rtsp://user:pass@example.invalid/live", true, failingDns))
         // Malformed / missing hosts and bad ports.
-        assertFalse(LibMpvPlaybackEngine.isAllowedNativeNetworkTarget("udp://@:1234", false, failingDns))
-        assertFalse(LibMpvPlaybackEngine.isAllowedNativeNetworkTarget("udp://239.0.0.1:99999", false, failingDns))
-        assertFalse(LibMpvPlaybackEngine.isAllowedNativeNetworkTarget("http://239.0.0.1/", false, failingDns))
-        assertFalse(LibMpvPlaybackEngine.isAllowedNativeNetworkTarget("udp://224.0.0.1\\x:5000", false, failingDns))
+        assertFalse(MpvSlotSecurity.isAllowedNativeNetworkTarget("udp://@:1234", false, failingDns))
+        assertFalse(MpvSlotSecurity.isAllowedNativeNetworkTarget("udp://239.0.0.1:99999", false, failingDns))
+        assertFalse(MpvSlotSecurity.isAllowedNativeNetworkTarget("http://239.0.0.1/", false, failingDns))
+        assertFalse(MpvSlotSecurity.isAllowedNativeNetworkTarget("udp://224.0.0.1\\x:5000", false, failingDns))
     }
 
     // ---------------------------------------------------------------- D-25
@@ -165,21 +165,21 @@ class V343DesktopPlaybackCoreTest {
         assertFalse("libmpv loaded fine: no persistent reinstall/antivirus banner", event.isEngineLibraryUnavailable)
         assertEquals(SlotPlaybackStatus.ERROR, outcome.slot?.status)
 
-        assertTrue(LibMpvPlaybackEngine.isEngineLibraryLoadFailure(UnsatisfiedLinkError("libmpv-2.dll not found")))
-        assertTrue(LibMpvPlaybackEngine.isEngineLibraryLoadFailure(IllegalStateException("wrapped", NoClassDefFoundError("com/sun/jna/Native"))))
-        assertFalse(LibMpvPlaybackEngine.isEngineLibraryLoadFailure(IllegalStateException("mpv_create returned null")))
-        assertFalse(LibMpvPlaybackEngine.isEngineLibraryLoadFailure(IllegalStateException("mpv_initialize failed: -1")))
+        assertTrue(MpvSlotSecurity.isEngineLibraryLoadFailure(UnsatisfiedLinkError("libmpv-2.dll not found")))
+        assertTrue(MpvSlotSecurity.isEngineLibraryLoadFailure(IllegalStateException("wrapped", NoClassDefFoundError("com/sun/jna/Native"))))
+        assertFalse(MpvSlotSecurity.isEngineLibraryLoadFailure(IllegalStateException("mpv_create returned null")))
+        assertFalse(MpvSlotSecurity.isEngineLibraryLoadFailure(IllegalStateException("mpv_initialize failed: -1")))
     }
 
     @Test
     fun engineInitFailureMessagePrefersLoaderDiagnosticOnlyForLinkErrors() {
         assertEquals(
             "Video engine (libmpv) failed to start: libmpv-2.dll not found",
-            LibMpvPlaybackEngine.describeEngineInitFailure(UnsatisfiedLinkError("x"), "libmpv-2.dll not found"),
+            MpvSlotSecurity.describeEngineInitFailure(UnsatisfiedLinkError("x"), "libmpv-2.dll not found"),
         )
         assertEquals(
             "Video engine (libmpv) failed to start: Failed or timed out initializing mpv render context",
-            LibMpvPlaybackEngine.describeEngineInitFailure(
+            MpvSlotSecurity.describeEngineInitFailure(
                 IllegalStateException("Failed or timed out initializing mpv render context"),
                 "Loaded LGPL libmpv from C:/x/libmpv-2.dll",
             ),
@@ -227,12 +227,12 @@ class V343DesktopPlaybackCoreTest {
 
     @Test
     fun clearKeyPlanBuildsFfmpegCencOptionsFromHexAndBase64UrlKeys() {
-        assertEquals(DesktopDrmPlan.None, LibMpvPlaybackEngine.resolveDesktopDrmPlan(null))
+        assertEquals(DesktopDrmPlan.None, MpvSlotSecurity.resolveDesktopDrmPlan(null))
         assertEquals(
             DesktopDrmPlan.None,
-            LibMpvPlaybackEngine.resolveDesktopDrmPlan(DrmPlaybackConfig(scheme = DrmScheme.NONE)),
+            MpvSlotSecurity.resolveDesktopDrmPlan(DrmPlaybackConfig(scheme = DrmScheme.NONE)),
         )
-        val single = LibMpvPlaybackEngine.resolveDesktopDrmPlan(
+        val single = MpvSlotSecurity.resolveDesktopDrmPlan(
             DrmPlaybackConfig(
                 scheme = DrmScheme.CLEARKEY,
                 clearKeyPairs = mapOf("0123456789ABCDEF0123456789ABCDEF" to "FEDCBA98-7654-3210-FEDC-BA9876543210"),
@@ -250,7 +250,7 @@ class V343DesktopPlaybackCoreTest {
         assertEquals("0123456789abcdef0123456789abcdef", MpvSlotSecurity.normalizeClearKeyHex(kidB64))
         assertEquals("fedcba9876543210fedcba9876543210", MpvSlotSecurity.normalizeClearKeyHex(keyB64))
 
-        val multi = LibMpvPlaybackEngine.resolveDesktopDrmPlan(
+        val multi = MpvSlotSecurity.resolveDesktopDrmPlan(
             DrmPlaybackConfig(
                 scheme = DrmScheme.CLEARKEY,
                 clearKeyPairs = linkedMapOf(
@@ -266,7 +266,7 @@ class V343DesktopPlaybackCoreTest {
             multi.demuxerLavfOptions,
         )
 
-        val bad = LibMpvPlaybackEngine.resolveDesktopDrmPlan(
+        val bad = MpvSlotSecurity.resolveDesktopDrmPlan(
             DrmPlaybackConfig(scheme = DrmScheme.CLEARKEY, clearKeyPairs = mapOf("0123456789abcdef_0123" to "zz")),
         )
         assertTrue(bad is DesktopDrmPlan.Unsupported)
@@ -286,32 +286,32 @@ class V343DesktopPlaybackCoreTest {
             hasMediaItem = true,
             isConnecting = false,
         )
-        val stalled = LibMpvPlaybackEngine.applyCacheBufferingChange(playing, buffering = true, isEdge = true)
+        val stalled = MpvSlotSecurity.applyCacheBufferingChange(playing, buffering = true, isEdge = true)
         assertEquals(SlotPlaybackStatus.BUFFERING, stalled.status)
         assertTrue(stalled.isBuffering)
         assertFalse(stalled.isPlaying)
-        assertTrue(LibMpvPlaybackEngine.isCacheBufferingDispatchable(stalled))
+        assertTrue(MpvSlotSecurity.isCacheBufferingDispatchable(stalled))
 
-        val recovered = LibMpvPlaybackEngine.applyCacheBufferingChange(stalled, buffering = false, isEdge = true)
+        val recovered = MpvSlotSecurity.applyCacheBufferingChange(stalled, buffering = false, isEdge = true)
         assertEquals(SlotPlaybackStatus.READY, recovered.status)
         assertFalse(recovered.isBuffering)
         assertTrue(recovered.isPlaying)
 
         // Non-edge updates (core-idle re-evaluations) never change the reported status.
-        val noEdge = LibMpvPlaybackEngine.applyCacheBufferingChange(playing, buffering = true, isEdge = false)
+        val noEdge = MpvSlotSecurity.applyCacheBufferingChange(playing, buffering = true, isEdge = false)
         assertEquals(SlotPlaybackStatus.READY, noEdge.status)
 
         // While still connecting (before FILE_LOADED) and in terminal states, status is left alone and not dispatched.
         val connecting = playing.copy(status = SlotPlaybackStatus.BUFFERING, isConnecting = true)
         assertEquals(
             SlotPlaybackStatus.BUFFERING,
-            LibMpvPlaybackEngine.applyCacheBufferingChange(connecting, buffering = false, isEdge = true).status,
+            MpvSlotSecurity.applyCacheBufferingChange(connecting, buffering = false, isEdge = true).status,
         )
-        assertFalse(LibMpvPlaybackEngine.isCacheBufferingDispatchable(connecting))
+        assertFalse(MpvSlotSecurity.isCacheBufferingDispatchable(connecting))
         for (terminal in listOf(SlotPlaybackStatus.ERROR, SlotPlaybackStatus.ENDED, SlotPlaybackStatus.IDLE)) {
             val st = playing.copy(status = terminal)
-            assertEquals(terminal, LibMpvPlaybackEngine.applyCacheBufferingChange(st, buffering = true, isEdge = true).status)
-            assertFalse(LibMpvPlaybackEngine.isCacheBufferingDispatchable(st))
+            assertEquals(terminal, MpvSlotSecurity.applyCacheBufferingChange(st, buffering = true, isEdge = true).status)
+            assertFalse(MpvSlotSecurity.isCacheBufferingDispatchable(st))
         }
     }
 }

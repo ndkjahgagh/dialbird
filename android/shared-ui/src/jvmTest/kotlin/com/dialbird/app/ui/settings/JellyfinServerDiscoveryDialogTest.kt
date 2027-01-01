@@ -1,6 +1,5 @@
 package com.dialbird.app.ui.settings
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsEnabled
@@ -14,12 +13,6 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.v2.runComposeUiTest
 import com.dialbird.app.JellyfinUiState
 import com.dialbird.app.jellyfin.JellyfinDiscoveredServer
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
-import com.dialbird.app.ui.PlatformUiBridge
-import com.dialbird.app.ui.ProvidePlatformBackHost
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import java.util.Locale
 import kotlinx.coroutines.CompletableDeferred
@@ -29,6 +22,7 @@ import org.jetbrains.compose.resources.getString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class)
 class JellyfinServerDiscoveryDialogTest {
@@ -42,19 +36,15 @@ class JellyfinServerDiscoveryDialogTest {
         discover: (suspend () -> List<JellyfinDiscoveredServer>)?,
     ) {
         setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides object : PlatformUiBridge {}) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
-                    ProvidePlatformBackHost {
-                        JellyfinConfigDialog(
-                            jellyfinState = state,
-                            onStartQuickConnect = { signIns += it },
-                            onCancelQuickConnect = {},
-                            onSignInPassword = { url, _, _ -> signIns += url },
-                            onDismiss = {},
-                            onDiscoverServers = discover,
-                        )
-                    }
-                }
+            DialbirdUiTestHost(locale = Locale.getDefault()) {
+                JellyfinConfigDialog(
+                    jellyfinState = state,
+                    onStartQuickConnect = { signIns += it },
+                    onCancelQuickConnect = {},
+                    onSignInPassword = { url, _, _ -> signIns += url },
+                    onDismiss = {},
+                    onDiscoverServers = discover,
+                )
             }
         }
         waitForIdle()

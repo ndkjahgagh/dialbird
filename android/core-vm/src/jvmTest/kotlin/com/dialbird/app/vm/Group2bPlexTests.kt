@@ -24,7 +24,7 @@ import com.dialbird.app.store.HostLifecycleCoordinator
 import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.PlexPlatform
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.closeDatabaseAfterWork
@@ -45,7 +45,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -68,12 +67,6 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class Group2bPlexTests {
-    private class FakeUi(initial: MainUiState) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
-
     private class NoopPlayback : PlaybackHost {
         override val activeTarget: ActivePlaybackTarget? = null
         override fun isSinglePlayerOpen(): Boolean = false
@@ -133,7 +126,7 @@ class Group2bPlexTests {
         handler: (Request) -> Response,
         nowMs: Long = 1_700_000_050_000L,
         onSmartDownloadSyncRequested: ((PlexConfig, String, PlexRouteTier) -> Unit)? = null,
-        block: suspend (PlexController, FakeUi, InMemorySecretStore, DialbirdDatabase) -> Unit,
+        block: suspend (PlexController, TestUiStateAccess, InMemorySecretStore, DialbirdDatabase) -> Unit,
     ) = runBlocking {
         val (executor, main) = newDaemonSingleThreadDispatcher("g2b-plex-main")
         Dispatchers.setMain(main)
@@ -144,7 +137,7 @@ class Group2bPlexTests {
         var controller: PlexController? = null
         try {
             val secrets = InMemorySecretStore().apply { setPlexConfig(config) }
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     enabledModules = EnabledAppModules(iptvLive = false, plex = true),
                     modulesConfigured = true,
@@ -332,7 +325,7 @@ class Group2bPlexTests {
             clientIdentifier = "client-1",
         )
         val scrobbleCalled = AtomicBoolean(false)
-        var uiRef: FakeUi? = null
+        var uiRef: TestUiStateAccess? = null
         withController(
             config = cfg,
             plexUi = PlexUiState(detailItem = movie),

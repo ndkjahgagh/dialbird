@@ -9,6 +9,7 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.windows.desktop.player.LibMpvNative
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.app.windows.desktop.player.LinuxEglGlContext
+import com.dialbird.app.windows.desktop.player.MpvSlotSecurity
 import com.sun.jna.Pointer
 import com.sun.jna.ptr.IntByReference
 import com.sun.jna.ptr.PointerByReference
@@ -232,7 +233,7 @@ class Wave3BDesktopSecurityAndEglTest {
             "srt://listener.example.com:9000",
         )
         for (url in allowedRemote) {
-            assertTrue("Expected allowed remote URL: $url", LibMpvPlaybackEngine.isAllowedPlaybackUrl(url))
+            assertTrue("Expected allowed remote URL: $url", MpvSlotSecurity.isAllowedPlaybackUrl(url))
         }
 
         val verifiedLocalOnly = listOf(
@@ -244,17 +245,17 @@ class Wave3BDesktopSecurityAndEglTest {
         for (url in verifiedLocalOnly) {
             assertFalse(
                 "Unverified local/UNC URL must fail closed by default: $url",
-                LibMpvPlaybackEngine.isAllowedPlaybackUrl(url),
+                MpvSlotSecurity.isAllowedPlaybackUrl(url),
             )
             assertTrue(
                 "Expected allowed URL when verified local: $url",
-                LibMpvPlaybackEngine.isAllowedPlaybackUrl(url, isVerifiedLocalFile = true),
+                MpvSlotSecurity.isAllowedPlaybackUrl(url, isVerifiedLocalFile = true),
             )
         }
         // Public/WAN UNC must remain rejected even with isVerifiedLocalFile = true (prevents NetNTLMv2 leak)
         assertFalse(
             "WAN UNC must be blocked even if isVerifiedLocalFile = true",
-            LibMpvPlaybackEngine.isAllowedPlaybackUrl("\\\\8.8.8.8\\media\\show.mkv", isVerifiedLocalFile = true),
+            MpvSlotSecurity.isAllowedPlaybackUrl("\\\\8.8.8.8\\media\\show.mkv", isVerifiedLocalFile = true),
         )
 
         val blocked = listOf(
@@ -275,7 +276,7 @@ class Wave3BDesktopSecurityAndEglTest {
             "http://bad.example.com/stream\nfile",
         )
         for (url in blocked) {
-            assertFalse("Expected blocked URL: $url", LibMpvPlaybackEngine.isAllowedPlaybackUrl(url))
+            assertFalse("Expected blocked URL: $url", MpvSlotSecurity.isAllowedPlaybackUrl(url))
         }
 
         // 2. mpv security options
@@ -288,7 +289,7 @@ class Wave3BDesktopSecurityAndEglTest {
             val parsedCerts = DesktopCaBundleExporter.validatePemBundleFile(pemFile)
             assertEquals(exported.certificateCount, parsedCerts.size)
 
-            val secOpts = LibMpvPlaybackEngine.buildMpvSecurityOptions(pemFile)
+            val secOpts = MpvSlotSecurity.buildMpvSecurityOptions(pemFile)
             assertEquals("yes", secOpts["tls-verify"])
             assertEquals("no", secOpts["load-unsafe-playlists"])
             assertEquals("no", secOpts["input-default-bindings"])
@@ -296,7 +297,7 @@ class Wave3BDesktopSecurityAndEglTest {
             assertEquals(pemFile.absolutePath, secOpts["tls-ca-file"])
 
             // Without CA bundle, tls-verify STILL remains "yes" (never disabled).
-            val optsNoCa = LibMpvPlaybackEngine.buildMpvSecurityOptions(null)
+            val optsNoCa = MpvSlotSecurity.buildMpvSecurityOptions(null)
             assertEquals("yes", optsNoCa["tls-verify"])
             assertNull(optsNoCa["tls-ca-file"])
 

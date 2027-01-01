@@ -10,12 +10,14 @@ import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.DesktopPlatformPaths
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.PlayerEngineConfig
-import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
+import com.dialbird.app.windows.desktop.player.MpvAudioMatrix
+import com.dialbird.app.windows.desktop.player.MpvHdrMetadataExtractor
 import com.dialbird.app.windows.desktop.player.MpvSlotSecurity
 import com.sun.jna.Platform
 import kotlinx.coroutines.runBlocking
@@ -33,7 +35,7 @@ class DesktopV34PlexTest {
     fun buildDesktopAudioOptionsAppliesWasapiExclusiveDtsHdOrderingTrueHdAndSoftwarePcm() {
         // 1. HDMI_PASSTHROUGH with DTS + DTS_HD + AC3 + EAC3 + forceTrueHdPassthrough:
         //    Must emit ao=wasapi, audio-exclusive=yes, and NEVER put `dts` before/with `dts-hd`.
-        val fullPassthrough = LibMpvPlaybackEngine.buildDesktopAudioOptions(
+        val fullPassthrough = MpvAudioMatrix.buildDesktopAudioOptions(
             PlayerEngineConfig(
                 audioOutputMode = AudioOutputMode.HDMI_PASSTHROUGH,
                 forceTrueHdPassthrough = true,
@@ -56,7 +58,7 @@ class DesktopV34PlexTest {
         assertEquals("lavrresample:o=[surround_mix_level=1]", fullPassthrough["af-defaults"])
 
         // 2. AUTO mode with DTS_HD enabled but TrueHD disabled -> no truehd token, no lossy dts token.
-        val autoNoTrueHd = LibMpvPlaybackEngine.buildDesktopAudioOptions(
+        val autoNoTrueHd = MpvAudioMatrix.buildDesktopAudioOptions(
             PlayerEngineConfig(
                 audioOutputMode = AudioOutputMode.AUTO,
                 forceTrueHdPassthrough = false,
@@ -72,7 +74,7 @@ class DesktopV34PlexTest {
         assertEquals("ac3,dts-hd", autoNoTrueHd["audio-spdif"])
 
         // 3. DTS only (without DTS_HD) emits `dts`; TRUEHD codec alone enables `truehd`.
-        val dtsOnlyAndTrueHd = LibMpvPlaybackEngine.buildDesktopAudioOptions(
+        val dtsOnlyAndTrueHd = MpvAudioMatrix.buildDesktopAudioOptions(
             PlayerEngineConfig(
                 audioOutputMode = AudioOutputMode.AUTO,
                 forceTrueHdPassthrough = false,
@@ -85,7 +87,7 @@ class DesktopV34PlexTest {
         assertEquals("dts,truehd", dtsOnlyAndTrueHd["audio-spdif"])
 
         // 4. SOFTWARE_PCM disables S/PDIF and exclusive mode, keeping 7.1 PCM + stability guards.
-        val swPcm = LibMpvPlaybackEngine.buildDesktopAudioOptions(
+        val swPcm = MpvAudioMatrix.buildDesktopAudioOptions(
             PlayerEngineConfig(
                 audioOutputMode = AudioOutputMode.SOFTWARE_PCM,
                 forceTrueHdPassthrough = true,
@@ -106,7 +108,7 @@ class DesktopV34PlexTest {
         assertEquals("lavrresample:o=[surround_mix_level=1]", swPcm["af-defaults"])
 
         // 5. stereoDownmix disables S/PDIF and selects stereo channel layout even if HDMI_PASSTHROUGH was set.
-        val stereoDownmix = LibMpvPlaybackEngine.buildDesktopAudioOptions(
+        val stereoDownmix = MpvAudioMatrix.buildDesktopAudioOptions(
             PlayerEngineConfig(
                 audioOutputMode = AudioOutputMode.HDMI_PASSTHROUGH,
                 stereoDownmix = true,
@@ -118,14 +120,14 @@ class DesktopV34PlexTest {
         assertEquals("stereo", stereoDownmix["audio-channels"])
 
         // 6. DoviProfile7Mode GPU / libplacebo HDR options.
-        val forceHdr10 = LibMpvPlaybackEngine.buildDesktopVideoHdrOptions(
+        val forceHdr10 = MpvHdrMetadataExtractor.buildDesktopVideoHdrOptions(
             PlayerEngineConfig(doviProfile7Mode = DoviProfile7Mode.FORCE_HDR10),
         )
         assertEquals("no", forceHdr10["target-colorspace-hint"])
         assertEquals("bt.2446a", forceHdr10["tone-mapping"])
         assertEquals("", forceHdr10["vf"])
 
-        val defaultHdr = LibMpvPlaybackEngine.buildDesktopVideoHdrOptions(
+        val defaultHdr = MpvHdrMetadataExtractor.buildDesktopVideoHdrOptions(
             PlayerEngineConfig(doviProfile7Mode = DoviProfile7Mode.CONVERT_TO_8_1),
         )
         assertEquals("yes", defaultHdr["target-colorspace-hint"])
@@ -211,7 +213,7 @@ class DesktopV34PlexTest {
     @Test
     fun rewritePlexDirectForMpvRewritesPlexDirectToIpWithVerifyHostAndPassesThroughRegularUrls() {
         val plexDirectUrl = "https://192-168-0-50.abcd1234ef.plex.direct:32400/library/parts/99/file.mkv?X-Plex-Token=secret"
-        val (rewrittenHttps, verifyHostHttps) = LibMpvPlaybackEngine.rewritePlexDirectForMpv(plexDirectUrl)
+        val (rewrittenHttps, verifyHostHttps) = LanHostAddressPolicy.rewritePlexDirectForMpv(plexDirectUrl)
         assertEquals(
             "https://192.168.0.50:32400/library/parts/99/file.mkv?X-Plex-Token=secret",
             rewrittenHttps,
@@ -219,18 +221,18 @@ class DesktopV34PlexTest {
         assertEquals("192-168-0-50.abcd1234ef.plex.direct", verifyHostHttps)
 
         val plexDirectHttp = "http://100-64-12-34.abcd1234ef.plex.direct:32400/identity"
-        val (rewrittenHttp, verifyHostHttp) = LibMpvPlaybackEngine.rewritePlexDirectForMpv(plexDirectHttp)
+        val (rewrittenHttp, verifyHostHttp) = LanHostAddressPolicy.rewritePlexDirectForMpv(plexDirectHttp)
         assertEquals("http://100.64.12.34:32400/identity", rewrittenHttp)
         assertNull("HTTP URLs must not emit TLS verifyhost", verifyHostHttp)
 
         val regularUrl = "https://media.example.com:32400/library/parts/99/file.mkv"
-        val (regularOut, regularVerifyHost) = LibMpvPlaybackEngine.rewritePlexDirectForMpv(regularUrl)
+        val (regularOut, regularVerifyHost) = LanHostAddressPolicy.rewritePlexDirectForMpv(regularUrl)
         assertEquals(regularUrl, regularOut)
         assertNull(regularVerifyHost)
 
         // A public server or relay may choose the server by TLS name, which an IP literal would drop.
         val publicUrl = "https://203-0-113-20.abcd1234ef.plex.direct:8443/video/:/transcode/universal/start.m3u8"
-        assertEquals(publicUrl to null, LibMpvPlaybackEngine.rewritePlexDirectForMpv(publicUrl))
+        assertEquals(publicUrl to null, LanHostAddressPolicy.rewritePlexDirectForMpv(publicUrl))
     }
 
     @Test

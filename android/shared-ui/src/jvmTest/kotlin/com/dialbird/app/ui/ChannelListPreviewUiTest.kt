@@ -3,7 +3,6 @@ package com.dialbird.app.ui
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,8 +44,6 @@ import com.dialbird.app.ui.guide.GuideAutoPreviewPolicy
 import com.dialbird.app.ui.guide.ProgramDetailHost
 import com.dialbird.app.ui.guide.TvGuideScreen
 import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.vod.FocusLibrarySearch
 import com.dialbird.app.ui.vod.LibrarySearchTarget
 import com.dialbird.app.ui.vod.LocalLibrarySearch
@@ -107,21 +104,19 @@ class ChannelListPreviewUiTest {
         val stage = mutableStateOf("first")
         val enabled = mutableStateOf(true)
         setContent {
-            CompositionLocalProvider(LocalLibrarySearch provides tracker) {
-                DialbirdAppTheme {
-                    androidx.compose.foundation.layout.Column {
-                        androidx.compose.material3.Button(onClick = {}, modifier = Modifier.focusRequester(fallback)) {
-                            androidx.compose.material3.Text("Header")
-                        }
+            DialbirdUiTestHost(locale = null, extraLocals = listOf(LocalLibrarySearch provides tracker)) {
+                androidx.compose.foundation.layout.Column {
+                    androidx.compose.material3.Button(onClick = {}, modifier = Modifier.focusRequester(fallback)) {
+                        androidx.compose.material3.Text("Header")
+                    }
+                    androidx.compose.material3.Button(
+                        onClick = {}, modifier = Modifier.observeLibraryEntry(nested).focusRequester(nested),
+                    ) { androidx.compose.material3.Text("Body") }
+                    if (stage.value.isNotEmpty()) androidx.compose.runtime.key(stage.value) {
                         androidx.compose.material3.Button(
-                            onClick = {}, modifier = Modifier.observeLibraryEntry(nested).focusRequester(nested),
-                        ) { androidx.compose.material3.Text("Body") }
-                        if (stage.value.isNotEmpty()) androidx.compose.runtime.key(stage.value) {
-                            androidx.compose.material3.Button(
-                                onClick = {}, enabled = enabled.value,
-                                modifier = Modifier.observeLibraryEntry(entry, enabled.value).focusRequester(entry),
-                            ) { androidx.compose.material3.Text(stage.value) }
-                        }
+                            onClick = {}, enabled = enabled.value,
+                            modifier = Modifier.observeLibraryEntry(entry, enabled.value).focusRequester(entry),
+                        ) { androidx.compose.material3.Text(stage.value) }
                     }
                 }
             }
@@ -155,21 +150,15 @@ class ChannelListPreviewUiTest {
             val visible = mutableStateOf(true)
             val state = store.uiState.value.copy(isTvDevice = true, activeSection = NavSection.VOD_LIBRARY)
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalLibrarySearch provides tracker,
-                    LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        val modules = state.enabledModules.copy(
-                            iptvLive = false, sportsHub = false, dvrRecordings = false,
-                            iptvVod = !plexOnly.value, plex = true, jellyfin = false,
-                        )
-                        if (visible.value) OnDemandScreen(
-                            state.copy(enabledModules = modules), store,
-                            isPhoneCompact = false, contentEntryFocusRequester = entry,
-                        )
-                    }
+                DialbirdUiTestHost(isTv = true, extraLocals = listOf(LocalLibrarySearch provides tracker)) {
+                    val modules = state.enabledModules.copy(
+                        iptvLive = false, sportsHub = false, dvrRecordings = false,
+                        iptvVod = !plexOnly.value, plex = true, jellyfin = false,
+                    )
+                    if (visible.value) OnDemandScreen(
+                        state.copy(enabledModules = modules), store,
+                        isPhoneCompact = false, contentEntryFocusRequester = entry,
+                    )
                 }
             }
             for (single in listOf(false, true, false)) {
@@ -194,20 +183,18 @@ class ChannelListPreviewUiTest {
         val header = FocusRequester()
         val mounted = mutableStateOf(false)
         setContent {
-            CompositionLocalProvider(LocalLibrarySearch provides search) {
-                DialbirdAppTheme {
-                    androidx.compose.runtime.key(server.value) {
-                        val field = remember { FocusRequester() }
-                        FocusLibrarySearch(field, header)
-                        if (mounted.value) {
-                            androidx.compose.foundation.text.BasicTextField(
-                                value = server.value, onValueChange = {}, modifier = Modifier.focusRequester(field),
-                            )
-                        }
+            DialbirdUiTestHost(locale = null, extraLocals = listOf(LocalLibrarySearch provides search)) {
+                androidx.compose.runtime.key(server.value) {
+                    val field = remember { FocusRequester() }
+                    FocusLibrarySearch(field, header)
+                    if (mounted.value) {
+                        androidx.compose.foundation.text.BasicTextField(
+                            value = server.value, onValueChange = {}, modifier = Modifier.focusRequester(field),
+                        )
                     }
-                    androidx.compose.material3.Button(onClick = {}, modifier = Modifier.focusRequester(header)) {
-                        androidx.compose.material3.Text("Library home")
-                    }
+                }
+                androidx.compose.material3.Button(onClick = {}, modifier = Modifier.focusRequester(header)) {
+                    androidx.compose.material3.Text("Library home")
                 }
             }
         }
@@ -249,11 +236,9 @@ class ChannelListPreviewUiTest {
         )
         withChannelListUiEnv(channels = listOf(channel)) { store, _ ->
             setContent {
-                CompositionLocalProvider(LocalDesktopDirectorySearch provides search, LocalIsTvDevice provides false) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.requiredSize(width = 1000.dp, height = 720.dp)) {
-                            DialbirdRootApp(viewModel = store)
-                        }
+                DialbirdUiTestHost(extraLocals = listOf(LocalDesktopDirectorySearch provides search)) {
+                    Box(Modifier.requiredSize(width = 1000.dp, height = 720.dp)) {
+                        DialbirdRootApp(viewModel = store)
                     }
                 }
             }
@@ -291,15 +276,8 @@ class ChannelListPreviewUiTest {
                 epgSearchResults = listOf(com.dialbird.app.EpgSearchResult(channel, event)),
             )
             val height = mutableStateOf(396)
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.requiredSize(864.dp, height.value.dp)) { AllChannelsScreen(state, store) }
-                    }
-                }
+            setDialbirdContent(isTv = true) {
+                Box(Modifier.requiredSize(864.dp, height.value.dp)) { AllChannelsScreen(state, store) }
             }
             val result = onNode(hasText(event.title) and hasClickAction())
             for (available in listOf(396, 519, 520, 521, 649, 650, 651)) {
@@ -344,18 +322,11 @@ class ChannelListPreviewUiTest {
             val input = mutableStateOf(store.uiState.value.copy(
                 visibleChannels = channels, allEnabledChannels = channels, buckets = listOf("Local"),
             ))
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        BrowseGroupsAndOrderDialog(
-                            state = input.value, viewModel = store, reorderGroupName = "Local",
-                            onChangeReorderGroup = {}, onDismiss = {},
-                        )
-                    }
-                }
+            setDialbirdContent(isTv = true) {
+                BrowseGroupsAndOrderDialog(
+                    state = input.value, viewModel = store, reorderGroupName = "Local",
+                    onChangeReorderGroup = {}, onDismiss = {},
+                )
             }
             val move = "Move Alpha down"
             waitUntil(timeoutMillis = 5_000) {
@@ -386,15 +357,8 @@ class ChannelListPreviewUiTest {
                 favoriteOrderIds = listOf("Bravo"), favoriteChannelIds = setOf("Bravo"),
                 recentChannelIds = listOf("Alpha"), previewInGuide = false,
             )
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.requiredSize(864.dp, 396.dp)) { FavoritesScreen(input, store) }
-                    }
-                }
+            setDialbirdContent(isTv = true) {
+                Box(Modifier.requiredSize(864.dp, 396.dp)) { FavoritesScreen(input, store) }
             }
             waitForIdle()
             onNodeWithText("Recently Watched").assertIsDisplayed()
@@ -422,14 +386,9 @@ class ChannelListPreviewUiTest {
                     visibleChannels = channels, directorySearchQuery = "Alpha", ftsSearchChannelIds = matches,
                 ),
             )
-            setContent {
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides bridge) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.requiredSize(1000.dp, 720.dp)) {
-                            AllChannelsScreen(state = input.value, viewModel = store)
-                        }
-                    }
+            setDialbirdContent {
+                Box(Modifier.requiredSize(1000.dp, 720.dp)) {
+                    AllChannelsScreen(state = input.value, viewModel = store)
                 }
             }
             waitUntil(timeoutMillis = 5_000) {
@@ -465,13 +424,8 @@ class ChannelListPreviewUiTest {
                 pendingDirectoryFocusRestore = true,
                 returnToDirectoryFocusSeq = 1,
             )
-            setContent {
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(LocalIsTvDevice provides true, LocalDialbirdPlatformUi provides bridge) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.requiredSize(1000.dp, 720.dp)) { AllChannelsScreen(state = state, viewModel = store) }
-                    }
-                }
+            setDialbirdContent(isTv = true) {
+                Box(Modifier.requiredSize(1000.dp, 720.dp)) { AllChannelsScreen(state = state, viewModel = store) }
             }
             waitUntil(timeoutMillis = 5_000) {
                 onAllNodes(hasText("Station 30.") and isFocused()).fetchSemanticsNodes().isNotEmpty()
@@ -492,15 +446,9 @@ class ChannelListPreviewUiTest {
 
             setContent {
                 val st by store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                            AllChannelsScreen(state = st, viewModel = store)
-                        }
+                DialbirdUiTestHost {
+                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                        AllChannelsScreen(state = st, viewModel = store)
                     }
                 }
             }
@@ -551,15 +499,9 @@ class ChannelListPreviewUiTest {
 
             setContent {
                 val st by store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                            FavoritesScreen(state = st, viewModel = store)
-                        }
+                DialbirdUiTestHost {
+                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                        FavoritesScreen(state = st, viewModel = store)
                     }
                 }
             }
@@ -593,15 +535,9 @@ class ChannelListPreviewUiTest {
 
             setContent {
                 val st by store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                            TvGuideScreen(state = st, viewModel = store)
-                        }
+                DialbirdUiTestHost(isTv = true) {
+                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                        TvGuideScreen(state = st, viewModel = store)
                     }
                 }
             }
@@ -647,15 +583,9 @@ class ChannelListPreviewUiTest {
 
             setContent {
                 val st by store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                            AllChannelsScreen(state = st, viewModel = store)
-                        }
+                DialbirdUiTestHost(isTv = true) {
+                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                        AllChannelsScreen(state = st, viewModel = store)
                     }
                 }
             }
@@ -703,16 +633,10 @@ class ChannelListPreviewUiTest {
 
             setContent {
                 val st by store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                            if (!st.singlePlayer.isSinglePlayerOpen) {
-                                AllChannelsScreen(state = st, viewModel = store)
-                            }
+                DialbirdUiTestHost(isTv = true) {
+                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                        if (!st.singlePlayer.isSinglePlayerOpen) {
+                            AllChannelsScreen(state = st, viewModel = store)
                         }
                     }
                 }
@@ -757,15 +681,9 @@ class ChannelListPreviewUiTest {
 
             setContent {
                 val st by store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                            AllChannelsScreen(state = st, viewModel = store)
-                        }
+                DialbirdUiTestHost(isTv = true) {
+                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                        AllChannelsScreen(state = st, viewModel = store)
                     }
                 }
             }
@@ -810,15 +728,9 @@ class ChannelListPreviewUiTest {
 
             setContent {
                 val st by store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                            TvGuideScreen(state = st, viewModel = store)
-                        }
+                DialbirdUiTestHost(isTv = true) {
+                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                        TvGuideScreen(state = st, viewModel = store)
                     }
                 }
             }
@@ -875,26 +787,22 @@ class ChannelListPreviewUiTest {
             waitUntil(timeoutMillis = 5_000) { saved.itemKey in store.uiState.value.progressByKey }
             val allowCatchup = mutableStateOf(false)
             val open = mutableStateOf(true)
-            setContent {
-                CompositionLocalProvider(LocalIsTvDevice provides false) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        if (open.value) {
-                            ProgramDetailHost(
-                                channel = channel,
-                                program = program,
-                                state = store.uiState.value,
-                                viewModel = store,
-                                nowSec = nowSec,
-                                activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                allowCatchup = allowCatchup.value,
-                                requestNotifyPermission = {},
-                                onRecord = {},
-                                onWatchLive = {},
-                                onOpenChannelOptions = {},
-                                onDismiss = { open.value = false },
-                            )
-                        }
-                    }
+            setDialbirdContent {
+                if (open.value) {
+                    ProgramDetailHost(
+                        channel = channel,
+                        program = program,
+                        state = store.uiState.value,
+                        viewModel = store,
+                        nowSec = nowSec,
+                        activeTimeZone = TimeZone.getTimeZone("UTC"),
+                        allowCatchup = allowCatchup.value,
+                        requestNotifyPermission = {},
+                        onRecord = {},
+                        onWatchLive = {},
+                        onOpenChannelOptions = {},
+                        onDismiss = { open.value = false },
+                    )
                 }
             }
             onNodeWithText("Evening Match").assertExists()

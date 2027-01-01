@@ -1315,7 +1315,7 @@ class V300AuditAndFeaturesRegressionTest {
                 .build()
         }.build()
         val jfGet = JellyfinClient(getFakeHttp)
-        val info = runBlocking { jfGet.probeServerAsync("http://192.168.1.50:8096") }
+        val info = runBlocking { jfGet.probeServerCanonicalAsync("http://192.168.1.50:8096").first }
         assertEquals("Home JF", info.serverName)
         assertEquals(2, getCalls)
         assertNull(retryHeaders[0])
@@ -1598,8 +1598,8 @@ class V300AuditAndFeaturesRegressionTest {
         // Cross-host redirect must NOT overwrite the persisted canonical base URL (P2-33)
         val (_, crossHostUrl) = runBlocking { canonicalClient.probeServerCanonicalAsync("http://jf.example.com:8097") }
         assertEquals("http://jf.example.com:8097", crossHostUrl)
-        // probeServerAsync returns just the JellyfinPublicSystemInfo
-        assertEquals("Canonical JF", runBlocking { canonicalClient.probeServerAsync("http://jf.example.com:8096") }.serverName)
+        // probeServerCanonicalAsync.first returns the JellyfinPublicSystemInfo
+        assertEquals("Canonical JF", runBlocking { canonicalClient.probeServerCanonicalAsync("http://jf.example.com:8096").first }.serverName)
         // HTTPS input redirecting to cleartext HTTP must NOT persist the downgraded HTTP base URL
         val (_, nonDowngradedUrl) = runBlocking { canonicalClient.probeServerCanonicalAsync("https://jf.example.com") }
         assertEquals("https://jf.example.com", nonDowngradedUrl)

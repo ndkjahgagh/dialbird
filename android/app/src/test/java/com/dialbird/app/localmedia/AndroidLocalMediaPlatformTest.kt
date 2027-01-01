@@ -379,11 +379,11 @@ class AndroidLocalMediaPlatformTest {
         )
         assertNull(
             "NTFS ADS ':' in relativePath must be rejected",
-            AndroidLocalMediaPlatform.resolveContainedLocalFile("/tmp", "movie.mkv:hidden"),
+            resolveContainedFile(File("/tmp"), "movie.mkv:hidden"),
         )
         assertNull(
             "Control characters in relativePath must be rejected",
-            AndroidLocalMediaPlatform.resolveContainedLocalFile("/tmp", "movie\u0000.mkv"),
+            resolveContainedFile(File("/tmp"), "movie\u0000.mkv"),
         )
     }
 }

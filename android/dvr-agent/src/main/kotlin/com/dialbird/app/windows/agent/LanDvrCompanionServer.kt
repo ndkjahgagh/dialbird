@@ -893,8 +893,5 @@ class LanDvrCompanionServer(
             partIndex = partIndex,
             allowLoopback = allowLoopback,
         )
-
-        internal fun parseByteRange(rangeHeader: String?, totalLen: Long): Triple<Long, Long, Boolean>? =
-            CompanionHttpCodec.parseByteRange(rangeHeader, totalLen)
     }
 }

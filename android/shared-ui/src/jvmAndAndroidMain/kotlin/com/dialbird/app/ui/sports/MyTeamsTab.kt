@@ -24,7 +24,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -256,10 +255,7 @@ internal fun MyTeamsTab(
                 item.matchedTeams.firstOrNull()?.let { spotlightState.focusedTeamKey = it.key }
             },
             primaryActionKindOverride = primary,
-            onAddGame = if (game.canAddLiveGame(state)) ({
-                if (game.feeds.size == 1) viewModel.addGameToMultiView(game, 0)
-                else broadcastPickerGame = game
-            }) else null,
+            onAddGame = game.liveMultiViewAction(state, viewModel) { broadcastPickerGame = it },
             longClickLabel = actions.longActionKind?.label(),
             onLongClick = actions.longActionKind?.let { kind ->
                 {
@@ -510,41 +506,26 @@ internal fun MyTeamsTab(
             }
         }
     }
-    if (!state.isTvDevice) {
-        PullToRefreshBox(
-            isRefreshing = state.sportsRefreshing,
-            onRefresh = { viewModel.refreshSportsData(force = true) },
-            modifier = Modifier.fillMaxSize(),
-        ) { myTeamsBody() }
-    } else {
-        myTeamsBody()
-    }
+    SportsPullToRefreshContainer(
+        isTvDevice = state.isTvDevice,
+        isRefreshing = state.sportsRefreshing,
+        onRefresh = { viewModel.refreshSportsData(force = true) },
+        modifier = Modifier.fillMaxSize(),
+        content = myTeamsBody,
+    )
 
-    broadcastPickerGame?.let { g ->
-        val recIdx = selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds)
-        BroadcastPickerDialog(
-            title = g.title.ifBlank { g.shortTitle },
-            feeds = g.feeds,
-            recommendedIndex = recIdx,
-            activeIndex = recIdx,
-            isInPlayer = false,
-            unhealthyIds = state.unhealthyChannelIds,
-            onSelectFeed = { idx ->
-                broadcastPickerGame = null
-                val originKey = spotlightState.focusedTeamKey.ifBlank { state.myTeams.firstOrNull()?.key }
-                viewModel.openGameInSinglePlayer(g, idx, originTeamKey = originKey)
-            },
-            onOfflineSelected = { viewModel.showToast(feedOfflineToast) },
-            onAddToMultiView = if (g.canAddLiveGame(state)) ({ idx ->
-                if (viewModel.playback.addLiveChannelToMultiView(g.feeds[idx].channelId)) broadcastPickerGame = null
-            }) else null,
-            onOpenBoxScore = if (!state.effectiveParentRules.restricted && (g.isLive || g.isCompleted) && g.league.isNotBlank() && (g.espnEventId.isNotBlank() || g.gameId.isNotBlank())) ({
-                broadcastPickerGame = null
-                onOpenBoxScore(g)
-            }) else null,
-            onDismiss = { broadcastPickerGame = null },
-        )
-    }
+    SportsBroadcastPickerHost(
+        game = broadcastPickerGame,
+        state = state,
+        viewModel = viewModel,
+        feedOfflineToast = feedOfflineToast,
+        onOpenGame = { g, idx ->
+            val originKey = spotlightState.focusedTeamKey.ifBlank { state.myTeams.firstOrNull()?.key }
+            viewModel.openGameInSinglePlayer(g, idx, originTeamKey = originKey)
+        },
+        onOpenBoxScore = onOpenBoxScore,
+        onDismiss = { broadcastPickerGame = null },
+    )
 
     scheduleDialogTeam?.let { team ->
         TeamScheduleDialog(
@@ -745,10 +726,7 @@ private fun MyTeamsSpotlightBanner(
                             onClick = { onChooseBroadcast(focusedGame) },
                         )
                     }
-                    if (allowBoxScore && (focusedGame.isLive || focusedGame.isCompleted) &&
-                        focusedGame.league.isNotBlank() &&
-                        (focusedGame.espnEventId.isNotBlank() || focusedGame.gameId.isNotBlank())
-                    ) {
+                    if (focusedGame.canOpenBoxScore(allowBoxScore)) {
                         DialbirdActionPill(
                             label = stringResource(Res.string.sports_box_score_button),
                             accentTint = DialbirdAccentText,

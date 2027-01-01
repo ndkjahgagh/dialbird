@@ -2,7 +2,6 @@ package com.dialbird.app.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -21,8 +20,6 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.NavSection
 import com.dialbird.app.ui.theme.AppThemeMode
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import java.util.Locale
 import java.util.TimeZone
@@ -61,26 +58,23 @@ class HeaderAppearanceResizeTest {
                             override val containerSize = if (compact) IntSize(320, 240) else IntSize(1280, 720)
                         }
                     }
-                    DialbirdAppTheme(locale = Locale.getDefault()) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides false,
-                            LocalWindowInfo provides window,
-                            LocalDensity provides Density(1f, fontScale = if (compact) 2f else 1f),
-                        ) {
-                            Box(Modifier.size(window.containerSize.width.dp, window.containerSize.height.dp)) {
-                                ReimaginedHeader(
-                                    state = state,
-                                    store = store,
-                                    sections = listOf(NavSection.HOME, NavSection.TV_GUIDE, NavSection.SETTINGS),
-                                    selected = NavSection.TV_GUIDE,
-                                    requesters = tabs,
-                                    entry = null,
-                                    activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                    hasSyncError = false,
-                                    hasSources = false,
-                                    compact = compact,
-                                )
-                            }
+                    DialbirdUiTestHost(
+                        locale = Locale.getDefault(),
+                        extraLocals = listOf(LocalWindowInfo provides window, LocalDensity provides Density(1f, fontScale = if (compact) 2f else 1f)),
+                    ) {
+                        Box(Modifier.size(window.containerSize.width.dp, window.containerSize.height.dp)) {
+                            ReimaginedHeader(
+                                state = state,
+                                store = store,
+                                sections = listOf(NavSection.HOME, NavSection.TV_GUIDE, NavSection.SETTINGS),
+                                selected = NavSection.TV_GUIDE,
+                                requesters = tabs,
+                                entry = null,
+                                activeTimeZone = TimeZone.getTimeZone("UTC"),
+                                hasSyncError = false,
+                                hasSources = false,
+                                compact = compact,
+                            )
                         }
                     }
                 }

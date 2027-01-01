@@ -8,17 +8,18 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.ingest.DispatcharrFailoverPolicy
-import com.dialbird.app.data.mapping.ChannelFeedKeys
-import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.recording.CaptureError
 import com.dialbird.app.recording.LiveCapture
 import com.dialbird.app.recording.ProviderQuota
+import com.dialbird.app.recording.RECORDING_FEED_PAGE_SIZE
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDetailCodes
 import com.dialbird.app.recording.forSource
 import com.dialbird.app.recording.orderedRecordingPeers
+import com.dialbird.app.recording.recordingBackupCandidates
+import com.dialbird.app.recording.resolveRecordingChannel
 import com.dialbird.app.vm.ExternalProfilePolicy
 import com.dialbird.app.vm.ProfileController
 import java.util.Locale
@@ -50,37 +51,21 @@ internal class DvrStreamRequestResolver(
     ): ChannelEntity? {
         val dao = db.channelDao()
         val feed = rec.feedKey.trim()
-        val title = rec.channelTitle.trim()
-        val direct = dao.getById(rec.channelId)
-        if (direct != null && direct.sourceId == rec.sourceId &&
-            (if (feed.isNotEmpty()) ChannelFeedKeys.isBookedChannel(direct, rec.channelId, rec.sourceId, feed)
-            else title.isNotEmpty() && direct.title.trim().equals(title, true))
-        ) return direct
-
-        // An ID can be recycled between booking and air time. Never rescue a different feed by title.
-        if (feed.isNotEmpty()) {
-            val bookedNet = if (feed.startsWith("cs:") && title.isNotEmpty()) SmartChannelMapper.detectSubchannelNetwork(title) else ""
-            var offset = 0
-            while (true) {
-                val page = dao.getRecordingFeedCandidates(feed, rec.sourceId, 32, offset)
-                page.firstOrNull { cand ->
-                    val candNet = if (bookedNet.isNotEmpty()) SmartChannelMapper.detectSubchannelNetwork(cand.title) else ""
-                    (bookedNet.isEmpty() || candNet.isEmpty() || candNet == bookedNet) && allowed(cand)
-                }?.let { return it }
-                if (page.size < 32) return null
-                offset += page.size
-            }
-        }
-        if (title.isEmpty()) return null
-        val enabled = dao.getBySource(rec.sourceId)
-        val exact = enabled.filter { it.title.trim().equals(title, ignoreCase = true) }
-        val matches = exact.ifEmpty {
-            val target = normalizeChannelTitle(title)
-            if (target.isEmpty()) return null
-            enabled.filter { normalizeChannelTitle(it.title) == target }
-        }
-        if (matches.distinctBy { it.canonicalKey.ifBlank { it.channelId } }.size != 1) return null
-        return matches.firstOrNull { allowed(it) }
+        return resolveRecordingChannel(
+            booking = rec,
+            sources = null,
+            direct = dao.getById(rec.channelId),
+            replacements = { offset ->
+                if (feed.isNotEmpty()) {
+                    dao.getRecordingFeedCandidates(feed, rec.sourceId, RECORDING_FEED_PAGE_SIZE, offset)
+                } else {
+                    dao.getBySource(rec.sourceId)
+                }
+            },
+            allowNormalizedTitleFallback = true,
+            normalizeTitle = ::normalizeChannelTitle,
+            allowed = allowed,
+        )
     }
 
     internal suspend fun materializeForCapture(request: ResolvedPlaybackRequest): ResolvedPlaybackRequest {
@@ -136,15 +121,16 @@ internal class DvrStreamRequestResolver(
         val enabledSources = db.playlistSourceDao().getEnabled()
         val sourceTypeBySourceId = enabledSources.associate { it.id to it.sourceType }
         val orderedIds = db.channelPrefDao().getById(channel.channelId)?.effectiveBackupChannelIds().orEmpty()
-        val canonical = if (channel.canonicalKey.isBlank()) emptyList() else {
-            // Keep the indexed, bounded lookup. getByIds need not return results in rank order.
-            val ids = db.channelDao().getBackupCandidateIdsByCanonicalKey(
-                canonicalKey = channel.canonicalKey,
+        val canonical = if (channel.canonicalKey.isBlank()) {
+            emptyList()
+        } else {
+            db.channelDao().recordingBackupCandidates(
+                feed = channel.canonicalKey,
                 excludeSourceId = channel.sourceId,
                 limit = 16,
-            ).filterNot { it in orderedIds }
-            val rows = if (ids.isEmpty()) emptyMap() else db.channelDao().getByIds(ids).associateBy { it.channelId }
-            ids.mapNotNull(rows::get).filter { SmartChannelMapper.networksCompatibleForSameCallSign(channel, it) }
+                targetTitle = channel.title,
+                excludeChannelIds = orderedIds.toSet(),
+            )
         }
         val peers = orderedRecordingPeers(
             primaryId = channel.channelId,

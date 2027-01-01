@@ -27,11 +27,10 @@ import com.dialbird.app.vm.ToastController
 import com.dialbird.app.vm.UxPersonalizationAndDiagnosticsController
 import com.dialbird.app.vm.UxPersonalizationHost
 import com.dialbird.app.vm.core.KeyTokenStrings
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vod.VodCatalogItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -51,12 +50,6 @@ import kotlin.test.assertTrue
  * Every synthetic token and host strictly uses CI-allowlisted test values from `ci_guards.py`.
  */
 class PlaybackDiagnosticsRedactionTest {
-
-    private class HolderUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
 
     private class FakeTmdbSecrets : TmdbSecretStore {
         private var cfg = TmdbConfig()
@@ -249,7 +242,7 @@ class PlaybackDiagnosticsRedactionTest {
         val clock = AtomicLong(1_767_100_000_000L)
         val controller = UxPersonalizationAndDiagnosticsController(
             parent = scope,
-            ui = HolderUi(),
+            ui = TestUiStateAccess(),
             prefs = InMemoryPreferencesStore(),
             dbProvider = { db },
             secretStore = InMemorySecretStore(),

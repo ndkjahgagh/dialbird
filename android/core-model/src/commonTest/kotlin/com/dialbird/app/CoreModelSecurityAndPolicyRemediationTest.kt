@@ -340,8 +340,8 @@ class CoreModelSecurityAndPolicyRemediationTest {
         scanner.feed(ecmPkt, 0, ecmPkt.size, nowElapsedMs = 1_000L)
 
         // 2-packet sync skips false 0x47 byte in garbage prefix
-        val outSection = buildSpliceInsertSection(eventId = 42, cancel = false, outOfNetwork = true, durationSec = 120)
-        val cancelSection = buildSpliceInsertSection(eventId = 42, cancel = true, outOfNetwork = false, durationSec = null)
+        val outSection = buildSpliceInsertSection(eventId = 42, cancel = false, outOfNetwork = true, durationTicks90k = 120L * 90_000L)
+        val cancelSection = buildSpliceInsertSection(eventId = 42, cancel = true, outOfNetwork = false, durationTicks90k = null)
         val pkt1 = buildTsPsiPacket(pid = 0x0200, cc = 0, payload = outSection)
         val pkt2 = buildTsPsiPacket(pid = 0x0200, cc = 1, payload = outSection)
         val junkWithSync = byteArrayOf(0x00, 0x47, 0x12, 0x34)
@@ -361,8 +361,8 @@ class CoreModelSecurityAndPolicyRemediationTest {
 
         // Nested out-of-network cues clamp prior planned end to minOf(plannedEnd, newCueTime)
         val nestedScanner = Scte35TsScanner(startElapsedMs = 0L)
-        val outA = buildTsPsiPacket(pid = 0x0200, cc = 0, payload = buildSpliceInsertSection(1, false, true, 120))
-        val outB = buildTsPsiPacket(pid = 0x0200, cc = 1, payload = buildSpliceInsertSection(2, false, true, 60))
+        val outA = buildTsPsiPacket(pid = 0x0200, cc = 0, payload = buildSpliceInsertSection(1, false, true, 120L * 90_000L))
+        val outB = buildTsPsiPacket(pid = 0x0200, cc = 1, payload = buildSpliceInsertSection(2, false, true, 60L * 90_000L))
         nestedScanner.feed(outA, 0, 188, nowElapsedMs = 10_000L) // planned end = 130s
         nestedScanner.feed(outB, 0, 188, nowElapsedMs = 50_000L) // nested break starts at 50s -> A must clamp to 50s!
         val nestedMarkers = nestedScanner.finish(endElapsedMs = 120_000L)
@@ -498,52 +498,5 @@ class CoreModelSecurityAndPolicyRemediationTest {
         assertFailsWith<AssertionError> {
             runSuspendCatching { throw AssertionError("fatal error") }
         }
-    }
-
-    private fun buildSpliceInsertSection(
-        eventId: Int,
-        cancel: Boolean,
-        outOfNetwork: Boolean,
-        durationSec: Int?,
-    ): ByteArray {
-        val cmdLen = if (cancel) 5 else (6 + if (durationSec != null) 5 else 0)
-        val secLen = 11 + cmdLen + 2 + 4
-        val b = ByteArray(3 + secLen - 4)
-        b[0] = 0xFC.toByte()
-        b[1] = (0x30 or ((secLen ushr 8) and 0x0F)).toByte()
-        b[2] = (secLen and 0xFF).toByte()
-        b[11] = (0xF0 or ((cmdLen ushr 8) and 0x0F)).toByte()
-        b[12] = (cmdLen and 0xFF).toByte()
-        b[13] = 0x05 // splice_insert
-        b[14] = ((eventId ushr 24) and 0xFF).toByte()
-        b[15] = ((eventId ushr 16) and 0xFF).toByte()
-        b[16] = ((eventId ushr 8) and 0xFF).toByte()
-        b[17] = (eventId and 0xFF).toByte()
-        b[18] = if (cancel) 0x80.toByte() else 0x00
-        if (!cancel) {
-            val durFlag = if (durationSec != null) 0x20 else 0x00
-            val oonFlag = if (outOfNetwork) 0x80 else 0x00
-            b[19] = (oonFlag or 0x40 or durFlag or 0x10).toByte()
-            if (durationSec != null) {
-                val ticks = durationSec.toLong() * 90_000L
-                b[20] = (0xFE or ((ticks ushr 32) and 0x01L).toInt()).toByte()
-                b[21] = ((ticks ushr 24) and 0xFFL).toByte()
-                b[22] = ((ticks ushr 16) and 0xFFL).toByte()
-                b[23] = ((ticks ushr 8) and 0xFFL).toByte()
-                b[24] = (ticks and 0xFFL).toByte()
-            }
-        }
-        return appendPsiCrc32(b)
-    }
-
-    private fun buildTsPsiPacket(pid: Int, cc: Int, payload: ByteArray): ByteArray {
-        val pkt = ByteArray(188) { 0xFF.toByte() }
-        pkt[0] = 0x47
-        pkt[1] = (0x40 or ((pid ushr 8) and 0x1F)).toByte()
-        pkt[2] = (pid and 0xFF).toByte()
-        pkt[3] = (0x10 or (cc and 0x0F)).toByte()
-        pkt[4] = 0x00 // pointer_field = 0
-        payload.copyInto(pkt, destinationOffset = 5, startIndex = 0, endIndex = minOf(payload.size, 183))
-        return pkt
     }
 }

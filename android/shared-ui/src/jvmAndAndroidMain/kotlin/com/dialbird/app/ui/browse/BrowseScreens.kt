@@ -107,10 +107,8 @@ internal fun BrowseChannelContextMenuHost(
         onSetAudioModeOverride = if (restricted) null else ({ mode -> viewModel.setChannelAudioModeOverride(channel.channelId, mode) }),
         onSetAudioOffsetMs = if (restricted) null else ({ offsetMs -> viewModel.setChannelAudioOffsetMs(channel.channelId, offsetMs) }),
         onSetCustomEpgTvgId = if (restricted) null else ({ tvgId -> viewModel.setChannelCustomEpgTvgId(channel.channelId, tvgId) }),
-        currentCustomTitle = chPref?.customTitle,
         originalTitle = viewModel.resolveAuthoritativeChannel(channel).title,
         onRenameChannel = if (restricted) null else ({ customTitle -> viewModel.renameChannel(channel.channelId, customTitle) }),
-        currentCustomGroup = chPref?.customGroup,
         availableCustomGroups = state.availableCustomGroups,
         onAssignCustomGroup = if (restricted) null else ({ customGroup -> viewModel.assignChannelCustomGroup(channel.channelId, customGroup) }),
         onSearchEpgChannels = if (restricted) null else ({ query -> viewModel.searchEpgChannels(query) }),
@@ -125,10 +123,10 @@ internal fun BrowseChannelContextMenuHost(
         grouping = state.channelGrouping,
         onEditGrouping = if (restricted || state.channelGroupingProfileId != state.activeProfile.id) null
             else ({ edit -> viewModel.editChannelGrouping(state.activeProfile.id, edit) }),
-        onSetBackupChannelId = if (restricted) null else ({ backupId -> viewModel.setChannelBackupChannelId(channel.channelId, backupId) }),
         onSetBackupSlot = if (restricted) null else ({ index, backupId ->
             viewModel.catalog.setChannelBackupSlot(channel.channelId, index, backupId)
         }),
+        onClearAllBackups = if (restricted) null else ({ viewModel.setChannelBackupChannelId(channel.channelId, null) }),
         onCastChannel = if (state.allowsHandoff(channel.sourceId) && !state.isTvDevice && state.cast.isSupported && castChannel != null) ({
             castChannel(channel)
         }) else null,
@@ -165,16 +163,6 @@ internal fun DialbirdPullToRefreshBox(
         Box(modifier = modifier, content = content)
     }
 }
-
-internal class DirectoryFilterKey(
-    val baseChannels: List<ChannelEntity>,
-    val query: String,
-    val ftsSearchChannelIds: Set<String>?,
-    val favoriteIds: Set<String>,
-    val favoritesOnly: Boolean,
-    val unhealthyChannelIds: Set<String> = emptySet(),
-    val showUnhealthyFeeds: Boolean = true,
-)
 
 internal fun effectiveChannelGroup(
     channel: ChannelEntity,

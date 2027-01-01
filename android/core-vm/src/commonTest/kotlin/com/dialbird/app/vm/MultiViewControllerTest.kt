@@ -31,12 +31,12 @@ import com.dialbird.app.vm.core.MultiViewPlatform
 import com.dialbird.app.vm.core.MultiViewStore
 import com.dialbird.app.vm.core.PlaybackEngineTilePlayback
 import com.dialbird.app.vm.core.PlaybackHost
-import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.TilePlayback
 import com.dialbird.app.vm.core.TileSlot
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -73,12 +73,6 @@ class MultiViewControllerTest {
 
     @BeforeTest fun setUp() { Dispatchers.setMain(dispatcher) }
     @AfterTest fun tearDown() { Dispatchers.resetMain() }
-
-    private class FakeUi(initial: MainUiState) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
 
     private class FakeHost : MultiViewHost {
         var foreground = true
@@ -118,7 +112,7 @@ class MultiViewControllerTest {
         override fun refreshActiveConfiguredSecrets() { secretsRefreshed++ }
     }
 
-    private class FakePlayback(private val ui: FakeUi) : PlaybackHost {
+    private class FakePlayback(private val ui: TestUiStateAccess) : PlaybackHost {
         var closed = 0
         val opened = mutableListOf<Pair<ChannelEntity, String?>>()
         override val activeTarget: ActivePlaybackTarget? get() = null
@@ -231,14 +225,9 @@ class MultiViewControllerTest {
         override fun allSecrets(): Map<String, SourceSecrets> = emptyMap()
     }
 
-    private object FakeStrings : Strings {
-        override fun str(key: VmStringKey, vararg args: Any) = if (args.isEmpty()) "${key.name}" else "${key.name}:${args.joinToString(",")}"
-        override fun quantity(key: VmPluralKey, count: Int, vararg args: Any) = "${key.name}#$count"
-    }
-
     private class Env(
         val c: MultiViewController,
-        val ui: FakeUi,
+        val ui: TestUiStateAccess,
         val host: FakeHost,
         val playback: FakePlayback,
         val tiles: FakeTiles,
@@ -269,7 +258,7 @@ class MultiViewControllerTest {
         mainImmediate: CoroutineDispatcher = dispatcher,
     ): Env {
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[Job]) + dispatcher)
-        val ui = FakeUi(initial)
+        val ui = TestUiStateAccess(initial)
         val host = FakeHost()
         val playback = FakePlayback(ui)
         val tiles = FakeTiles()
@@ -288,7 +277,7 @@ class MultiViewControllerTest {
             circuitBreaker = FailoverCircuitBreaker(),
             configMutex = Mutex(),
             toasts = toasts,
-            strings = FakeStrings,
+            strings = KeyTokenStrings,
             initialDecoderCap = initial.multiViewDecoderCap,
             ioDispatcher = ioDispatcher,
             defaultDispatcher = defaultDispatcher,
@@ -1526,7 +1515,7 @@ class MultiViewControllerTest {
         }
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
         try {
-            val ui = FakeUi(mvState(tiles = listOf(ch)))
+            val ui = TestUiStateAccess(mvState(tiles = listOf(ch)))
             val host = object : MultiViewHost {
                 override fun isHostForeground() = true
                 override fun allowsChannelWithPrefs(channel: ChannelEntity, rules: ParentRules, channelPrefs: Map<String, ChannelPrefEntity>) = true
@@ -1550,7 +1539,7 @@ class MultiViewControllerTest {
                 circuitBreaker = FailoverCircuitBreaker(),
                 configMutex = Mutex(),
                 toasts = ToastController(parent, mainImmediate = dispatcher),
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 initialDecoderCap = 4,
                 ioDispatcher = dispatcher,
                 defaultDispatcher = dispatcher,
@@ -1703,7 +1692,7 @@ class MultiViewControllerTest {
                 override suspend fun savePresetIfRoom(entity: MultiViewPresetEntity, maxPresets: Int) = true
                 override suspend fun deletePreset(id: String) = Unit
             }
-            val ui = FakeUi(mvState(tiles = listOf(channel("a", streamRef = ""))))
+            val ui = TestUiStateAccess(mvState(tiles = listOf(channel("a", streamRef = ""))))
             val tiles = FakeTiles()
             val ctrl = MultiViewController(
                 parent = parent,
@@ -1717,7 +1706,7 @@ class MultiViewControllerTest {
                 circuitBreaker = FailoverCircuitBreaker(),
                 configMutex = Mutex(),
                 toasts = ToastController(parent, mainImmediate = dispatcher),
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 initialDecoderCap = 4,
                 ioDispatcher = dispatcher,
                 defaultDispatcher = dispatcher,

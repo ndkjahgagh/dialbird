@@ -141,39 +141,10 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
 
     @MainActor
     func testContainerAndCountryExcludeModeLifecycle() async throws {
-        let suite = "filter-test-\(UUID().uuidString)"
-        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
-        let tmpDb = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dialbird_test_\(UUID().uuidString).db")
-            .path
-        defer { try? FileManager.default.removeItem(atPath: tmpDb) }
-
-        let engine = ApplePlaybackEngine()
-        let keychain = AppleKeychainStore(service: "com.dialbird.test.\(UUID().uuidString)")
-        let strings = AppleStringsBridge()
-
-        let container = DialbirdAppleContainer(
-            dbPath: tmpDb,
-            playbackEngine: engine,
-            isTvDevice: false,
-            appVersion: "3.5.4",
-            supportsPip: true,
-            deviceModelName: "iPhoneTest",
-            keychainStore: keychain,
-            dvrDelegate: nil,
-            lanBridgeDelegate: AppleLanBridge.shared,
-            preferencesSuiteName: suite,
-            strings: AppleStringsBridgeFactory.shared.create(delegate: strings),
-            sportsBundleJsonLoader: { nil },
-            onLocaleChanged: { _ in },
-            onClearJellyfinArtworkCache: { },
-            onClearPlexArtworkCache: { },
-            dolbyVisionAvailable: { KotlinBoolean(bool: false) },
-            onLocalPlaybackActive: { _ in },
-            platformDownloadsDir: nil,
-            vodDownloadPlatformHost: nil,
-            reminderDelegate: nil
-        )
+        let fixture = AppleTestFixtures.makeContainer(prefix: "filter", appVersion: "3.5.4")
+        defer { fixture.cleanup() }
+        let engine = fixture.engine
+        let container = fixture.container
         container.store.setCountryFilterMode(mode: .excludeSelected)
         container.store.toggleAllowedCountry(code: "UK")
         XCTAssertEqual(container.uiState.value.countryFilterMode, .excludeSelected)
@@ -211,34 +182,9 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
     /// C08: Kotlin exceptions from @Throws suspend APIs must surface as Swift errors (not abort the process).
     @MainActor
     func testRestoreBadBackupJsonThrowsSwiftErrorInsteadOfTerminating() async throws {
-        let tmpDb = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dialbird_test_\(UUID().uuidString).db")
-            .path
-        defer { try? FileManager.default.removeItem(atPath: tmpDb) }
-
-        let strings = AppleStringsBridge()
-        let container = DialbirdAppleContainer(
-            dbPath: tmpDb,
-            playbackEngine: ApplePlaybackEngine(),
-            isTvDevice: false,
-            appVersion: "3.5.4",
-            supportsPip: true,
-            deviceModelName: "iPhoneTest",
-            keychainStore: AppleKeychainStore(service: "com.dialbird.test.\(UUID().uuidString)"),
-            dvrDelegate: nil,
-            lanBridgeDelegate: AppleLanBridge.shared,
-            preferencesSuiteName: nil,
-            strings: AppleStringsBridgeFactory.shared.create(delegate: strings),
-            sportsBundleJsonLoader: { nil },
-            onLocaleChanged: { _ in },
-            onClearJellyfinArtworkCache: { },
-            onClearPlexArtworkCache: { },
-            dolbyVisionAvailable: { KotlinBoolean(bool: false) },
-            onLocalPlaybackActive: { _ in },
-            platformDownloadsDir: nil,
-            vodDownloadPlatformHost: nil,
-            reminderDelegate: nil
-        )
+        let fixture = AppleTestFixtures.makeContainer(prefix: "backup", appVersion: "3.5.4", usePreferencesSuite: false)
+        defer { fixture.cleanup() }
+        let container = fixture.container
         var restoreError: Error?
         do {
             _ = try await container.store.importBackupJson(
@@ -277,77 +223,23 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             createdAtEpochMs: 0,
             plexHomeUserUuid: nil
         )
-        let kidsChannel = ChannelEntity(
+        let kidsChannel = AppleTestFixtures.makeChannel(
             channelId: "ch-kids",
-            sourceId: "src-1",
             streamRef: "https://cdn.example.com/kids.m3u8",
-            tvgId: "",
-            tvgIdLower: "",
-            tvgName: "",
             title: "US Cartoons HD",
             rawGroup: "Kids",
-            bucket: "Kids",
-            visibility: "visible",
-            channelNumber: nil,
-            logoUrl: "",
-            callSign: "",
-            network: "",
-            canonicalKey: "",
-            secondaryNetworkKey: "",
-            fpsTier: 1,
             heightPx: 720,
-            hasCatchup: false,
-            catchupType: "",
-            catchupDays: 0,
-            catchupSource: "",
-            streamUserAgent: "",
-            streamReferer: "",
             normBlob: "us cartoons hd",
-            paddedBlob: " us cartoons hd ",
-            sortOrder: 0,
-            drmScheme: "",
-            drmLicenseRef: "",
-            tvgShiftMinutes: 0,
-            catchupCorrectionMinutes: 0,
-            streamHeadersRef: "",
-            isAdult: false,
-            catchupDisabled: false
+            paddedBlob: " us cartoons hd "
         )
-        let sportsChannel = ChannelEntity(
+        let sportsChannel = AppleTestFixtures.makeChannel(
             channelId: "ch-sports",
-            sourceId: "src-1",
             streamRef: "https://cdn.example.com/sports.m3u8",
-            tvgId: "",
-            tvgIdLower: "",
-            tvgName: "",
             title: "US Sports Live",
             rawGroup: "Sports",
-            bucket: "Sports",
-            visibility: "visible",
-            channelNumber: nil,
-            logoUrl: "",
-            callSign: "",
-            network: "",
-            canonicalKey: "",
-            secondaryNetworkKey: "",
-            fpsTier: 1,
-            heightPx: 1080,
-            hasCatchup: false,
-            catchupType: "",
-            catchupDays: 0,
-            catchupSource: "",
-            streamUserAgent: "",
-            streamReferer: "",
             normBlob: "us sports live",
             paddedBlob: " us sports live ",
-            sortOrder: 1,
-            drmScheme: "",
-            drmLicenseRef: "",
-            tvgShiftMinutes: 0,
-            catchupCorrectionMinutes: 0,
-            streamHeadersRef: "",
-            isAdult: false,
-            catchupDisabled: false
+            sortOrder: 1
         )
 
         XCTAssertTrue(ProfileController.Companion.shared.allowsChannel(channel: kidsChannel, profile: kidsProfile, customGroup: nil, sourceType: nil))
@@ -517,33 +409,11 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             smbRelativePath: String? = nil,
             originDevice: String? = "iPhone"
         ) -> Recording {
-            Recording(
-                id: "rec-1",
-                channelId: "ch-1",
-                sourceId: "src-1",
-                channelTitle: "News",
-                groupKey: "grp",
-                feedKey: "feed",
+            AppleTestFixtures.makeRecording(
                 title: "Tonight",
-                startMs: 1_000,
-                endMs: 2_000,
-                status: Recording.Companion.shared.COMPLETE,
-                detail: "",
                 safDocumentUri: safDocumentUri,
-                prePaddingMinutes: 0,
-                postPaddingMinutes: 0,
-                detailCode: nil,
                 smbRelativePath: smbRelativePath,
-                adMarkersJson: nil,
-                failoverCount: 0,
-                originDevice: originDevice,
-                smbTargetId: nil,
-                contentRating: "",
-                autoRuleId: nil,
-                userOverridden: false,
-                programUid: "",
-                alarmRevision: 0,
-                appliedAlarmRevision: 0
+                originDevice: originDevice
             )
         }
 

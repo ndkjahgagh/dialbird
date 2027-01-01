@@ -548,21 +548,6 @@ struct MultiViewView: View {
         }
     }
 
-    nonisolated static func swapPickerChannels(_ channels: [ChannelEntity], query: String) -> [ChannelEntity] {
-        let limit = 120
-        guard !query.isEmpty else { return Array(channels.prefix(limit)) }
-        var matches: [ChannelEntity] = []
-        matches.reserveCapacity(min(limit, channels.count))
-        for channel in channels {
-            if Task.isCancelled { return [] }
-            guard channel.title.localizedCaseInsensitiveContains(query) ||
-                channel.bucket.localizedCaseInsensitiveContains(query) else { continue }
-            matches.append(channel)
-            if matches.count == limit { break }
-        }
-        return matches
-    }
-
     private func recomputeSwapPickerLists(_ st: MainUiState, key: PickerKey) async {
         let q = swapSearch.trimmingCharacters(in: .whitespacesAndNewlines)
         let sportsAllowed = st.enabledModules.effectiveSports && !st.effectiveParentRules.restricted

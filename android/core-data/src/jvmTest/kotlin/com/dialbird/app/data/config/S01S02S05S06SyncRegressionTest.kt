@@ -695,10 +695,8 @@ class S01S02S05S06SyncRegressionTest {
             preCrashRepo.setSyncConfiguredHint(true)
             preCrashRepo.recordFavoriteChange(UserProfileEntity.DEFAULT_ID, "fav-old", deleted = false, timestampMs = now - 2_000L)
             val pRevBeforeTomb = backingPrefs.personalizationRevision()
-            val tRevBeforeTomb = backingPrefs.tombstoneRevision()
             preCrashRepo.recordFavoriteChange(UserProfileEntity.DEFAULT_ID, "fav-sep", deleted = true, timestampMs = now - 1_500L)
             assertEquals(pRevBeforeTomb, backingPrefs.personalizationRevision(), "Unrelated tombstone write must not bump personalizationRevision")
-            assertTrue(backingPrefs.tombstoneRevision() > tRevBeforeTomb)
 
             // Build >2 MB combined payload + baseline by populating 3,800 rich watchlist items (~350 chars each -> >2.6 MB duplicated).
             val bigWatchlist = (1..3_800).map { i ->

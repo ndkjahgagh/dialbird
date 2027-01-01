@@ -27,7 +27,7 @@ import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.vm.core.KeyTokenStrings
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vod.VodCatalogItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -36,7 +36,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -55,12 +54,6 @@ class FollowAlertBookingTest {
     /** The time the controller sees. */
     @Volatile
     private var clockSec = nowSec
-
-    private class FakeUi(initial: MainUiState) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
 
     private class AlertHost : UxPersonalizationHost {
         val registered = CopyOnWriteArrayList<String>()
@@ -112,7 +105,7 @@ class FollowAlertBookingTest {
 
     private class Env(
         val db: DialbirdDatabase,
-        val ui: FakeUi,
+        val ui: TestUiStateAccess,
         val host: AlertHost,
         val prefs: HookedPrefs,
         val controller: UxPersonalizationAndDiagnosticsController,
@@ -153,7 +146,7 @@ class FollowAlertBookingTest {
             val channels = listOf(channel("a"), channel("b"))
             db.playlistSourceDao().upsert(source)
             db.channelDao().insertBatch(channels)
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     enabledModules = EnabledAppModules(iptvLive = true),
                     sources = listOf(source),

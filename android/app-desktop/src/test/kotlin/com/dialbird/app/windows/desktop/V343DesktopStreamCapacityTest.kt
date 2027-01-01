@@ -11,6 +11,7 @@ import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.vm.core.PlaybackEngineTilePlayback
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
+import com.dialbird.app.windows.desktop.player.MpvAudioMatrix
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -417,11 +418,11 @@ class V343DesktopStreamCapacityTest {
     @Test
     fun capacityAudibilityFollowsMuteVolumeAndMultiViewAudioFocus() {
         // Same rule as mpv's effective mute: only the focused multi-view tile with volume > 0 is heard.
-        assertTrue(LibMpvPlaybackEngine.isAudibleSlot(false, 1f, isMultiView = false, slotId = 2, focusedAudioSlotId = 0))
-        assertTrue(LibMpvPlaybackEngine.isAudibleSlot(false, 1f, isMultiView = true, slotId = 2, focusedAudioSlotId = 2))
-        assertFalse(LibMpvPlaybackEngine.isAudibleSlot(false, 1f, isMultiView = true, slotId = 2, focusedAudioSlotId = 0))
-        assertFalse(LibMpvPlaybackEngine.isAudibleSlot(true, 1f, isMultiView = false, slotId = 0, focusedAudioSlotId = 0))
-        assertFalse(LibMpvPlaybackEngine.isAudibleSlot(false, 0.0005f, isMultiView = false, slotId = 0, focusedAudioSlotId = 0))
+        assertTrue(MpvAudioMatrix.isAudibleSlot(false, 1f, isMultiView = false, slotId = 2, focusedAudioSlotId = 0))
+        assertTrue(MpvAudioMatrix.isAudibleSlot(false, 1f, isMultiView = true, slotId = 2, focusedAudioSlotId = 2))
+        assertFalse(MpvAudioMatrix.isAudibleSlot(false, 1f, isMultiView = true, slotId = 2, focusedAudioSlotId = 0))
+        assertFalse(MpvAudioMatrix.isAudibleSlot(true, 1f, isMultiView = false, slotId = 0, focusedAudioSlotId = 0))
+        assertFalse(MpvAudioMatrix.isAudibleSlot(false, 0.0005f, isMultiView = false, slotId = 0, focusedAudioSlotId = 0))
 
         val tempDir = Files.createTempDirectory("dialbird-v343-capacity-audible-").toFile()
         val raw = LibMpvPlaybackEngine(paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories())

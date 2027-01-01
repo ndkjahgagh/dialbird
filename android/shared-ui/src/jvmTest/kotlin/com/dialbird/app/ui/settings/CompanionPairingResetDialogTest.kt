@@ -1,6 +1,5 @@
 package com.dialbird.app.ui.settings
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -14,12 +13,6 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.v2.runComposeUiTest
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
-import com.dialbird.app.ui.PlatformUiBridge
-import com.dialbird.app.ui.ProvidePlatformBackHost
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
@@ -30,6 +23,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Test
 import java.util.Locale
+import com.dialbird.app.ui.setDialbirdContent
 
 @OptIn(ExperimentalTestApi::class)
 class CompanionPairingResetDialogTest {
@@ -54,17 +48,8 @@ class CompanionPairingResetDialogTest {
         onReset: suspend () -> Boolean,
         onDismiss: () -> Unit,
     ) {
-        setContent {
-            CompositionLocalProvider(
-                LocalIsTvDevice provides true,
-                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-            ) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        CompanionPairingResetDialog(allowed = allowed(), onReset = onReset, onDismiss = onDismiss)
-                    }
-                }
-            }
+        setDialbirdContent(isTv = true) {
+            CompanionPairingResetDialog(allowed = allowed(), onReset = onReset, onDismiss = onDismiss)
         }
         waitForIdle()
     }

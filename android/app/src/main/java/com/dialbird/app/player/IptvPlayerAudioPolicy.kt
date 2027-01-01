@@ -11,19 +11,6 @@ import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioCapabilitiesReceiver
 import kotlinx.coroutines.isActive
 import java.util.concurrent.atomic.AtomicInteger
-
-/**
- * Pool of Media3 [androidx.media3.exoplayer.ExoPlayer] slots supporting single-view (live/VOD/DRM/SMB/HDR/ASS) and
- * Multi-View (`2x2`, `1+3`, `1+1`, `PiP`) playback.
- *
- * Modular architecture (`PL-P3-1`):
- * - [DialbirdRenderersFactory]: video/audio/text renderers, Multi-View VDEC QoS & temporal decimation
- * - [DialbirdAudioSinkWrapper]: AudioSink wrapper, LPCM/passthrough routing, stall detection
- * - [DialbirdMediaSourceFactory]: HLS/DASH/TS/MKV/SMB media sources, cookies, ClearKey, ABR
- * - [HdrBitstreamRewriters]: Dolby Vision/HDR10+/SPS parsing & MTK/Amlogic codec reuse rules
- * - [SlotWatchdogController]: black-screen & rendered-output watchdogs + FPS collapse detection
- * - [DialbirdMediaSessionAdapter]: Media3 MediaSession wrapper & callback
- */
 import com.dialbird.app.player.IptvPlayerPool.Companion.buildAudioOffloadPreferences
 import com.dialbird.app.player.IptvPlayerPool.Companion.computeLoudnessEnhancerGainMb
 import com.dialbird.app.player.IptvPlayerPool.Companion.isTvDevice
@@ -45,17 +32,7 @@ internal fun IptvPlayerPool.ext_ensureAudioCapabilitiesReceiver() {
         runCatching {
             val receiver = AudioCapabilitiesReceiver(
                 appContext,
-                { caps ->
-                    DialbirdAudioCapabilities.invalidateDirectAudioProbeCache()
-                    DeviceMediaCapabilities.invalidateDynamicCache()
-                    val btActive = DialbirdAudioCapabilities.isBluetoothAudioOutputActive(appContext, mediaAudioAttributes)
-                    val newSig = DeviceMediaCapabilities.buildAudioCapabilitiesSignature(
-                        caps = caps,
-                        maxChannels = caps.maxChannelCount,
-                        bluetoothAudioActive = btActive,
-                    )
-                    scheduleAudioHotplugRenegotiation(newSig, btActive)
-                },
+                { caps -> invalidateAndScheduleAudioHotplug(caps) },
                 mediaAudioAttributes,
                 null,
             )
@@ -96,24 +73,24 @@ internal fun IptvPlayerPool.ext_ensureAudioCapabilitiesReceiver() {
     }
 }
 
-internal fun IptvPlayerPool.ext_cancelPendingAudioHotplug() {
-    pendingAudioHotplugRunnable?.let { mainHandler.removeCallbacks(it) }
-    pendingAudioHotplugRunnable = null
+private fun IptvPlayerPool.invalidateAndScheduleAudioHotplug(caps: AudioCapabilities? = null) {
+    DialbirdAudioCapabilities.invalidateDirectAudioProbeCache()
+    DeviceMediaCapabilities.invalidateDynamicCache()
+    val btActive = DialbirdAudioCapabilities.isBluetoothAudioOutputActive(appContext, mediaAudioAttributes)
+    val resolvedCaps = caps ?: runCatching {
+        AudioCapabilities.getCapabilities(appContext, mediaAudioAttributes, null)
+    }.getOrElse { AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES }
+    val newSig = DeviceMediaCapabilities.buildAudioCapabilitiesSignature(
+        caps = resolvedCaps,
+        maxChannels = resolvedCaps.maxChannelCount,
+        bluetoothAudioActive = btActive,
+    )
+    scheduleAudioHotplugRenegotiation(newSig, btActive)
 }
 
 internal fun IptvPlayerPool.ext_onAudioDeviceTopologyChanged() {
     if (poolReleased) return
-    DialbirdAudioCapabilities.invalidateDirectAudioProbeCache()
-    DeviceMediaCapabilities.invalidateDynamicCache()
-    val btActive = DialbirdAudioCapabilities.isBluetoothAudioOutputActive(context, mediaAudioAttributes)
-    val caps = runCatching { AudioCapabilities.getCapabilities(context, mediaAudioAttributes, null) }
-        .getOrElse { AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES }
-    val newSig = DeviceMediaCapabilities.buildAudioCapabilitiesSignature(
-        caps = caps,
-        maxChannels = caps.maxChannelCount,
-        bluetoothAudioActive = btActive,
-    )
-    scheduleAudioHotplugRenegotiation(newSig, btActive)
+    invalidateAndScheduleAudioHotplug()
 }
 
 internal fun IptvPlayerPool.ext_scheduleAudioHotplugRenegotiation(newSig: Int, btActive: Boolean) {
@@ -219,12 +196,6 @@ internal fun IptvPlayerPool.ext_refreshAudioOffloadForAllSlots() {
     }
 }
 
-/**
- * `P0-08` & `PL-P1-6`: Releases unused Multi-View slots (such as slots 2–3 during `1+3 -> PiP`)
- * on the Main looper, immediately freeing stream capacity leases and staggering secondary
- * `ExoPlayer.release()` calls across frames to avoid simultaneous ION/EGL memory spikes.
- */
-
 internal fun gainCrossesPcmBoundary(previous: Int, next: Int, loudness: BroadcastLoudnessMode, multiView: Boolean): Boolean =
     !multiView && loudness == BroadcastLoudnessMode.OFF &&
         ((previous > PlaybackConstants.MIN_AUDIO_GAIN_PERCENT) != (next > PlaybackConstants.MIN_AUDIO_GAIN_PERCENT))
@@ -301,8 +272,6 @@ internal fun IptvPlayerPool.ext_applyLoudnessEnhancerForSlot(slot: ManagedSlot, 
         slot.loudnessAudioSessionId = C.AUDIO_SESSION_ID_UNSET
     }
 }
-
-/** Updates subtitle timing offset in ms; negative offsets advance TextRenderer reads so earlier captions work (UI-P1-11). */
 
 internal fun IptvPlayerPool.ext_buildAudioSettingKey(config: PlayerEngineConfig): String = buildString {
     append(config.audioOutputMode.name).append('|')

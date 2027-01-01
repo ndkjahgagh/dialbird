@@ -20,10 +20,7 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
-import com.dialbird.app.data.db.VodDownloadDao
 import com.dialbird.app.data.db.VodDownloadEntity
-import com.dialbird.app.data.db.VodMetadataCacheDao
-import com.dialbird.app.data.db.VodMetadataCacheEntity
 import com.dialbird.app.data.ingest.HttpBufferedResponse
 import com.dialbird.app.data.ingest.HttpRawResponse
 import com.dialbird.app.data.ingest.M3uChannelStorage
@@ -36,9 +33,6 @@ import com.dialbird.app.sports.UserMarketPrefs
 import com.dialbird.app.vod.VodDownloadManager
 import com.dialbird.app.vod.VodKind
 import com.dialbird.app.vod.VodMetadataEnricher
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.runTest
 import okio.Buffer
 import okio.Path.Companion.toPath
@@ -50,83 +44,6 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-
-private class FakeVodDownloadDao : VodDownloadDao {
-    private val rows = MutableStateFlow<Map<String, VodDownloadEntity>>(emptyMap())
-
-    override fun observeForProfile(profileId: String): Flow<List<VodDownloadEntity>> =
-        rows.map { it.values.filter { e -> e.profileId == profileId }.sortedByDescending { e -> e.updatedAtEpochMs } }
-
-    override suspend fun getForProfile(profileId: String): List<VodDownloadEntity> =
-        rows.value.values.filter { it.profileId == profileId }.sortedByDescending { it.updatedAtEpochMs }
-
-    override suspend fun completedPlexEpisodes(
-        profileId: String, server: String, series: String?, user: String?,
-    ): List<VodDownloadEntity> = getForProfile(profileId).filter {
-        it.sourceId == "plex" && it.itemKind == "plex_episode" && it.status == VodDownloadEntity.STATUS_COMPLETED &&
-            it.plexServerMachineId == server && (series == null || it.seriesId == series) &&
-            (user == null || it.plexUserUuid == user)
-    }
-
-    override suspend fun getAll(): List<VodDownloadEntity> =
-        rows.value.values.sortedByDescending { it.updatedAtEpochMs }
-
-    override suspend fun getById(downloadId: String): VodDownloadEntity? = rows.value[downloadId]
-
-    override suspend fun findDownloadIdIgnoringCase(downloadId: String): VodDownloadEntity? =
-        getAll().firstOrNull { it.downloadId.equals(downloadId, ignoreCase = true) }
-
-    override suspend fun findAllByItem(itemKind: String, itemId: String, profileId: String): List<VodDownloadEntity> =
-        rows.value.values
-            .filter { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId }
-            .sortedByDescending { it.updatedAtEpochMs }
-
-    override suspend fun upsert(entity: VodDownloadEntity) {
-        rows.value = rows.value + (entity.downloadId to entity)
-    }
-
-    override suspend fun updateProgress(
-        downloadId: String,
-        bytesDownloaded: Long,
-        totalBytes: Long,
-        status: String,
-        errorDetail: String,
-        updatedAtEpochMs: Long,
-    ) {
-        val cur = rows.value[downloadId] ?: return
-        rows.value = rows.value + (
-            downloadId to cur.copy(
-                bytesDownloaded = bytesDownloaded,
-                totalBytes = totalBytes,
-                status = status,
-                errorDetail = errorDetail,
-                updatedAtEpochMs = updatedAtEpochMs,
-            )
-            )
-    }
-
-    override suspend fun deleteById(downloadId: String) {
-        rows.value = rows.value - downloadId
-    }
-
-    override suspend fun deleteForProfile(profileId: String) {
-        rows.value = rows.value.filterValues { it.profileId != profileId }
-    }
-}
-
-private class FakeVodMetadataCacheDao : VodMetadataCacheDao {
-    private val map = LinkedHashMap<String, VodMetadataCacheEntity>()
-
-    override suspend fun getByKey(cacheKey: String): VodMetadataCacheEntity? = map[cacheKey]
-
-    override suspend fun upsert(entity: VodMetadataCacheEntity) {
-        map[entity.cacheKey] = entity
-    }
-
-    override suspend fun pruneOlderThan(cutoffSec: Long) {
-        map.entries.removeAll { it.value.fetchedAtEpochSec < cutoffSec }
-    }
-}
 
 class V330CoreDataFeaturesCommonTest {
 
@@ -299,7 +216,7 @@ class V330CoreDataFeaturesCommonTest {
         val fs = FakeFileSystem()
         val dir = "/downloads".toPath()
         fs.createDirectories(dir)
-        val dao = FakeVodDownloadDao()
+        val dao = SharedFakeVodDownloadDao()
         val fullData = "0123456789ABCDEFGHIJ".encodeToByteArray()
 
         var requestedRangeHeader: String? = null
@@ -415,7 +332,7 @@ class V330CoreDataFeaturesCommonTest {
 
     @Test
     fun vodMetadataEnricherZeroNetworkWhenUnconfiguredAndPersonMatches() = runTest {
-        val cacheDao = FakeVodMetadataCacheDao()
+        val cacheDao = SharedFakeVodMetadataCacheDao()
         var networkCalls = 0
         var nowSec = 1_700_000_000L
         val secretStore = InMemorySecretStore()

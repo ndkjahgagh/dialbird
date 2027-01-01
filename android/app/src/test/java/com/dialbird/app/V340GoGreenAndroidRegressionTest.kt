@@ -25,6 +25,8 @@ import com.dialbird.app.data.sync.PlaybackActivityGate
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.player.AndroidMpvPlaybackEngine
 import com.dialbird.app.player.IptvPlayerPool
+import com.dialbird.app.player.MpvOptionsBuilder
+import com.dialbird.app.player.MpvSurfaceCoordinator
 import com.dialbird.app.player.api.ExternalSubtitleConfig
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.recording.PlexSmbMedia3DataSource
@@ -159,7 +161,7 @@ class V340GoGreenAndroidRegressionTest {
             override fun releaseMultiViewPlayers() = Unit
             override fun requestCastForTarget(target: ActivePlaybackTarget, startPositionMs: Long) = Unit
             override fun executeCastTarget(target: ActivePlaybackTarget, startPositionMs: Long) = Unit
-            override fun commitCastSinglePlayerState(target: ActivePlaybackTarget, recordRecents: Boolean) = Unit
+            override fun commitCastSinglePlayerState(target: ActivePlaybackTarget) = Unit
             override fun persistCastNonLiveProgress(markCompleted: Boolean, overridePosMs: Long?, overrideDurMs: Long?, includeJellyfin: Boolean) = Unit
             override fun stopActiveJellyfinSessionIfNeeded(target: ActivePlaybackTarget?, posMs: Long?, isPaused: Boolean) = Unit
             override fun resumeSinglePlayerIfPaused() = Unit
@@ -382,9 +384,9 @@ class V340GoGreenAndroidRegressionTest {
         assertFalse(tracker.audioFocusRegistered)
 
         // setBackgroundAudioOnly(false) restores activeVo only when nativeSurfaceAttached == true
-        assertEquals("gpu-next", AndroidMpvPlaybackEngine.resolveForegroundRestoreVo(backgroundAudioOnly = false, nativeSurfaceAttached = true, activeVo = "gpu-next"))
-        assertNull(AndroidMpvPlaybackEngine.resolveForegroundRestoreVo(backgroundAudioOnly = true, nativeSurfaceAttached = true, activeVo = "gpu-next"))
-        assertNull(AndroidMpvPlaybackEngine.resolveForegroundRestoreVo(backgroundAudioOnly = false, nativeSurfaceAttached = false, activeVo = "gpu-next"))
+        assertEquals("gpu-next", MpvSurfaceCoordinator.resolveForegroundRestoreVo(backgroundAudioOnly = false, nativeSurfaceAttached = true, activeVo = "gpu-next"))
+        assertNull(MpvSurfaceCoordinator.resolveForegroundRestoreVo(backgroundAudioOnly = true, nativeSurfaceAttached = true, activeVo = "gpu-next"))
+        assertNull(MpvSurfaceCoordinator.resolveForegroundRestoreVo(backgroundAudioOnly = false, nativeSurfaceAttached = false, activeVo = "gpu-next"))
 
         // Plex SMB fallback-origin subtitle validation preserves X-Plex-Token only for the matching PMS origin
         val resolvedWithFallback = ResolvedPlaybackRequest(
@@ -402,7 +404,7 @@ class V340GoGreenAndroidRegressionTest {
             headers = emptyMap(),
             allowPrivateLan = true,
         )
-        val subMainRequest = AndroidMpvPlaybackEngine.resolveSubtitleValidationRequest(resolvedWithFallback, proxyLoadRequest)
+        val subMainRequest = MpvOptionsBuilder.resolveSubtitleValidationRequest(resolvedWithFallback, proxyLoadRequest)
         assertEquals("https://192.168.1.50:32400/library/parts/1/file.mkv", subMainRequest.url)
         assertEquals("secret-tok", subMainRequest.headers["X-Plex-Token"])
         assertFalse(subMainRequest.headers.containsKey(IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER))
@@ -422,7 +424,7 @@ class V340GoGreenAndroidRegressionTest {
             .build()
         val validSub = ExternalSubtitleConfig(url = "https://192.168.1.50:32400/library/streams/9.srt", mimeType = "application/x-subrip", language = "en", label = "English")
         val maliciousLanSub = ExternalSubtitleConfig(url = "http://192.168.1.99/evil.srt", mimeType = "application/x-subrip", language = "en", label = "Bad")
-        val validated = AndroidMpvPlaybackEngine.validateExternalSubtitles(
+        val validated = MpvOptionsBuilder.validateExternalSubtitles(
             subtitles = listOf(validSub, maliciousLanSub),
             mainRequest = subMainRequest,
             mainIsVerifiedLocal = false,
@@ -436,7 +438,7 @@ class V340GoGreenAndroidRegressionTest {
         val plexSub = validSub.copy(url = "https://203-0-113-20.abc.plex.direct:32400/library/streams/9.srt")
         assertEquals(
             listOf(plexSub.url),
-            AndroidMpvPlaybackEngine.validateExternalSubtitles(
+            MpvOptionsBuilder.validateExternalSubtitles(
                 subtitles = listOf(plexSub, validSub.copy(url = "https://203.0.113.50/other.srt")),
                 mainRequest = ResolvedPlaybackRequest(url = "https://203-0-113-20.abc.plex.direct:32400/a.mkv", userAgent = "Dialbird/3.4"),
                 mainIsVerifiedLocal = false,

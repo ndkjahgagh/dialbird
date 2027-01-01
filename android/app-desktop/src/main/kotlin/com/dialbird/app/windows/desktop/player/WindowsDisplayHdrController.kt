@@ -568,9 +568,9 @@ class WindowsDisplayHdrController(
             enabled: Boolean,
         ): Boolean {
             if (!Platform.isWindows()) return false
-            val normalizedKey = monitorKey?.trim()?.takeIf { it.isNotEmpty() }?.uppercase(Locale.ROOT)
+            val explicitKey = monitorKey?.trim()?.takeIf { it.isNotEmpty() }
             return runCatching {
-                val cached = if (!enabled && normalizedKey == null) {
+                val cached = if (!enabled && explicitKey == null) {
                     switchedTargetsByHwnd[targetHwnd]
                 } else {
                     null
@@ -578,7 +578,7 @@ class WindowsDisplayHdrController(
                 val target = resolveTargetDisplayPath(
                     targetHwnd = targetHwnd,
                     preferredTarget = cached,
-                    explicitDeviceName = monitorKey?.trim()?.takeIf { it.isNotEmpty() },
+                    explicitDeviceName = explicitKey,
                 ) ?: return false
                 val device = displayInfo(
                     User32DisplayConfig.INSTANCE,
@@ -833,14 +833,6 @@ class WindowsDisplayHdrController(
         constructor(p: Pointer) : super(p) {
             read()
         }
-    }
-
-    @Structure.FieldOrder("infoType", "id", "adapterId", "unionPayload")
-    internal class DISPLAYCONFIG_MODE_INFO : Structure() {
-        @JvmField var infoType: Int = 0
-        @JvmField var id: Int = 0
-        @JvmField var adapterId: LUID = LUID()
-        @JvmField var unionPayload: ByteArray = ByteArray(48)
     }
 
     @Structure.FieldOrder("type", "size", "adapterId", "id")

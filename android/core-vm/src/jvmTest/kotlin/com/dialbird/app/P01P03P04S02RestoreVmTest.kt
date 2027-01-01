@@ -47,7 +47,7 @@ import com.dialbird.app.vm.ToastController
 import com.dialbird.app.vm.VodDownloadController
 import com.dialbird.app.vm.core.JvmVodDownloadPlatformHost
 import com.dialbird.app.vm.core.PlaybackHost
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vm.plex.PlexEndpointRouter
 import com.dialbird.app.vm.plex.PlexOfflineAlternateAvailableException
@@ -59,7 +59,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -98,12 +97,6 @@ import kotlin.test.assertTrue
  *        preempt active LIVE_VIEWER leases and cleanly yield when a LIVE_VIEWER arrives.
  */
 class P01P03P04S02RestoreVmTest {
-
-    private class FakeUi(initial: MainUiState) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
 
     private class FakePlaybackHost : PlaybackHost {
         override var activeTarget: ActivePlaybackTarget? = null
@@ -755,7 +748,7 @@ class P01P03P04S02RestoreVmTest {
                 providerConnectionLimit = 1,
             )
             val quota = ProviderQuota.forSource("src-t05-single", listOf(source), emptyMap())
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     sources = listOf(source),
                     enabledModules = EnabledAppModules(iptvLive = true, iptvVod = true),

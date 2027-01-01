@@ -16,7 +16,6 @@ import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
-import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.ingest.PublicDohResolver
 import com.dialbird.app.data.ingest.SyncRequests
@@ -25,6 +24,7 @@ import com.dialbird.app.player.ViewerTransport
 import com.dialbird.app.vm.ExternalProfilePolicy
 import com.dialbird.app.vm.core.SharedPrefsCastPrefs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -316,6 +316,19 @@ internal suspend fun RecordingRun.planFailovers(
     val backupRequestProvider: () -> ResolvedPlaybackRequest? = {
         var resolvedBackup: ResolvedPlaybackRequest? = null
         fun isFailoverActive(): Boolean = !task.stopped && !task.networkStopped && service.scope.isActive
+        fun <T> boundedStep(
+            timeoutMs: Long,
+            dispatcher: CoroutineDispatcher = Dispatchers.IO,
+            block: suspend () -> T,
+        ): T? = RecordingService.runBoundedFailoverStep(
+            parentScope = service.scope,
+            dispatcher = dispatcher,
+            timeoutMs = timeoutMs,
+            isCancelled = { !isFailoverActive() },
+            onJobCreated = { task.backupJob = it },
+            onJobCleared = { if (task.backupJob === it) task.backupJob = null },
+            block = block,
+        )
         fun rollbackQuota(targetQuota: ProviderQuota): Boolean = RecordingService.rollbackRecordingQuotaBounded(
             timeoutMs = RecordingService.FAILOVER_MAIN_TRANSFER_TIMEOUT_MS,
             transferOnMain = { StreamCapacity.device.transferRecording(task, targetQuota) },
@@ -328,14 +341,7 @@ internal suspend fun RecordingRun.planFailovers(
             val bSrc = nextTarget.source ?: continue
             // A different channel on the same provider still needs a fresh permission check.
             if (bCh.channelId != channel.channelId) {
-                val allowed = RecordingService.runBoundedFailoverStep(
-                    parentScope = service.scope,
-                    dispatcher = Dispatchers.IO,
-                    timeoutMs = RecordingService.FAILOVER_POLICY_TIMEOUT_MS,
-                    isCancelled = { !isFailoverActive() },
-                    onJobCreated = { task.backupJob = it },
-                    onJobCleared = { if (task.backupJob === it) task.backupJob = null },
-                ) {
+                val allowed = boundedStep(RecordingService.FAILOVER_POLICY_TIMEOUT_MS) {
                     db.channelPrefDao().getById(bCh.channelId)?.hidden != true &&
                         service.externalPolicy().allowsChannel(bCh)
                 } ?: false
@@ -343,27 +349,34 @@ internal suspend fun RecordingRun.planFailovers(
             }
             val currentQuota = activeQuotaRef.get() ?: quota
             var quotaTransferred = false
+            fun rollbackIfTransferred(swallowErrors: Boolean = false) {
+                if (!quotaTransferred) return
+                quotaTransferred = false
+                val doRollback = {
+                    if (rollbackQuota(currentQuota)) {
+                        activeQuotaRef.set(currentQuota)
+                    }
+                }
+                if (swallowErrors) {
+                    try {
+                        doRollback()
+                    } catch (_: Throwable) {
+                        // Best-effort rollback before propagating cancellation.
+                    }
+                } else {
+                    doRollback()
+                }
+            }
             try {
                 if (!nextTarget.isSamePrimarySource) {
                     val bQuota = ProviderQuota.forSource(bSrc.id, sources, provider.groups)
                     if (bQuota.account != currentQuota.account) {
-                        RecordingService.runBoundedFailoverStep(
-                            parentScope = service.scope,
-                            dispatcher = Dispatchers.IO,
-                            timeoutMs = RecordingService.FAILOVER_CAST_RECLAIM_TIMEOUT_MS,
-                            isCancelled = { !isFailoverActive() },
-                            onJobCreated = { task.backupJob = it },
-                            onJobCleared = { if (task.backupJob === it) task.backupJob = null },
-                        ) {
+                        boundedStep(RecordingService.FAILOVER_CAST_RECLAIM_TIMEOUT_MS) {
                             reclaimUnattendedCast(bQuota, sources, provider)
                         }
-                        val transferred = RecordingService.runBoundedFailoverStep(
-                            parentScope = service.scope,
-                            dispatcher = Dispatchers.Main.immediate,
+                        val transferred = boundedStep(
                             timeoutMs = RecordingService.FAILOVER_MAIN_TRANSFER_TIMEOUT_MS,
-                            isCancelled = { !isFailoverActive() },
-                            onJobCreated = { task.backupJob = it },
-                            onJobCleared = { if (task.backupJob === it) task.backupJob = null },
+                            dispatcher = Dispatchers.Main.immediate,
                         ) {
                             StreamCapacity.device.transferRecording(task, bQuota)
                         } ?: false
@@ -371,49 +384,24 @@ internal suspend fun RecordingRun.planFailovers(
                         quotaTransferred = true
                         activeQuotaRef.set(bQuota)
                         if (!isFailoverActive()) {
-                            if (rollbackQuota(currentQuota)) {
-                                activeQuotaRef.set(currentQuota)
-                            }
-                            quotaTransferred = false
+                            rollbackIfTransferred()
                             break
                         }
-                        val handedOff = RecordingService.runBoundedFailoverStep(
-                            parentScope = service.scope,
-                            dispatcher = Dispatchers.IO,
-                            timeoutMs = RecordingService.FAILOVER_HANDOFF_TIMEOUT_MS,
-                            isCancelled = { !isFailoverActive() },
-                            onJobCreated = { task.backupJob = it },
-                            onJobCleared = { if (task.backupJob === it) task.backupJob = null },
-                        ) {
+                        val handedOff = boundedStep(RecordingService.FAILOVER_HANDOFF_TIMEOUT_MS) {
                             ViewerTransport.awaitHandoff(bQuota.account)
                         } ?: false
                         if (!handedOff) {
-                            if (rollbackQuota(currentQuota)) {
-                                activeQuotaRef.set(currentQuota)
-                            }
-                            quotaTransferred = false
+                            rollbackIfTransferred()
                             continue
                         }
                         ViewerTransport.captureClosed(currentQuota.account)
                     }
                 }
                 if (!isFailoverActive()) {
-                    if (quotaTransferred) {
-                        if (rollbackQuota(currentQuota)) {
-                            activeQuotaRef.set(currentQuota)
-                        }
-                        quotaTransferred = false
-                    }
+                    rollbackIfTransferred()
                     break
                 }
-                val candidate = RecordingService.runBoundedFailoverStep(
-                    parentScope = service.scope,
-                    dispatcher = Dispatchers.IO,
-                    timeoutMs = RecordingService.FAILOVER_RESOLVE_TIMEOUT_MS,
-                    isCancelled = { !isFailoverActive() },
-                    onJobCreated = { task.backupJob = it },
-                    onJobCleared = { if (task.backupJob === it) task.backupJob = null },
-                ) {
+                val candidate = boundedStep(RecordingService.FAILOVER_RESOLVE_TIMEOUT_MS) {
                     SyncRequests.run {
                         StreamUrlResolver.resolveLivePlaybackAtDnsIndex(
                             bCh,
@@ -430,22 +418,11 @@ internal suspend fun RecordingRun.planFailovers(
                 if (isUniqueCandidate && isFailoverActive()) {
                     resolvedBackup = candidate
                     quotaTransferred = false
-                } else if (quotaTransferred) {
-                    if (rollbackQuota(currentQuota)) {
-                        activeQuotaRef.set(currentQuota)
-                    }
-                    quotaTransferred = false
+                } else {
+                    rollbackIfTransferred()
                 }
             } catch (e: CancellationException) {
-                if (quotaTransferred) {
-                    try {
-                        if (rollbackQuota(currentQuota)) {
-                            activeQuotaRef.set(currentQuota)
-                        }
-                    } catch (_: Throwable) {
-                        // Best-effort rollback before propagating cancellation.
-                    }
-                }
+                rollbackIfTransferred(swallowErrors = true)
                 throw e
             }
         }

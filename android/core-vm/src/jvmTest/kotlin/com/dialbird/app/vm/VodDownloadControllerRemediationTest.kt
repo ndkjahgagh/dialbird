@@ -34,7 +34,7 @@ import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.recording.forSource
 import okio.Path.Companion.toPath
 import com.dialbird.app.vm.core.PlaybackHost
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.VodDownloadManager
@@ -49,8 +49,6 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -87,12 +85,6 @@ class VodDownloadControllerRemediationTest {
             rule.copy(profileId = "other"))))
     }
 
-
-    private class FakeUi(initial: MainUiState) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
 
     private class FakePlaybackHost(
         var singlePlayerOpen: Boolean = false,
@@ -204,7 +196,7 @@ class VodDownloadControllerRemediationTest {
                 serverMachineId = "srv-1",
                 wanBaseUrls = listOf("https://plex.example.invalid:32400"),
             )
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     enabledModules = EnabledAppModules(plex = true),
                     plex = PlexUiState(
@@ -332,7 +324,7 @@ class VodDownloadControllerRemediationTest {
                 localPath = dlDir.resolve("other.mp4").absolutePath,
             )
             db.vodDownloadDao().upsert(otherCopy)
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     vodDownloads = listOf(entity, otherCopy),
                     singlePlayer = ActivePlaybackState(
@@ -405,7 +397,7 @@ class VodDownloadControllerRemediationTest {
             val smartSyncCompleted = AtomicBoolean(false)
             val releaseProvider = java.util.concurrent.CountDownLatch(1)
             val httpClient = IptvHttpClient(okHttp)
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     enabledModules = EnabledAppModules(plex = true),
                     plex = PlexUiState(isConfigured = true, serverMachineId = "srv-1"),
@@ -480,7 +472,7 @@ class VodDownloadControllerRemediationTest {
             }
             val ctrl = VodDownloadController(
                 parent = scope,
-                ui = FakeUi(MainUiState()),
+                ui = TestUiStateAccess(MainUiState()),
                 dbProvider = { db },
                 secretStore = InMemorySecretStore(),
                 httpClient = IptvHttpClient(okHttp),
@@ -519,7 +511,7 @@ class VodDownloadControllerRemediationTest {
         val finishStream = CompletableDeferred<Unit>()
         try {
             var opens = 0
-            val ui = FakeUi(MainUiState())
+            val ui = TestUiStateAccess(MainUiState())
             val manager = VodDownloadManager(
                 dao = db.vodDownloadDao(),
                 downloadsDir = dir.absolutePath.toPath(),
@@ -652,7 +644,7 @@ class VodDownloadControllerRemediationTest {
             )
             val ctrl = VodDownloadController(
                 parent = scope,
-                ui = FakeUi(
+                ui = TestUiStateAccess(
                     MainUiState(
                         enabledModules = EnabledAppModules(plex = true),
                         plex = PlexUiState(isConfigured = true, serverMachineId = "srv-1", activeHomeUserUuid = "user-b"),
@@ -716,7 +708,7 @@ class VodDownloadControllerRemediationTest {
                 maxConnections = 1,
                 providerConnectionLimit = 1,
             )
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     sources = listOf(source),
                     enabledModules = EnabledAppModules(iptvVod = true),

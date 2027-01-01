@@ -17,7 +17,7 @@ import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.vm.core.InMemorySecretStore
 import com.dialbird.app.vm.core.KeyTokenStrings
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -26,7 +26,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
@@ -55,12 +54,6 @@ import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class UserSyncControllerTest {
-
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
 
     private class ThreadRecordingUserSyncStore(
         private val delegate: InMemorySecretStore = InMemorySecretStore(),
@@ -129,7 +122,7 @@ class UserSyncControllerTest {
             val secondEntered = CountDownLatch(1)
             val secondRelease = CountDownLatch(1)
 
-            val ui = FakeUi()
+            val ui = TestUiStateAccess()
             val toasts = ToastController(parent, mainImmediate = mainDispatcher)
             val controller = UserSyncController(
                 parent = parent,
@@ -203,7 +196,7 @@ class UserSyncControllerTest {
                 lastSyncEpochMs = 1_700_000_000_000L,
             )
             secrets.setUserSyncConfig(configured)
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     userSyncConfig = UserSyncController.maskSecrets(configured),
                     userSyncStatus = UserSyncStatus(
@@ -303,7 +296,7 @@ class UserSyncControllerTest {
             val rawOkClient = OkHttpClient.Builder().addInterceptor(interceptor).build().also { okClient = it }
             val httpClient = IptvHttpClient(rawOkClient)
             val secrets = InMemorySecretStore()
-            val ui = FakeUi()
+            val ui = TestUiStateAccess()
             val toasts = ToastController(parent, mainImmediate = mainDispatcher)
             val applications = AtomicInteger()
             val created = UserSyncController(
@@ -410,7 +403,7 @@ class UserSyncControllerTest {
         try {
             val baseSecrets = InMemorySecretStore()
             val recordingStore = ThreadRecordingUserSyncStore(baseSecrets)
-            val ui = FakeUi()
+            val ui = TestUiStateAccess()
             val toasts = ToastController(parent, mainImmediate = mainDispatcher)
             val controller = UserSyncController(
                 parent = parent,
@@ -481,7 +474,7 @@ class UserSyncControllerTest {
         try {
             val baseSecrets = InMemorySecretStore()
             val recordingStore = ThreadRecordingUserSyncStore(baseSecrets)
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(parent = ParentRules(enabled = true, unlocked = false)),
             )
             val toasts = ToastController(parent, mainImmediate = mainDispatcher)

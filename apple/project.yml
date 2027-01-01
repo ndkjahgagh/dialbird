@@ -28,10 +28,9 @@ settings:
       - "$(inherited)"
       - "$(PROJECT_DIR)/Frameworks"
 
-targets:
-  Dialbird:
+targetTemplates:
+  DialbirdApp:
     type: application
-    platform: iOS
     sources:
       - path: Dialbird/Sources
       - path: Dialbird/Resources
@@ -51,13 +50,6 @@ targets:
       base:
         PRODUCT_NAME: Dialbird
         PRODUCT_BUNDLE_IDENTIFIER: com.dialbird.app
-        TARGETED_DEVICE_FAMILY: "1,2"
-        INFOPLIST_FILE: Dialbird/Info-iOS.plist
-        CODE_SIGN_ENTITLEMENTS: "$(DIALBIRD_IOS_ENTITLEMENTS)"
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-      configs:
-        Release:
-          PROVISIONING_PROFILE_SPECIFIER: "$(DIALBIRD_IOS_PROFILE)"
     dependencies:
       - framework: Frameworks/DialbirdCore.xcframework
         embed: true
@@ -67,28 +59,38 @@ targets:
       - package: AMSMB2
         product: AMSMB2
 
-  DialbirdTV:
-    type: application
-    platform: tvOS
+  DialbirdUnitTests:
+    type: bundle.unit-test
     sources:
-      - path: Dialbird/Sources
-      - path: Dialbird/Resources
-      - path: ../android/app/src/main/assets/default_sports_config.json
-        buildPhase: resources
-      - path: ../android/shared-ui/src/commonMain/composeResources/files/dialbird-demo.mp4
-        buildPhase: resources
-      - path: ../android/shared-ui/src/commonMain/composeResources/font/plex_sans_regular.ttf
-        buildPhase: resources
-      - path: ../android/shared-ui/src/commonMain/composeResources/font/plex_sans_medium.ttf
-        buildPhase: resources
-      - path: ../android/shared-ui/src/commonMain/composeResources/font/plex_sans_semibold.ttf
-        buildPhase: resources
-      - path: ../android/shared-ui/src/commonMain/composeResources/font/plex_sans_bold.ttf
-        buildPhase: resources
+      - path: DialbirdTests
     settings:
       base:
-        PRODUCT_NAME: Dialbird
-        PRODUCT_BUNDLE_IDENTIFIER: com.dialbird.app
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Dialbird.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Dialbird"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - framework: Frameworks/DialbirdCore.xcframework
+        embed: false
+
+targets:
+  Dialbird:
+    templates: [DialbirdApp]
+    platform: iOS
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_FILE: Dialbird/Info-iOS.plist
+        CODE_SIGN_ENTITLEMENTS: "$(DIALBIRD_IOS_ENTITLEMENTS)"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      configs:
+        Release:
+          PROVISIONING_PROFILE_SPECIFIER: "$(DIALBIRD_IOS_PROFILE)"
+
+  DialbirdTV:
+    templates: [DialbirdApp]
+    platform: tvOS
+    settings:
+      base:
         INFOPLIST_FILE: Dialbird/Info-tvOS.plist
         CODE_SIGN_ENTITLEMENTS: "$(DIALBIRD_TVOS_ENTITLEMENTS)"
         ASSETCATALOG_COMPILER_APPICON_NAME: TVAppIcon
@@ -96,13 +98,6 @@ targets:
         Release:
           PROVISIONING_PROFILE_SPECIFIER: "$(DIALBIRD_TVOS_PROFILE)"
     dependencies:
-      - framework: Frameworks/DialbirdCore.xcframework
-        embed: true
-        codeSign: true
-      - package: MPVKit
-        product: MPVKit
-      - package: AMSMB2
-        product: AMSMB2
       - target: DialbirdTopShelf
         embed: true
 
@@ -128,36 +123,22 @@ targets:
           PROVISIONING_PROFILE_SPECIFIER: "$(DIALBIRD_TOPSHELF_PROFILE)"
 
   DialbirdTests:
-    type: bundle.unit-test
+    templates: [DialbirdUnitTests]
     platform: iOS
-    sources:
-      - path: DialbirdTests
     settings:
       base:
         PRODUCT_NAME: DialbirdTests
-        GENERATE_INFOPLIST_FILE: YES
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Dialbird.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Dialbird"
-        BUNDLE_LOADER: "$(TEST_HOST)"
     dependencies:
       - target: Dialbird
-      - framework: Frameworks/DialbirdCore.xcframework
-        embed: false
 
   DialbirdTVTests:
-    type: bundle.unit-test
+    templates: [DialbirdUnitTests]
     platform: tvOS
-    sources:
-      - path: DialbirdTests
     settings:
       base:
         PRODUCT_NAME: DialbirdTVTests
-        GENERATE_INFOPLIST_FILE: YES
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Dialbird.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Dialbird"
-        BUNDLE_LOADER: "$(TEST_HOST)"
     dependencies:
       - target: DialbirdTV
-      - framework: Frameworks/DialbirdCore.xcframework
-        embed: false
 
 schemes:
   Dialbird-iOS:

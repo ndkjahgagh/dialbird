@@ -20,19 +20,16 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.core.MultiViewPlatform
 import com.dialbird.app.vm.core.MultiViewStore
 import com.dialbird.app.vm.core.PlaybackHost
-import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.TilePlayback
 import com.dialbird.app.vm.core.TileSlot
-import com.dialbird.app.vm.core.UiStateAccess
-import com.dialbird.app.vm.core.VmPluralKey
-import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.core.TestUiStateAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -60,12 +57,6 @@ class U01MultiViewGridResetRegressionTest {
     @BeforeTest fun setUp() { Dispatchers.setMain(dispatcher) }
     @AfterTest fun tearDown() { Dispatchers.resetMain() }
 
-    private class FakeUi(initial: MainUiState) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
-
     private class FakeHost : MultiViewHost {
         override fun isHostForeground() = true
         override fun allowsChannelWithPrefs(
@@ -83,7 +74,7 @@ class U01MultiViewGridResetRegressionTest {
         override fun refreshActiveConfiguredSecrets() = Unit
     }
 
-    private class FakePlayback(private val ui: FakeUi) : PlaybackHost {
+    private class FakePlayback(private val ui: TestUiStateAccess) : PlaybackHost {
         override val activeTarget: ActivePlaybackTarget? get() = null
         override fun isSinglePlayerOpen() = ui.value.singlePlayer.isSinglePlayerOpen
         override fun closeSinglePlayer() = Unit
@@ -165,21 +156,16 @@ class U01MultiViewGridResetRegressionTest {
         override fun allSecrets(): Map<String, SourceSecrets> = emptyMap()
     }
 
-    private object FakeStrings : Strings {
-        override fun str(key: VmStringKey, vararg args: Any) = key.name
-        override fun quantity(key: VmPluralKey, count: Int, vararg args: Any) = "${key.name}#$count"
-    }
-
     private class Env(
         val c: MultiViewController,
-        val ui: FakeUi,
+        val ui: TestUiStateAccess,
         val tiles: FakeTiles,
         val parent: CoroutineScope,
     )
 
     private fun TestScope.env(initial: MainUiState): Env {
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[Job]) + dispatcher)
-        val ui = FakeUi(initial)
+        val ui = TestUiStateAccess(initial)
         val tiles = FakeTiles()
         val c = MultiViewController(
             parent = parent,
@@ -193,7 +179,7 @@ class U01MultiViewGridResetRegressionTest {
             circuitBreaker = FailoverCircuitBreaker(),
             configMutex = Mutex(),
             toasts = ToastController(parent, mainImmediate = dispatcher),
-            strings = FakeStrings,
+            strings = KeyTokenStrings,
             initialDecoderCap = initial.multiViewDecoderCap,
             ioDispatcher = dispatcher,
             defaultDispatcher = dispatcher,

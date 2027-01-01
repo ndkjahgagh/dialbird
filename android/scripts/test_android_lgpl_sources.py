@@ -36,6 +36,7 @@ class AndroidLgplSourcesTest(unittest.TestCase):
                 for path in ("scripts/publish-armv7-generation.py", "scripts/armv7-dovi.Cargo.lock",
                              "scripts/rebuild-armv7-runtime.sh", "scripts/build-media3-ffmpeg-lgpl.ps1",
                              "scripts/patches/apply_ffmpeg_jni_swr_reinit.py", "scripts/gpl-prohibited-markers.json",
+                             "scripts/release_media.py", "scripts/release_common.py",
                              "app/src/main/assets/licenses/ANDROID-NATIVE-INVENTORY.json"):
                     self.assertEqual(source.read(path), (sources.ANDROID / path).read_bytes())
                 with ZipFile(io.BytesIO(source.read("sources/libplacebo.zip"))) as placebo:

@@ -2,19 +2,12 @@ package com.dialbird.app
 
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.db.DialbirdDatabase
-import com.dialbird.app.player.api.PlaybackEngine
-import com.dialbird.app.player.api.PlaybackEngineListener
-import com.dialbird.app.player.api.PlayerSlotHandle
-import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.store.CompositeJobRegistry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.withContext
@@ -28,18 +21,6 @@ import java.io.File
 import java.nio.file.Files
 
 class Wave3ARemediationTest {
-
-    private class NoOpPlaybackEngine : PlaybackEngine {
-        override val slots: StateFlow<Map<Int, PlayerSlotState>> = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap()).asStateFlow()
-        override fun acquireSlot(slotId: Int): PlayerSlotHandle = error("unused in Wave3ARemediationTest")
-        override fun releaseSlot(slotId: Int) = Unit
-        override fun setFocusedAudioSlot(slotId: Int) = Unit
-        override fun supportsSoftwareVideoDecoder(): Boolean = false
-        override fun recommendedMaxMultiViewSlots(): Int = 2
-        override fun addListener(listener: PlaybackEngineListener) = Unit
-        override fun removeListener(listener: PlaybackEngineListener) = Unit
-        override fun releaseAll() = Unit
-    }
 
     @Test
     fun compositeJobRegistryCatchesUncaughtBackgroundExceptions() = kotlinx.coroutines.test.runTest {
@@ -79,7 +60,7 @@ class Wave3ARemediationTest {
         val store = DialbirdStore(
             parentScope = scope,
             prefs = prefs,
-            playbackEngine = NoOpPlaybackEngine(),
+            playbackEngine = NoOpPlaybackEngine(maxMultiViewSlots = 2, failOnAcquire = true),
             dbProvider = { db },
             autoStartStartupLoads = false,
             mainImmediate = mainDisp,

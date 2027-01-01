@@ -563,7 +563,7 @@ actual fun rememberPlatformExactAlarmSettingsLauncher(
     }
 }
 
-actual fun ImageRequest.Builder.configureSoftwareArgb8888(): ImageRequest.Builder =
+fun ImageRequest.Builder.configureSoftwareArgb8888(): ImageRequest.Builder =
     allowHardware(false)
         .allowRgb565(false)
         .bitmapConfig(Bitmap.Config.ARGB_8888)

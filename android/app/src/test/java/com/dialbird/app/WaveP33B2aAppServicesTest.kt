@@ -370,7 +370,7 @@ class WaveP33B2aAppServicesTest {
         override fun releaseMultiViewPlayers() = Unit
         override fun requestCastForTarget(target: ActivePlaybackTarget, startPositionMs: Long) = Unit
         override fun executeCastTarget(target: ActivePlaybackTarget, startPositionMs: Long) = Unit
-        override fun commitCastSinglePlayerState(target: ActivePlaybackTarget, recordRecents: Boolean) = Unit
+        override fun commitCastSinglePlayerState(target: ActivePlaybackTarget) = Unit
         override fun persistCastNonLiveProgress(markCompleted: Boolean, overridePosMs: Long?, overrideDurMs: Long?, includeJellyfin: Boolean) {
             lastPersistMarkCompleted = markCompleted
         }

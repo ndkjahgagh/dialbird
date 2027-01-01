@@ -98,7 +98,7 @@ class DialbirdDatabaseMigration16To17Test {
         assertEquals(listOf("ch1"), db.channelDao().searchChannelsLike("dfw").map { it.channelId })
         assertEquals(listOf("ch1"), db.channelDao().searchChannelsLike("fox").map { it.channelId })
         assertEquals(setOf("ch1"), db.channelDao().searchAllVisibleFtsIds("kdfw", setOf("ch1")))
-        assertEquals("ch1", db.channelDao().getFirstEnabledByCanonicalKey("fox:kdfw")?.channelId)
+        assertEquals("ch1", db.channelDao().getRecordingFeedCandidates("fox:kdfw", "", 1, 0).firstOrNull()?.channelId)
         assertEquals("ch1", db.channelDao().recordingTvgPage("four.us", 0L).firstOrNull()?.channelId)
     }
 

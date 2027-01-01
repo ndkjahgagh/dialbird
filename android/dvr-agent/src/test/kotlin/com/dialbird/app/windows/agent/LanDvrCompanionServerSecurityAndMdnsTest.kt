@@ -348,7 +348,7 @@ class LanDvrCompanionServerSecurityAndMdnsTest {
         assertEquals(MdnsCompanionAdvertiser.TYPE_PTR, parsed[0].qtype)
 
         // parseByteRange edge check: end < start -> null (416)
-        assertNull(LanDvrCompanionServer.parseByteRange("bytes=50-10", 1000L))
+        assertNull(CompanionHttpCodec.parseByteRange("bytes=50-10", 1000L))
     }
 
     @Test

@@ -68,13 +68,31 @@ final class AppleNetworkPathObserver: @unchecked Sendable {
             return "\(status)|\(iface)|\(isExpensive)|\(isConstrained)"
         }
 
+        init(
+            status: NWPath.Status,
+            usesWifi: Bool,
+            usesEthernet: Bool,
+            usesCellular: Bool = false,
+            isExpensive: Bool,
+            isConstrained: Bool
+        ) {
+            self.status = status
+            self.usesWifi = usesWifi
+            self.usesEthernet = usesEthernet
+            self.usesCellular = usesCellular
+            self.isExpensive = isExpensive
+            self.isConstrained = isConstrained
+        }
+
         init(path: NWPath) {
-            self.status = path.status
-            self.usesWifi = path.usesInterfaceType(.wifi)
-            self.usesEthernet = path.usesInterfaceType(.wiredEthernet)
-            self.usesCellular = path.usesInterfaceType(.cellular)
-            self.isExpensive = path.isExpensive
-            self.isConstrained = path.isConstrained
+            self.init(
+                status: path.status,
+                usesWifi: path.usesInterfaceType(.wifi),
+                usesEthernet: path.usesInterfaceType(.wiredEthernet),
+                usesCellular: path.usesInterfaceType(.cellular),
+                isExpensive: path.isExpensive,
+                isConstrained: path.isConstrained
+            )
         }
     }
 

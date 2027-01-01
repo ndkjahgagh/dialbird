@@ -34,10 +34,6 @@ struct PlayerSideGuide: View, Equatable {
         #endif
     }
 
-    static func currentProgram(_ programs: [EpgProgramEntity]?, nowSec: Int64) -> EpgProgramEntity? {
-        programs?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
-    }
-
     var body: some View {
         PlayerSideGuideContent(onClose: onClose)
     }

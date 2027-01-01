@@ -11,7 +11,6 @@ linux/.tools/mpv-lgpl/.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -33,19 +32,14 @@ DEFAULT_OUTPUT_DIR = REPO_ROOT / "linux/.tools/mpv-lgpl"
 GPL_MARKERS_CONFIG_PATH = REPO_ROOT / "android/scripts/gpl-prohibited-markers.json"
 PORTABLE_RESOURCE_PREFIX = "DialbirdDesktop/lib/app/resources/"
 
-ENABLED_FEATURES_RE = re.compile(rb"List of enabled features:\s*([^\x00\r\n]+)")
-MPV_CONFIGURATION_RE = re.compile(rb"Configuration:\s*([^\x00\r\n]+)")
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+sys.path.insert(0, str(REPO_ROOT / "android/scripts"))
+from release_common import sha256_bytes, sha256_file  # noqa: E402
+from release_media import FORBIDDEN_NATIVE_MARKERS, find_forbidden_markers  # noqa: E402
 
 
 def load_forbidden_markers(config_path: Path = GPL_MARKERS_CONFIG_PATH) -> tuple[bytes, ...]:
+    if config_path.resolve() == GPL_MARKERS_CONFIG_PATH.resolve():
+        return FORBIDDEN_NATIVE_MARKERS
     data = json.loads(config_path.read_text(encoding="utf-8"))
     markers = tuple(item.encode("ascii") for item in data["forbidden_gpl_markers"])
     if not markers:
@@ -58,23 +52,25 @@ def verify_library_bytes(
     filename: str,
     expected_size: int,
     expected_sha256: str,
-    forbidden_markers: tuple[bytes, ...],
+    forbidden_markers: tuple[bytes, ...] | None = None,
 ) -> None:
     if len(data) != expected_size:
         raise ValueError(f"{filename}: size mismatch ({len(data)} != {expected_size})")
-    actual_sha = hashlib.sha256(data).hexdigest()
+    actual_sha = sha256_bytes(data)
     if actual_sha != expected_sha256.lower():
         raise ValueError(f"{filename}: SHA-256 mismatch ({actual_sha} != {expected_sha256.lower()})")
-    lower = data.lower()
-    for marker in forbidden_markers:
-        if marker.lower() in lower:
-            raise ValueError(f"{filename}: forbidden GPL/nonfree marker found: {marker.decode('ascii')}")
-    if filename.lower().startswith("libmpv"):
-        for feat_match in ENABLED_FEATURES_RE.finditer(data):
-            if "gpl" in feat_match.group(1).decode("latin1", "ignore").split():
-                raise ValueError(f"{filename}: forbidden mpv 'gpl' feature token found")
-        if not any(b"-Dgpl=false" in cfg_match.group(1) for cfg_match in MPV_CONFIGURATION_RE.finditer(data)):
+    if forbidden_markers is None or forbidden_markers == FORBIDDEN_NATIVE_MARKERS:
+        hits = find_forbidden_markers(data, filename=filename)
+    else:
+        lower = data.lower()
+        hits = [marker.decode("ascii") for marker in forbidden_markers if marker.lower() in lower]
+        hits.extend(h for h in find_forbidden_markers(data, filename=filename) if h.startswith(("mpv-feature:", "missing:")))
+    for hit in hits:
+        if hit == "mpv-feature:gpl":
+            raise ValueError(f"{filename}: forbidden mpv 'gpl' feature token found")
+        if hit == "missing:-Dgpl=false":
             raise ValueError(f"{filename}: missing positive LGPL evidence ('Configuration: ... -Dgpl=false')")
+        raise ValueError(f"{filename}: forbidden GPL/nonfree marker found: {hit}")
 
 
 def _linked(path: Path) -> bool:
@@ -238,7 +234,6 @@ def main(argv: list[str] | None = None) -> int:
                         help="Dedicated, unlinked directory for the pinned shared libraries only")
     parser.add_argument("--from-portable", type=Path, default=None)
     parser.add_argument("--verify-only", action="store_true")
-    parser.add_argument("--skip-archive-hash", action="store_true")
     args = parser.parse_args(argv)
 
     pin = json.loads(args.pin.read_text(encoding="utf-8"))
@@ -263,7 +258,7 @@ def main(argv: list[str] | None = None) -> int:
             pin,
             args.from_portable,
             args.output_dir,
-            expected_archive_sha=None if args.skip_archive_hash else expected_sha,
+            expected_archive_sha=expected_sha,
             forbidden_markers=markers,
         )
         print(f"Provisioned {len(staged)} verified Linux LGPL libraries from {args.from_portable} -> {args.output_dir}")

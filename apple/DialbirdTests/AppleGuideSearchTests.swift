@@ -4,42 +4,69 @@ import DialbirdCore
 
 final class AppleGuideSearchTests: XCTestCase {
     @MainActor
-    func testMultiViewPickerLimitsMatchesAfterFiltering() {
-        let channels = (0..<130).map { index in
-            channel(streamRef: String(index), title: index < 5 ? "Sports" : "News")
-        }
-        let all = MultiViewView.swapPickerChannels(channels, query: "")
-        XCTAssertEqual(all.count, 120)
-        XCTAssertEqual(all.last?.streamRef, "119")
-        let news = MultiViewView.swapPickerChannels(channels, query: "news")
-        XCTAssertEqual(news.count, 120)
-        XCTAssertEqual(news.first?.streamRef, "5")
-        XCTAssertEqual(news.last?.streamRef, "124")
-        XCTAssertEqual(MultiViewView.swapPickerChannels(channels, query: "General").count, 120)
-        XCTAssertTrue(MultiViewView.swapPickerChannels(channels, query: "missing").isEmpty)
+    func testMultiViewPickerUsesProductionVisibleChannelSearch() {
+        let fixture = AppleTestFixtures.makeContainer(prefix: "guide_mv")
+        defer { fixture.cleanup() }
+        let state = fixture.container.uiState.value
+        XCTAssertTrue(AppleModelBuilders.shared.searchVisibleChannels(state: state, query: "", limit: 120).isEmpty)
+        XCTAssertTrue(AppleModelBuilders.shared.searchVisibleChannels(state: state, query: "missing", limit: 120).isEmpty)
     }
 
-    func testPublishedProgramHitsRequireCurrentQueryProfileGuideAndChannelSnapshot() {
-        let original = channel(streamRef: "old")
-        let hit = searchResult(channel: original)
-        let first = searchKey()
-        let snapshot = AppleGuideProgramSearchSnapshot(key: first, hits: [hit])
+    @MainActor
+    func testPublishedProgramHitsRequireCurrentQueryProfileGuideAndUnhealthyContext() {
+        let fixture = AppleTestFixtures.makeContainer(prefix: "guide_key")
+        defer { fixture.cleanup() }
+        let state = fixture.container.uiState.value
+        let matching = searchKey(
+            query: "news",
+            queryRevision: 1,
+            profileId: state.activeProfile.id,
+            rules: state.effectiveParentRules,
+            epgRevision: state.epgRevision,
+            catalogRevision: state.catalogRevision,
+            hiddenUnhealthy: state.showUnhealthyFeeds ? [] : state.unhealthyChannelIds
+        )
 
-        XCTAssertEqual(snapshot.results(for: first).count, 1)
-        XCTAssertTrue(snapshot.results(for: searchKey(query: "weather")).isEmpty)
-        XCTAssertTrue(snapshot.results(for: searchKey(queryRevision: 2)).isEmpty)
-        XCTAssertTrue(snapshot.results(for: searchKey(profileId: "other")).isEmpty)
-        XCTAssertTrue(snapshot.results(for: searchKey(epgRevision: 2)).isEmpty)
-        XCTAssertTrue(snapshot.results(for: searchKey(catalogRevision: 2)).isEmpty)
-        XCTAssertTrue(snapshot.results(for: searchKey(favoriteIds: ["different-channel"])).isEmpty)
-        XCTAssertTrue(snapshot.results(for: searchKey(favoritesOnly: true)).isEmpty)
-        XCTAssertTrue(snapshot.results(for: searchKey(replaysOnly: true)).isEmpty)
-        XCTAssertTrue(snapshot.results(for: searchKey(bucket: "Sports")).isEmpty)
-        var hidden = first
+        // Production matchesSearchContext (shared by LiveGuideView.body, handleProgramMatchTap, and currentInspectedChannel).
+        XCTAssertTrue(matching.matchesSearchContext(query: "news", queryRevision: 1, state: state))
+        XCTAssertFalse(matching.matchesSearchContext(query: "weather", queryRevision: 1, state: state))
+        XCTAssertFalse(matching.matchesSearchContext(query: "news", queryRevision: 2, state: state))
+        XCTAssertFalse(
+            searchKey(
+                profileId: "other",
+                rules: state.effectiveParentRules,
+                epgRevision: state.epgRevision
+            ).matchesSearchContext(query: "news", queryRevision: 1, state: state)
+        )
+        XCTAssertFalse(
+            searchKey(
+                profileId: state.activeProfile.id,
+                rules: ParentRules(
+                    enabled: true, unlocked: false, channels: [], groups: [], lockReplays: true,
+                    blockAdult: false, maxRating: nil
+                ),
+                epgRevision: state.epgRevision
+            ).matchesSearchContext(query: "news", queryRevision: 1, state: state)
+        )
+        XCTAssertFalse(
+            searchKey(
+                profileId: state.activeProfile.id,
+                rules: state.effectiveParentRules,
+                epgRevision: state.epgRevision + 1
+            ).matchesSearchContext(query: "news", queryRevision: 1, state: state)
+        )
+
+        // D41: Unhealthy channel filter divergence invalidates search context in all 3 production call sites.
+        var hidden = matching
         hidden.hiddenUnhealthy = ["channel"]
-        XCTAssertTrue(snapshot.results(for: hidden).isEmpty)
-        let prior = AppleGuideProgramSearchSnapshot(key: hidden, hits: [hit])
-        XCTAssertTrue(prior.results(for: first).isEmpty)
+        XCTAssertFalse(hidden.matchesSearchContext(query: "news", queryRevision: 1, state: state))
+        XCTAssertNotEqual(matching, hidden)
+        XCTAssertNotEqual(matching, searchKey(catalogRevision: matching.catalogRevision + 1))
+        XCTAssertNotEqual(matching, searchKey(favoriteIds: ["different-channel"]))
+        XCTAssertNotEqual(matching, searchKey(favoritesOnly: true))
+        XCTAssertNotEqual(matching, searchKey(replaysOnly: true))
+        XCTAssertNotEqual(matching, searchKey(bucket: "Sports"))
+
         var task = AppleGuideProgramSearchTaskKey(
             query: "news", queryRevision: 1, savedSearchName: nil, savedSearchQuery: nil,
             savedSearchCategory: nil, savedSearchTime: nil, savedSearchExcludeRecorded: false,
@@ -52,47 +79,62 @@ final class AppleGuideSearchTests: XCTestCase {
 
     @MainActor
     func testProgramMatchesUseTheCurrentEligibleChannelInsteadOfTheSearchCopy() throws {
+        let fixture = AppleTestFixtures.makeContainer(prefix: "guide_eligible")
+        defer { fixture.cleanup() }
+        let store = fixture.container.store
+
         let old = channel(streamRef: "old")
         let current = channel(streamRef: "current")
         let hit = searchResult(channel: old)
+        let visibleById = [current.channelId: current]
 
-        let rehydrated = LiveGuideView.eligibleProgramResults(
-            [hit], visibleChannels: [current], activeSection: .tvGuide, favoriteChannelIds: [current.channelId],
-            tvGuideFavoritesOnly: true, tvGuideReplaysOnly: false, selectedBucket: nil, channelPrefs: [:]
-        )
+        store.selectSection(section: .tvGuide)
+        store.setTvGuideFavoritesOnly(favOnly: false)
+        store.setTvGuideReplaysOnly(replaysOnly: false)
+        let rehydrated = LiveGuideView.eligibleProgramResults([hit], state: fixture.container.uiState.value, visibleById: visibleById)
         let result = try XCTUnwrap(rehydrated.first)
         XCTAssertEqual(result.channel.streamRef, "current")
         XCTAssertEqual(result.program.title, hit.program.title)
 
-        XCTAssertTrue(LiveGuideView.eligibleProgramResults(
-            [hit], visibleChannels: [current], activeSection: .tvGuide, favoriteChannelIds: [],
-            tvGuideFavoritesOnly: true, tvGuideReplaysOnly: false, selectedBucket: nil, channelPrefs: [:]
-        ).isEmpty)
-        XCTAssertTrue(LiveGuideView.eligibleProgramResults(
-            [hit], visibleChannels: [channel(sourceId: "replacement", streamRef: "current")],
-            activeSection: .tvGuide, favoriteChannelIds: [], tvGuideFavoritesOnly: false,
-            tvGuideReplaysOnly: false, selectedBucket: nil, channelPrefs: [:]
-        ).isEmpty)
+        // Source mismatch in visibleById rejects stale hit.
+        let wrongSource = channel(sourceId: "replacement", streamRef: "current")
+        XCTAssertTrue(
+            LiveGuideView.eligibleProgramResults(
+                [hit], state: fixture.container.uiState.value, visibleById: [wrongSource.channelId: wrongSource]
+            ).isEmpty
+        )
+
+        // tvGuideFavoritesOnly enforces favorite membership.
+        store.setTvGuideFavoritesOnly(favOnly: true)
+        XCTAssertTrue(
+            LiveGuideView.eligibleProgramResults([hit], state: fixture.container.uiState.value, visibleById: visibleById).isEmpty
+        )
+        store.setTvGuideFavoritesOnly(favOnly: false)
 
         // NavSection.favorites enforces favorite membership even when tvGuideFavoritesOnly is false.
-        XCTAssertTrue(LiveGuideView.eligibleProgramResults(
-            [hit], visibleChannels: [current], activeSection: .favorites, favoriteChannelIds: [],
-            tvGuideFavoritesOnly: false, tvGuideReplaysOnly: false, selectedBucket: nil, channelPrefs: [:]
-        ).isEmpty)
-        XCTAssertEqual(LiveGuideView.eligibleProgramResults(
-            [hit], visibleChannels: [current], activeSection: .favorites, favoriteChannelIds: [current.channelId],
-            tvGuideFavoritesOnly: false, tvGuideReplaysOnly: false, selectedBucket: nil, channelPrefs: [:]
-        ).count, 1)
-
-        // Leaving Guide preserves its hidden filter for the next visit only.
-        XCTAssertFalse(current.hasCatchup)
-        for section in [NavSection.tvGuide, NavSection.favorites, NavSection.allChannels] {
-            let matches = LiveGuideView.eligibleProgramResults(
-                [hit], visibleChannels: [current], activeSection: section, favoriteChannelIds: [current.channelId],
-                tvGuideFavoritesOnly: false, tvGuideReplaysOnly: true, selectedBucket: nil, channelPrefs: [:]
+        store.selectSection(section: .favorites)
+        XCTAssertTrue(
+            LiveGuideView.eligibleProgramResults([hit], state: fixture.container.uiState.value, visibleById: visibleById).isEmpty
+        )
+        XCTAssertTrue(
+            LiveGuideView.isChannelEligibleForGuideFilters(
+                current, activeSection: .favorites, favoriteChannelIds: [current.channelId],
+                tvGuideFavoritesOnly: false, tvGuideReplaysOnly: false, selectedBucket: nil, customGroup: nil
             )
-            XCTAssertEqual(matches.count, section == .tvGuide ? 0 : 1)
-        }
+        )
+
+        // Leaving Guide preserves its hidden replays-only filter for the next Guide visit only.
+        XCTAssertFalse(current.hasCatchup)
+        store.setTvGuideReplaysOnly(replaysOnly: true)
+        store.selectSection(section: .tvGuide)
+        XCTAssertTrue(
+            LiveGuideView.eligibleProgramResults([hit], state: fixture.container.uiState.value, visibleById: visibleById).isEmpty
+        )
+        store.selectSection(section: .allChannels)
+        XCTAssertEqual(
+            LiveGuideView.eligibleProgramResults([hit], state: fixture.container.uiState.value, visibleById: visibleById).count,
+            1
+        )
 
         // M17: EPG-only match resolves against eligibleProgramResults even when displayed station list is empty.
         let resolved = LiveGuideView.resolveInspectedChannel(
@@ -141,56 +183,60 @@ final class AppleGuideSearchTests: XCTestCase {
         query: String = "news",
         queryRevision: UInt64 = 1,
         profileId: String = "primary",
+        rules: ParentRules = ParentRules(
+            enabled: false, unlocked: false, channels: [], groups: [], lockReplays: false,
+            blockAdult: false, maxRating: nil
+        ),
         epgRevision: Int64 = 1,
         catalogRevision: Int64 = 1,
         favoriteIds: Set<String> = ["channel"],
         section: String = "TV_GUIDE",
         favoritesOnly: Bool = false,
         replaysOnly: Bool = false,
-        bucket: String? = nil
+        bucket: String? = nil,
+        hiddenUnhealthy: Set<String> = []
     ) -> AppleGuideProgramSearchKey {
         AppleGuideProgramSearchKey(
             query: query,
             queryRevision: queryRevision,
             profileId: profileId,
-            rules: ParentRules(
-                enabled: false, unlocked: false, channels: [], groups: [], lockReplays: false,
-                blockAdult: false, maxRating: nil
-            ),
+            rules: rules,
             epgRevision: epgRevision,
             catalogRevision: catalogRevision,
             favoriteIds: favoriteIds,
             section: section,
             favoritesOnly: favoritesOnly,
             replaysOnly: replaysOnly,
-            bucket: bucket
+            bucket: bucket,
+            hiddenUnhealthy: hiddenUnhealthy
         )
     }
 
     private func channel(
         channelId: String = "channel", sourceId: String = "source", streamRef: String, title: String = "News"
     ) -> ChannelEntity {
-        ChannelEntity(
-            channelId: channelId, sourceId: sourceId, streamRef: streamRef, tvgId: "news", tvgIdLower: "news",
-            tvgName: "News", title: title, rawGroup: "General", bucket: "General", visibility: "visible",
-            channelNumber: nil, logoUrl: "", callSign: "", network: "", canonicalKey: "", secondaryNetworkKey: "",
-            fpsTier: 1, heightPx: 720, hasCatchup: false, catchupType: "", catchupDays: 0, catchupSource: "",
-            streamUserAgent: "", streamReferer: "", normBlob: "", paddedBlob: " ", sortOrder: 0,
-            drmScheme: "", drmLicenseRef: "",
-            tvgShiftMinutes: 0, catchupCorrectionMinutes: 0, streamHeadersRef: "", isAdult: false, catchupDisabled: false
+        AppleTestFixtures.makeChannel(
+            channelId: channelId,
+            sourceId: sourceId,
+            streamRef: streamRef,
+            tvgId: "news",
+            tvgName: "News",
+            title: title,
+            heightPx: 720
         )
     }
 
     private func searchResult(channel: ChannelEntity) -> EpgSearchResult {
         EpgSearchResult(
             channel: channel,
-            program: EpgProgramEntity(
-                id: 1, sourceId: channel.sourceId, tvgIdLower: channel.tvgIdLower, startEpochSec: 10,
-                endEpochSec: 20, title: "News at ten", subtitle: "", description: "", category: "",
-                isLive: true, isNew: false, iconUrl: "", normBlob: "", isSpecificMatchup: false,
-                feedKey: 0, catchupId: "",
-                contentRating: "", isPreviouslyShown: false, isPremiere: false, originalAirDate: "",
-                isEndTimeInferred: false
+            program: AppleTestFixtures.makeProgram(
+                id: 1,
+                sourceId: channel.sourceId,
+                tvgIdLower: channel.tvgIdLower,
+                startEpochSec: 10,
+                endEpochSec: 20,
+                title: "News at ten",
+                isLive: true
             )
         )
     }

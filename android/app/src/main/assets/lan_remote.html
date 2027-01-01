@@ -135,8 +135,7 @@ function select(id,tracks,v){
     send(id,{index},v)
   };
 }
-function render(){
-  const v=info.version;
+function renderControls(v){
   $('title').textContent=info.now||t(info.multi?'multi':'choose');
   $('controls').hidden=!info.control;
   $('play').textContent=t(info.paused?'play':'pause');
@@ -144,6 +143,10 @@ function render(){
   $('play').onclick=()=>send(intent,{},v);
   for(const op of ['back','ahead']){$(op).hidden=!info.seek;$(op).onclick=()=>send(op,{},v)}
   select('audio',info.audio||[],v);select('subs',info.subs||[],v);
+}
+function render(){
+  const v=info.version;
+  renderControls(v);
   const list=$('results');list.replaceChildren();
   if(!rows.length){list.textContent=t('empty');return}
   for(const row of rows){
@@ -194,13 +197,7 @@ async function send(op,data={},version){
     info=next;confirmed=true;
     if(next.rows)rows=next.rows;
     if(changed||next.rows||op!=='state')render();
-    else{
-      $('title').textContent=info.now||t(info.multi?'multi':'choose');
-      $('controls').hidden=!info.control;
-      $('play').textContent=t(info.paused?'play':'pause');
-      $('play').onclick=()=>send(next.paused?'play':'pause',{},next.version);
-      select('audio',info.audio||[],next.version);select('subs',info.subs||[],next.version)
-    }
+    else renderControls(next.version);
     if(op==='favorite')search()
   }catch(_){
     if(active===session){

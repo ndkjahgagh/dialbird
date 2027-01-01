@@ -16,10 +16,10 @@ def main():
     for package in args.packages:
         with zipfile.ZipFile(package) as archive:
             verify_archive(archive, package, allow_custom_seed=args.allow_custom_seed)
-        if package.suffix.lower() == ".zip":
-            sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "windows/scripts"))
-            from verify_windows_lgpl_release import verify_local
-            verify_local(msix_path=package, allow_missing_dll=True)
+            if package.suffix.lower() == ".zip":
+                sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "windows/scripts"))
+                from verify_windows_lgpl_release import verify_local
+                verify_local(msix_path=package, skip_dll=True, archive=archive, media_already_verified=True)
     return 0
 
 

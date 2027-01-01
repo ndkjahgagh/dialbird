@@ -808,7 +808,6 @@ data class PlexOfflineProgressOutboxEntity(
 
         const val ACTION_PROGRESS = "PROGRESS"
         const val ACTION_EXPLICIT_RESTART = "EXPLICIT_RESTART"
-        const val ACTION_MARK_WATCHED = "MARK_WATCHED"
         const val ACTION_RESET = "RESET"
 
         const val OP_FETCH_METADATA = "FETCH_METADATA"
@@ -970,7 +969,6 @@ data class LocalMediaTrackEntity(
 ) {
     companion object {
         const val KIND_SUBTITLE = "SUBTITLE"
-        const val KIND_AUDIO = "AUDIO"
     }
 }
 

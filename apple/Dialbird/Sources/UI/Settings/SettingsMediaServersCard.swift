@@ -321,7 +321,7 @@ extension SettingsView {
                     .disabled(st.userSyncStatus.isSyncing)
 
                     if st.userSyncStatus.lastSyncEpochMs > 0 {
-                        let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
+                        let tz = DialbirdTimeFormatter.resolvedTimeZone(for: st)
                         Text(DialbirdTimeFormatter.formatDateAndTime(epochMs: st.userSyncStatus.lastSyncEpochMs, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))
                             .font(DialbirdTheme.font(11))
                             .foregroundStyle(theme.textMuted)

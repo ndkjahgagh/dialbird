@@ -32,6 +32,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -73,6 +74,7 @@ import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.ui.PlayQualityPolicies
 import com.dialbird.app.ui.PlatformBackHandler
 import com.dialbird.app.ui.PlatformSystemInfo
+import com.dialbird.app.ui.SnapshotKey
 import com.dialbird.app.ui.isBackOrEscapeKey
 import com.dialbird.app.ui.isDpadDownKey
 import com.dialbird.app.ui.isDpadLeftKey
@@ -104,7 +106,6 @@ import com.dialbird.app.ui.theme.ProvideSharedShimmerPhase
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
-import com.dialbird.app.ui.guide.SnapshotKey
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -225,6 +226,9 @@ fun MultiViewScreen(
     var showPresetsDialog by remember(state.activeProfile.id, state.effectiveParentRules) { mutableStateOf(false) }
     var swapTargetTileIndex by remember(state.activeProfile.id, state.effectiveParentRules) { mutableStateOf<Int?>(null) }
     var liveMatchTargetTileIndex by remember(state.activeProfile.id, state.effectiveParentRules) { mutableStateOf<Int?>(null) }
+    fun isNoMvModalOpen(): Boolean =
+        !showChannelPicker && !showPresetsDialog &&
+            swapTargetTileIndex == null && liveMatchTargetTileIndex == null
     var showControlsHud by remember { mutableStateOf(true) }
     var showTileNavigation by remember { mutableStateOf(false) }
     val hudKeepAlive = remember { Channel<Unit>(Channel.CONFLATED) }
@@ -239,6 +243,14 @@ fun MultiViewScreen(
     val effectiveMaxTiles = remember(budget.maxConcurrentTiles, mv.layout) {
         mv.effectiveMaxTiles(budget)
     }
+    val renderedTileCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
+    val activeFocusTargetIndex = resolveMultiViewFocusTargetIndex(
+        tileCount = renderedTileCount,
+        focusedTileIndex = mv.focusedTileIndex,
+        zoomedTileIndex = mv.zoomedTileIndex,
+    )
+    fun activeTileFocusRequester(): FocusRequester? =
+        if (renderedTileCount > 0) tileFocus[activeFocusTargetIndex] else null
     val availablePresets = remember(budget) {
         viewModel.availableMultiViewLayoutPresets(budget)
     }
@@ -261,12 +273,11 @@ fun MultiViewScreen(
     LaunchedEffect(viewModel, state.activeProfile.id, sportsEnabled) {
         if (sportsEnabled) viewModel.refreshSportsData(force = false)
     }
-    val latestCanAddGame by androidx.compose.runtime.rememberUpdatedState(canAddGame)
+    val latestCanAddGame by rememberUpdatedState(canAddGame)
     val offerAllowed = state.isHostForeground && state.activeSection == NavSection.MULTI_VIEW &&
         !state.isProfileSelectionRequired && !state.cast.isConnectingOrConnected &&
         !state.singlePlayer.isSinglePlayerOpen && effectiveMaxTiles > 1 &&
-        showControlsHud && !showChannelPicker && !showPresetsDialog &&
-        liveMatchTargetTileIndex == null && swapTargetTileIndex == null && mv.zoomedTileIndex == null
+        showControlsHud && isNoMvModalOpen() && mv.zoomedTileIndex == null
     LaunchedEffect(mv.tileChannels.singleOrNull()?.channelId, state.activeProfile.id, offerAllowed, sportsEnabled) {
         if (mv.tileChannels.size != 1 || !offerAllowed || !viewModel.multiView.consumeLiveCompanionOffer()) {
             return@LaunchedEffect
@@ -292,35 +303,15 @@ fun MultiViewScreen(
         if (state.isTvDevice && transitioned) {
             delay(40L)
             if (hasTiles && liveMatchTargetTileIndex == null && !showChannelPicker) {
-                val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
-                if (renderedCount > 0) {
-                    val focusTargetIndex = resolveMultiViewFocusTargetIndex(
-                        tileCount = renderedCount,
-                        focusedTileIndex = mv.focusedTileIndex,
-                        zoomedTileIndex = mv.zoomedTileIndex,
-                    )
-                    runCatching { tileFocus[focusTargetIndex].requestFocus() }
-                }
+                activeTileFocusRequester()?.requestFocusSafely()
             } else if (!hasTiles) {
                 runCatching { emptyChooseFocus.requestFocus() }
             }
         }
     }
-    val activeFocusTargetIndex = resolveMultiViewFocusTargetIndex(
-        tileCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size),
-        focusedTileIndex = mv.focusedTileIndex,
-        zoomedTileIndex = mv.zoomedTileIndex,
-    )
     val focusedTileHasError = mv.tileErrors[activeFocusTargetIndex] != null
     suspend fun requestFocusedTileWhenReady(shouldAbort: () -> Boolean = { false }): Boolean {
-        val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
-        if (renderedCount <= 0) return false
-        val focusTargetIndex = resolveMultiViewFocusTargetIndex(
-            tileCount = renderedCount,
-            focusedTileIndex = mv.focusedTileIndex,
-            zoomedTileIndex = mv.zoomedTileIndex,
-        )
-        val target = tileFocus[focusTargetIndex]
+        val target = activeTileFocusRequester() ?: return false
         repeat(5) {
             withFrameNanos { }
             if (shouldAbort()) return false
@@ -329,13 +320,8 @@ fun MultiViewScreen(
         return false
     }
     LaunchedEffect(mv.focusedTileIndex, mv.zoomedTileIndex, focusedTileHasError, state.isTvDevice) {
-        if (state.isTvDevice && mv.tileChannels.isNotEmpty() && !toolbarHasFocus &&
-            !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null && liveMatchTargetTileIndex == null
-        ) {
-            requestFocusedTileWhenReady {
-                toolbarHasFocus || showChannelPicker || showPresetsDialog ||
-                    swapTargetTileIndex != null || liveMatchTargetTileIndex != null
-            }
+        if (state.isTvDevice && mv.tileChannels.isNotEmpty() && !toolbarHasFocus && isNoMvModalOpen()) {
+            requestFocusedTileWhenReady { toolbarHasFocus || !isNoMvModalOpen() }
         }
     }
     LaunchedEffect(state.activeReminderBanner != null, state.isTvDevice) {
@@ -343,35 +329,22 @@ fun MultiViewScreen(
         val bannerDismissed = mvFlags.hadReminderBanner && !hasBanner
         // UI-PB-P1-4: Update bookkeeping synchronously BEFORE suspending.
         mvFlags.hadReminderBanner = hasBanner
-        if (bannerDismissed && state.isTvDevice && mv.tileChannels.isNotEmpty() &&
-            !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null && liveMatchTargetTileIndex == null
-        ) {
-            val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
-            if (renderedCount > 0) {
-                val focusTargetIndex = resolveMultiViewFocusTargetIndex(
-                    tileCount = renderedCount,
-                    focusedTileIndex = mv.focusedTileIndex,
-                    zoomedTileIndex = mv.zoomedTileIndex,
-                )
+        if (bannerDismissed && state.isTvDevice && mv.tileChannels.isNotEmpty() && isNoMvModalOpen()) {
+            activeTileFocusRequester()?.let { target ->
                 withFrameNanos { }
-                runCatching { tileFocus[focusTargetIndex].requestFocus() }
+                target.requestFocusSafely()
             }
         }
     }
     LaunchedEffect(restoreTileFocus, showChannelPicker, showPresetsDialog, swapTargetTileIndex, liveMatchTargetTileIndex, mv.tileChannels, mv.layout, mv.zoomedTileIndex) {
-        if (restoreTileFocus && !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null && liveMatchTargetTileIndex == null) {
+        if (restoreTileFocus && isNoMvModalOpen()) {
             restoreTileFocus = false
-            val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
-            if (renderedCount > 0 && state.isTvDevice) {
-                val focusTargetIndex = resolveMultiViewFocusTargetIndex(
-                    tileCount = renderedCount,
-                    focusedTileIndex = mv.focusedTileIndex,
-                    zoomedTileIndex = mv.zoomedTileIndex,
-                )
-                withFrameNanos { }
-                val focused = runCatching { tileFocus[focusTargetIndex].requestFocus() }.isSuccess
-                if (focused) {
+            if (state.isTvDevice) {
+                activeTileFocusRequester()?.let { target ->
                     withFrameNanos { }
+                    if (target.requestFocusSafely()) {
+                        withFrameNanos { }
+                    }
                 }
             }
             mvFlags.suppressHudOnNextTileFocus = false
@@ -394,8 +367,7 @@ fun MultiViewScreen(
         hudTimeoutMs,
     ) {
         if ((showControlsHud || showTileNavigation) && !toolbarHasFocus && !toolbarScroll.isScrollInProgress &&
-            mv.tileChannels.isNotEmpty() && !showChannelPicker && !showPresetsDialog &&
-            swapTargetTileIndex == null && liveMatchTargetTileIndex == null
+            mv.tileChannels.isNotEmpty() && isNoMvModalOpen()
         ) {
             while (hudKeepAlive.tryReceive().isSuccess) { }
             while (true) {
@@ -410,10 +382,8 @@ fun MultiViewScreen(
     }
 
     // UI-P0-09: Pressing Back dismisses toolbar HUD or clears zoomed tile zero-rebuffer instead of exiting Multi-View.
-    val noMvModalOpen = !showChannelPicker && !showPresetsDialog &&
-        swapTargetTileIndex == null && liveMatchTargetTileIndex == null
     PlatformBackHandler(
-        enabled = mv.tileChannels.isNotEmpty() && noMvModalOpen &&
+        enabled = mv.tileChannels.isNotEmpty() && isNoMvModalOpen() &&
             (showControlsHud || mv.zoomedTileIndex != null),
     ) {
         when {
@@ -421,9 +391,7 @@ fun MultiViewScreen(
                 mvFlags.suppressHudOnNextTileFocus = true
                 // Keep Escape routed to this screen when the focused desktop toolbar disappears.
                 if (!state.isTvDevice && PlatformSystemInfo.sdkInt == 0) {
-                    val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
-                    val visibleTile = resolveMultiViewFocusTargetIndex(renderedCount, mv.focusedTileIndex, mv.zoomedTileIndex)
-                    tileFocus.getOrNull(visibleTile)?.requestFocusSafely()
+                    activeTileFocusRequester()?.requestFocusSafely()
                 }
                 showControlsHud = false
                 restoreTileFocus = true
@@ -481,9 +449,9 @@ fun MultiViewScreen(
             state.multiViewPresets,
             state.activeProfile,
             state.effectiveParentRules,
-            state.allEnabledChannels,
-            state.sources,
-            state.channelPrefs,
+            SnapshotKey(state.allEnabledChannels),
+            SnapshotKey(state.sources),
+            SnapshotKey(state.channelPrefs),
         ) {
             value = withContext(Dispatchers.Default) {
                 filterVisibleMultiViewPresets(
@@ -509,8 +477,8 @@ fun MultiViewScreen(
                     else -> Modifier
                 },
             )
-            .pointerInput(hudKeepAlive, noMvModalOpen) {
-                if (!noMvModalOpen) return@pointerInput
+            .pointerInput(hudKeepAlive, isNoMvModalOpen()) {
+                if (!isNoMvModalOpen()) return@pointerInput
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -833,14 +801,9 @@ fun MultiViewScreen(
                                     .onFocusChanged { toolbarHasFocus = it.hasFocus }
                                     .onPreviewKeyEvent { event ->
                                         if (event.type == KeyEventType.KeyDown && event.isDpadDownKey()) {
-                                            val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
-                                            if (renderedCount > 0) {
-                                                val focusTargetIndex = resolveMultiViewFocusTargetIndex(
-                                                    tileCount = renderedCount,
-                                                    focusedTileIndex = mv.focusedTileIndex,
-                                                    zoomedTileIndex = mv.zoomedTileIndex,
-                                                )
-                                                runCatching { tileFocus[focusTargetIndex].requestFocus() }
+                                            val target = activeTileFocusRequester()
+                                            if (target != null) {
+                                                target.requestFocusSafely()
                                                 true
                                             } else false
                                         } else false

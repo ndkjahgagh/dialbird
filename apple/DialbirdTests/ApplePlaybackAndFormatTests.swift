@@ -361,27 +361,9 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         )
 
         let engine = ApplePlaybackEngine()
-        let cfg = PlayerEngineConfig(
-            liveBufferProfile: .normal,
-            audioOutputMode: .auto,
-            videoDecoderMode: .hardware,
-            abrPolicy: .autoAbr,
-            tunneledPlayback: false,
-            stereoDownmix: false,
-            afrMode: .seamlessOnly,
-            audioSyncOffsetMs: 0,
-            multiViewTileCount: 1,
-            liveBackBufferMs: 0,
-            liveTimeshiftSec: 0,
-            broadcastLoudnessMode: .off,
+        let cfg = AppleTestFixtures.makeEngineConfig(
             audioGainPercent: 160,
-            playbackEnginePreference: .compatibility,
-            doviProfile7Mode: DoviProfile7Mode.companion.fromString(raw: "CONVERT_TO_8_1"),
-            pgsHdrBrightnessPercent: 70,
-            useLibassForAss: true,
-            forceTrueHdPassthrough: false,
-            plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
-            plexSubtitlePolicy: .clientSideNeverBurn
+            playbackEnginePreference: .compatibility
         )
         let slotCfg = AppleModelBuilders.shared.makeRecordingPlaybackConfig(
             recordingId: "rec-gain-test",
@@ -416,7 +398,8 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             userAgent: "",
             epgOffsetMinutes: 0,
             enabled: true,
-            includedGroupsJson: nil
+            includedGroupsJson: nil,
+            manualExpiryEpochSec: nil
         )
         let secrets = AppleModelBuilders.shared.makeSourceSecrets(
             playlistUrl: "",
@@ -441,41 +424,19 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             sharedConnectionAccount: "",
             xtreamFallbackBaseUrls: []
         )
-        let ch = ChannelEntity(
+        let ch = AppleTestFixtures.makeChannel(
             channelId: "ch-cu-1",
             sourceId: "src-cu",
             streamRef: "xtream:live:4455",
             tvgId: "news.us",
-            tvgIdLower: "news.us",
             tvgName: "News HD",
             title: "News HD",
             rawGroup: "News",
-            bucket: "News",
-            visibility: "visible",
-            channelNumber: nil,
-            logoUrl: "",
-            callSign: "",
-            network: "",
-            canonicalKey: "",
-            secondaryNetworkKey: "",
-            fpsTier: 1,
-            heightPx: 1080,
             hasCatchup: true,
             catchupType: "xc",
             catchupDays: 7,
-            catchupSource: "",
-            streamUserAgent: "",
-            streamReferer: "",
             normBlob: "news hd",
-            paddedBlob: " news hd ",
-            sortOrder: 0,
-            drmScheme: "",
-            drmLicenseRef: "",
-            tvgShiftMinutes: 0,
-            catchupCorrectionMinutes: 0,
-            streamHeadersRef: "",
-            isAdult: false,
-            catchupDisabled: false
+            paddedBlob: " news hd "
         )
 
         let resolved = StreamUrlResolver.shared.resolveManualArchivePlayback(
@@ -581,28 +542,7 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
     }
 
     func testAppleMpvOptionBuilderVoGpuNextVerifyHostAndDtsX() throws {
-        let engineCfg = PlayerEngineConfig(
-            liveBufferProfile: .normal,
-            audioOutputMode: .auto,
-            videoDecoderMode: .hardware,
-            abrPolicy: .autoAbr,
-            tunneledPlayback: false,
-            stereoDownmix: false,
-            afrMode: .seamlessOnly,
-            audioSyncOffsetMs: 0,
-            multiViewTileCount: 1,
-            liveBackBufferMs: 0,
-            liveTimeshiftSec: 0,
-            broadcastLoudnessMode: .off,
-            audioGainPercent: 100,
-            playbackEnginePreference: .auto,
-            doviProfile7Mode: DoviProfile7Mode.companion.fromString(raw: "CONVERT_TO_8_1"),
-            pgsHdrBrightnessPercent: 70,
-            useLibassForAss: true,
-            forceTrueHdPassthrough: false,
-            plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
-            plexSubtitlePolicy: .clientSideNeverBurn
-        )
+        let engineCfg = AppleTestFixtures.makeEngineConfig()
 
         let plexDirectUrl = try XCTUnwrap(URL(string: "https://192-168-1-20.xyz.plex.direct:32400/library/parts/1/file.mkv"))
         let handheldProfile = AppleMpvOptionBuilder.build(
@@ -642,27 +582,9 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertEqual(handheldProfile.options["start"], "12.500")
 
         // HDMI output on tvOS/iOS must preserve multichannel 7.1 LPCM and configure HDR10 peak computation.
-        let hdmiCfg = PlayerEngineConfig(
-            liveBufferProfile: .normal,
-            audioOutputMode: .auto,
-            videoDecoderMode: .hardware,
-            abrPolicy: .autoAbr,
-            tunneledPlayback: false,
-            stereoDownmix: false,
-            afrMode: .seamlessOnly,
-            audioSyncOffsetMs: 0,
-            multiViewTileCount: 1,
-            liveBackBufferMs: 0,
-            liveTimeshiftSec: 0,
-            broadcastLoudnessMode: .off,
-            audioGainPercent: 100,
-            playbackEnginePreference: .auto,
+        let hdmiCfg = AppleTestFixtures.makeEngineConfig(
             doviProfile7Mode: .forceHdr10,
-            pgsHdrBrightnessPercent: 100,
-            useLibassForAss: true,
-            forceTrueHdPassthrough: false,
-            plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
-            plexSubtitlePolicy: .clientSideNeverBurn
+            pgsHdrBrightnessPercent: 100
         )
         let hdmiProfile = AppleMpvOptionBuilder.build(
             url: plexDirectUrl,
@@ -1020,27 +942,9 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
     }
 
     func testWave7MpvCacheSubUseMarginsCaptionOffsetAndTsFmp4Parity() throws {
-        let cfg = PlayerEngineConfig(
+        let cfg = AppleTestFixtures.makeEngineConfig(
             liveBufferProfile: .large,
-            audioOutputMode: .auto,
-            videoDecoderMode: .hardware,
-            abrPolicy: .autoAbr,
-            tunneledPlayback: false,
-            stereoDownmix: false,
-            afrMode: .seamlessOnly,
-            audioSyncOffsetMs: 0,
-            multiViewTileCount: 1,
-            liveBackBufferMs: 0,
-            liveTimeshiftSec: 90,
-            broadcastLoudnessMode: .off,
-            audioGainPercent: 100,
-            playbackEnginePreference: .auto,
-            doviProfile7Mode: DoviProfile7Mode.companion.fromString(raw: "CONVERT_TO_8_1"),
-            pgsHdrBrightnessPercent: 70,
-            useLibassForAss: true,
-            forceTrueHdPassthrough: false,
-            plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
-            plexSubtitlePolicy: .clientSideNeverBurn
+            liveTimeshiftSec: 90
         )
         let tsUrl = try XCTUnwrap(URL(string: "https://cdn.example.com/live/channel1.ts?format=fmp4"))
         XCTAssertEqual(
@@ -1153,11 +1057,11 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
 
     func testVodTransportGateEpgOffsetClampAvGainAndGuideProgramFilter() throws {
         // D56: Unmetered LAN download gate fails closed on expensive/constrained/cellular paths.
-        XCTAssertTrue(AppleVodDownloadManager.evaluateUnmeteredLanTransport(isSatisfied: true, usesWifiOrEthernet: true, isExpensive: false, isConstrained: false))
-        XCTAssertFalse(AppleVodDownloadManager.evaluateUnmeteredLanTransport(isSatisfied: false, usesWifiOrEthernet: true, isExpensive: false, isConstrained: false))
-        XCTAssertFalse(AppleVodDownloadManager.evaluateUnmeteredLanTransport(isSatisfied: true, usesWifiOrEthernet: false, isExpensive: false, isConstrained: false))
-        XCTAssertFalse(AppleVodDownloadManager.evaluateUnmeteredLanTransport(isSatisfied: true, usesWifiOrEthernet: true, isExpensive: true, isConstrained: false))
-        XCTAssertFalse(AppleVodDownloadManager.evaluateUnmeteredLanTransport(isSatisfied: true, usesWifiOrEthernet: true, isExpensive: false, isConstrained: true))
+        XCTAssertTrue(AppleNetworkPathObserver.PathSnapshot(status: .satisfied, usesWifi: true, usesEthernet: false, isExpensive: false, isConstrained: false).isUnmeteredWifiOrEthernet)
+        XCTAssertFalse(AppleNetworkPathObserver.PathSnapshot(status: .unsatisfied, usesWifi: true, usesEthernet: false, isExpensive: false, isConstrained: false).isUnmeteredWifiOrEthernet)
+        XCTAssertFalse(AppleNetworkPathObserver.PathSnapshot(status: .satisfied, usesWifi: false, usesEthernet: false, isExpensive: false, isConstrained: false).isUnmeteredWifiOrEthernet)
+        XCTAssertFalse(AppleNetworkPathObserver.PathSnapshot(status: .satisfied, usesWifi: true, usesEthernet: false, isExpensive: true, isConstrained: false).isUnmeteredWifiOrEthernet)
+        XCTAssertFalse(AppleNetworkPathObserver.PathSnapshot(status: .satisfied, usesWifi: true, usesEthernet: false, isExpensive: false, isConstrained: true).isUnmeteredWifiOrEthernet)
 
         // D60: Single AVPlayer gain stage without stacked AVAudioMix.
         XCTAssertEqual(ApplePlayerSlotHandle.computeAvPlayerVolume(baseVolume: 0.5, audioGainPercent: 100), 0.5, accuracy: 0.001)
@@ -1171,57 +1075,15 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertEqual(SourcesManagerSheet.parseClampedEpgOffsetMinutes("not-a-number"), 0)
 
         // D51: Guide filter eligibility honors customGroup override and catchup/favorite toggles.
-        let ch = ChannelEntity(
+        let ch = AppleTestFixtures.makeChannel(
             channelId: "ch-sports-custom",
-            sourceId: "src-1",
             streamRef: "xtream:live:1",
             tvgId: "sp.us",
-            tvgIdLower: "sp.us",
             tvgName: "Channel 1",
             title: "Channel 1",
-            rawGroup: "General",
-            bucket: "General",
-            visibility: "visible",
-            channelNumber: nil,
-            logoUrl: "",
-            callSign: "",
-            network: "",
-            canonicalKey: "",
-            secondaryNetworkKey: "",
-            fpsTier: 1,
-            heightPx: 1080,
             hasCatchup: true,
             catchupType: "xc",
-            catchupDays: 7,
-            catchupSource: "",
-            streamUserAgent: "",
-            streamReferer: "",
-            normBlob: "",
-            paddedBlob: " ",
-            sortOrder: 0,
-            drmScheme: "",
-            drmLicenseRef: "",
-            tvgShiftMinutes: 0,
-            catchupCorrectionMinutes: 0,
-            streamHeadersRef: "",
-            isAdult: false,
-            catchupDisabled: false
-        )
-        let pref = ChannelPrefEntity(
-            channelId: ch.channelId,
-            hidden: false,
-            customEpgTvgId: "",
-            epgOffsetMinutes: 0,
-            preferredVideoDecoder: "AUTO",
-            preferredAudioMode: "AUTO",
-            audioOffsetMs: 0,
-            customSortOrder: 0,
-            customTitle: "My Sports Feed",
-            customGroup: "Sports",
-            backupChannelId: nil,
-            preferredEngine: "AUTO",
-            audioGainPercent: 100,
-            backupChannelIdsJson: "[]"
+            catchupDays: 7
         )
         XCTAssertTrue(
             LiveGuideView.isChannelEligibleForGuideFilters(
@@ -1231,7 +1093,7 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
                 tvGuideFavoritesOnly: true,
                 tvGuideReplaysOnly: true,
                 selectedBucket: "Sports",
-                channelPrefs: [ch.channelId: pref]
+                customGroup: "Sports"
             )
         )
         XCTAssertFalse(
@@ -1242,7 +1104,7 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
                 tvGuideFavoritesOnly: true,
                 tvGuideReplaysOnly: false,
                 selectedBucket: "Sports",
-                channelPrefs: [ch.channelId: pref]
+                customGroup: "Sports"
             )
         )
     }
@@ -1330,38 +1192,11 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
     }
 
     private func playbackEngineFixture() -> PlayerEngineConfig {
-        PlayerEngineConfig(
-            liveBufferProfile: .normal,
-            audioOutputMode: .auto,
-            videoDecoderMode: .hardware,
-            abrPolicy: .autoAbr,
-            tunneledPlayback: false,
-            stereoDownmix: false,
-            afrMode: .seamlessOnly,
-            audioSyncOffsetMs: 0,
-            multiViewTileCount: 1,
-            liveBackBufferMs: 0,
-            liveTimeshiftSec: 0,
-            broadcastLoudnessMode: .off,
-            audioGainPercent: 100,
-            playbackEnginePreference: .auto,
-            doviProfile7Mode: DoviProfile7Mode.companion.fromString(raw: "CONVERT_TO_8_1"),
-            pgsHdrBrightnessPercent: 70,
-            useLibassForAss: true,
-            forceTrueHdPassthrough: false,
-            plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
-            plexSubtitlePolicy: .clientSideNeverBurn
-        )
+        AppleTestFixtures.makeEngineConfig()
     }
 
     private func livePlaybackConfig() -> SlotPlaybackConfig {
-        SlotPlaybackConfig(
-            channelId: "live-fixture", isLive: true, isMultiView: false, forcedFormat: .auto,
-            playWhenReady: true, startPositionMs: nil, isVodReplay: false, bypassVodDiskCache: true,
-            preserveTrackOverrides: false, preferExtensionAudio: false, enableMediaSession: false,
-            engineConfig: playbackEngineFixture(), aspectMode: .fit, videoDecoderOverride: nil,
-            loudnessMode: .off, backupDnsAttempted: false, externalSubtitles: [], subtitlesDisabled: false
-        )
+        AppleTestFixtures.makeSlotConfig()
     }
 
     private final class RecordingPlayer: AVPlayer, @unchecked Sendable {
@@ -1732,27 +1567,9 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         )
 
         // M236: AppleMpvOptionBuilder honors stereoDownmix and AbrPolicy.forceMax.
-        let cfg = PlayerEngineConfig(
-            liveBufferProfile: .normal,
-            audioOutputMode: .auto,
-            videoDecoderMode: .hardware,
+        let cfg = AppleTestFixtures.makeEngineConfig(
             abrPolicy: .forceMax,
-            tunneledPlayback: false,
-            stereoDownmix: true,
-            afrMode: .seamlessOnly,
-            audioSyncOffsetMs: 0,
-            multiViewTileCount: 1,
-            liveBackBufferMs: 0,
-            liveTimeshiftSec: 0,
-            broadcastLoudnessMode: .off,
-            audioGainPercent: 100,
-            playbackEnginePreference: .auto,
-            doviProfile7Mode: DoviProfile7Mode.companion.fromString(raw: "CONVERT_TO_8_1"),
-            pgsHdrBrightnessPercent: 70,
-            useLibassForAss: true,
-            forceTrueHdPassthrough: false,
-            plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
-            plexSubtitlePolicy: .clientSideNeverBurn
+            stereoDownmix: true
         )
         let profile = AppleMpvOptionBuilder.build(
             url: try XCTUnwrap(URL(string: hlsUrl)),
@@ -2110,7 +1927,8 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             track: AppleModelBuilders.shared.makeMediaTrackOption(
                 groupIndex: 1, trackIndex: 0, label: "English", language: "eng",
                 isSelected: false, trackType: 3, rawLabel: "English",
-                channelCount: 0, mimeType: "webvtt", isDefault: false, trackId: "10"
+                channelCount: 0, mimeType: "webvtt", isDefault: false, trackId: "10",
+                isForced: false, isHearingImpaired: false
             ),
             external: true, index: -1
         )
@@ -2118,7 +1936,8 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             track: AppleModelBuilders.shared.makeMediaTrackOption(
                 groupIndex: 1, trackIndex: 1, label: "English", language: "eng",
                 isSelected: false, trackType: 3, rawLabel: "English",
-                channelCount: 0, mimeType: "webvtt", isDefault: false, trackId: "11"
+                channelCount: 0, mimeType: "webvtt", isDefault: false, trackId: "11",
+                isForced: false, isHearingImpaired: false
             ),
             external: true, index: -1
         )
@@ -2204,13 +2023,7 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         slot.startAvPlayer(url: loopbackUrl, headers: [:], config: singleCfg, renderView: nil, expectedGeneration: slot.currentOpenGeneration())
         XCTAssertFalse(engine.allowsAirPlayVideo(slotId: 0))
 
-        let mvCfg = SlotPlaybackConfig(
-            channelId: "mv-fixture", isLive: true, isMultiView: true, forcedFormat: .auto,
-            playWhenReady: true, startPositionMs: nil, isVodReplay: false, bypassVodDiskCache: true,
-            preserveTrackOverrides: false, preferExtensionAudio: false, enableMediaSession: false,
-            engineConfig: playbackEngineFixture(), aspectMode: .fit, videoDecoderOverride: nil,
-            loudnessMode: .off, backupDnsAttempted: false, externalSubtitles: [], subtitlesDisabled: false
-        )
+        let mvCfg = AppleTestFixtures.makeSlotConfig(channelId: "mv-fixture", isMultiView: true)
         slot.startAvPlayer(url: streamUrl, headers: [:], config: mvCfg, renderView: nil, expectedGeneration: slot.currentOpenGeneration())
         XCTAssertFalse(engine.allowsAirPlayVideo(slotId: 0))
     }
@@ -2234,24 +2047,18 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertEqual(slot.selectedSubtitleOverride, "4")
         XCTAssertEqual(slot.currentAudioDelayMs, 250)
 
-        let keepOverridesCfg = SlotPlaybackConfig(
-            channelId: baseCfg.channelId, isLive: true, isMultiView: false, forcedFormat: .auto,
-            playWhenReady: true, startPositionMs: nil, isVodReplay: false, bypassVodDiskCache: true,
-            preserveTrackOverrides: true, preferExtensionAudio: false, enableMediaSession: false,
-            engineConfig: playbackEngineFixture(), aspectMode: .fit, videoDecoderOverride: nil,
-            loudnessMode: .off, backupDnsAttempted: false, externalSubtitles: [], subtitlesDisabled: false
+        let keepOverridesCfg = AppleTestFixtures.makeSlotConfig(
+            channelId: baseCfg.channelId,
+            preserveTrackOverrides: true
         )
         slot.openResolvedStream(resolved: badReq, config: keepOverridesCfg)
         XCTAssertEqual(slot.selectedAudioOverride, "2")
         XCTAssertEqual(slot.selectedSubtitleOverride, "4")
         XCTAssertEqual(slot.currentAudioDelayMs, 0)
 
-        let differentChannelCfg = SlotPlaybackConfig(
-            channelId: "other-channel", isLive: true, isMultiView: false, forcedFormat: .auto,
-            playWhenReady: true, startPositionMs: nil, isVodReplay: false, bypassVodDiskCache: true,
-            preserveTrackOverrides: true, preferExtensionAudio: false, enableMediaSession: false,
-            engineConfig: playbackEngineFixture(), aspectMode: .fit, videoDecoderOverride: nil,
-            loudnessMode: .off, backupDnsAttempted: false, externalSubtitles: [], subtitlesDisabled: false
+        let differentChannelCfg = AppleTestFixtures.makeSlotConfig(
+            channelId: "other-channel",
+            preserveTrackOverrides: true
         )
         slot.openResolvedStream(resolved: badReq, config: differentChannelCfg)
         XCTAssertNil(slot.selectedAudioOverride)
@@ -2282,12 +2089,10 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         _ = try XCTUnwrap(engine.acquireSlot(slotId: 1) as? ApplePlayerSlotHandle)
 
         let playingCfg = livePlaybackConfig()
-        let pausedCfg = SlotPlaybackConfig(
-            channelId: "mv-paused", isLive: true, isMultiView: true, forcedFormat: .auto,
-            playWhenReady: false, startPositionMs: nil, isVodReplay: false, bypassVodDiskCache: true,
-            preserveTrackOverrides: false, preferExtensionAudio: false, enableMediaSession: false,
-            engineConfig: playbackEngineFixture(), aspectMode: .fit, videoDecoderOverride: nil,
-            loudnessMode: .off, backupDnsAttempted: false, externalSubtitles: [], subtitlesDisabled: false
+        let pausedCfg = AppleTestFixtures.makeSlotConfig(
+            channelId: "mv-paused",
+            isMultiView: true,
+            playWhenReady: false
         )
         engine.beginOrUpdateSlotOpening(slotId: 0, config: playingCfg, streamUrl: "https://cdn.example.invalid/0.m3u8")
         engine.beginOrUpdateSlotOpening(slotId: 1, config: pausedCfg, streamUrl: "https://cdn.example.invalid/1.m3u8")

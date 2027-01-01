@@ -835,9 +835,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
     }
     fun httpsOnlyConfiguredSecrets(): Set<String> = httpsOnlyConfiguredSecretsRef.value
 
-    fun containsCredentialPlaceholder(raw: String): Boolean = hasUnexpandedCredentialPlaceholder(raw)
-
-    private fun hasUnexpandedCredentialPlaceholder(raw: String): Boolean {
+    fun containsCredentialPlaceholder(raw: String): Boolean {
         fun containsAny(s: String): Boolean =
             PLACEHOLDER_TOKEN in s || PLACEHOLDER_XTREAM_USER in s ||
                 PLACEHOLDER_XTREAM_PASS in s || PLACEHOLDER_BASIC_AUTH in s
@@ -853,7 +851,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         hasPrivateHeaders: Boolean = false,
     ): Boolean {
         val url = UrlSecurityPolicy.parseSafeHttpUrl(raw) ?: return false
-        if (hasUnexpandedCredentialPlaceholder(raw)) return false
+        if (containsCredentialPlaceholder(raw)) return false
         if (url.isHttps) return true
         if (enforceHttpsOnlySecrets) {
             if (hasPrivateHeaders) return false

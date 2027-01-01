@@ -4,8 +4,10 @@ import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
+import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
@@ -106,31 +108,55 @@ internal class LanPhoneRemote(private val store: DialbirdStore) : PhoneRemoteCom
     private fun display(raw: String): String =
         PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(raw.take(384)).trim().take(120)
 
-    private fun eligible(channel: ChannelEntity, st: MainUiState, now: Long): Boolean {
-        if (!st.enabledModules.iptvLive || st.channelPrefs[channel.channelId]?.hidden == true ||
-            st.sources.none { it.id == channel.sourceId && it.enabled }) return false
+    private fun lockedRules(st: MainUiState): ParentRules =
+        if (st.parent.unlocked) st.parent.copy(unlocked = false) else st.parent
+
+    private fun nowSec(): Long = store.storePlatform.currentTimeMs() / 1_000L
+
+    private fun eligible(
+        channel: ChannelEntity,
+        st: MainUiState,
+        now: Long,
+        rules: ParentRules = lockedRules(st),
+        enabledSourceIds: Set<String>? = null,
+        hasCurrentProgram: Boolean = false,
+        currentProgram: EpgProgramEntity? = null,
+    ): Boolean {
+        val sourceEnabled = if (enabledSourceIds != null) {
+            channel.sourceId in enabledSourceIds
+        } else {
+            st.sources.any { it.id == channel.sourceId && it.enabled }
+        }
+        if (!st.enabledModules.iptvLive || st.channelPrefs[channel.channelId]?.hidden == true || !sourceEnabled) {
+            return false
+        }
         // An unlocked parent on the TV must not transfer that temporary privilege to a phone.
-        val rules = st.parent.copy(unlocked = false)
         if (!store.allowsChannelWithPrefs(channel, rules, st.channelPrefs, st.activeProfile) ||
             !store.allowsChannelWithPrefs(store.resolveAuthoritativeChannel(channel), rules, st.channelPrefs, st.activeProfile)) {
             return false
         }
-        val program = EpgSelectionPolicy.selectCurrentAndNext(st.epgByChannelId[channel.channelId].orEmpty(), now).first
+        val program = if (hasCurrentProgram) {
+            currentProgram
+        } else {
+            EpgSelectionPolicy.selectCurrentAndNext(st.epgByChannelId[channel.channelId].orEmpty(), now).first
+        }
         return ParentalGate.allowsEpgProgramRating(program?.contentRating.orEmpty(), rules)
     }
 
-    private fun canResume(item: PlaybackProgressEntity, st: MainUiState): Boolean =
-        item.profileId == owner && !st.parent.copy(unlocked = false).restricted &&
+    private fun canResume(item: PlaybackProgressEntity, st: MainUiState, rules: ParentRules = lockedRules(st)): Boolean =
+        item.profileId == owner && !rules.restricted &&
             item in st.continueWatching && store.singlePlayback.canPromoteHomeResume(item)
 
     private suspend fun find(st: MainUiState, query: String, favorites: Boolean): List<Result> {
-        val now = store.storePlatform.currentTimeMs() / 1_000L
+        val now = nowSec()
+        val rules = lockedRules(st)
         val hits = mutableListOf<Result>()
         if (!favorites) {
-            st.continueWatching.asSequence().filter { it.title.contains(query, ignoreCase = true) && canResume(it, st) }
+            st.continueWatching.asSequence().filter { it.title.contains(query, ignoreCase = true) && canResume(it, st, rules) }
                 .take(6).forEach { hits += Result(display(it.title), "", resume = it) }
         }
         if (!st.enabledModules.iptvLive) return hits
+        val enabledSourceIds = st.sources.asSequence().filter { it.enabled }.mapTo(HashSet()) { it.id }
         val context = currentCoroutineContext()
         for ((index, ch) in st.visibleChannels.withIndex()) {
             if (index % 128 == 0) context.ensureActive()
@@ -140,7 +166,7 @@ internal class LanPhoneRemote(private val store: DialbirdStore) : PhoneRemoteCom
             val detail = program?.title.orEmpty()
             if (query.isNotEmpty() && !name.contains(query, true) && !detail.contains(query, true) &&
                 !ch.bucket.contains(query, true) && ch.channelNumber?.toString() != query) continue
-            if (!eligible(ch, st, now)) continue
+            if (!eligible(ch, st, now, rules, enabledSourceIds, hasCurrentProgram = true, currentProgram = program)) continue
             hits += Result(display(name), display(detail), channel = ch)
             if (hits.size >= 30) break
         }
@@ -156,11 +182,12 @@ internal class LanPhoneRemote(private val store: DialbirdStore) : PhoneRemoteCom
             return false
         }
         val target = store.activeTarget
+        val rules = lockedRules(st)
         if (target is ActivePlaybackTarget.LiveChannel) {
             val ch = store.visibleChannel(sp.activeChannelId, st) ?: return false
-            return target.channel.channelId == ch.channelId && eligible(ch, st, store.storePlatform.currentTimeMs() / 1_000L)
+            return target.channel.channelId == ch.channelId && eligible(ch, st, nowSec(), rules)
         }
-        if (st.parent.copy(unlocked = false).restricted) return false
+        if (rules.restricted) return false
         return if (target != null) store.isTargetAllowedByRules(target, st.parent, st.channelPrefs, st.activeProfile)
         else store.singlePlayback.activeOfflineDownload?.let { store.canAccessOfflineDownload(it, st) } == true
     }
@@ -225,7 +252,7 @@ internal class LanPhoneRemote(private val store: DialbirdStore) : PhoneRemoteCom
             }
             val item = row.channel ?: return false
             val ch = store.visibleChannel(item.channelId, st)?.takeIf { it == item } ?: return false
-            if (!eligible(ch, st, store.storePlatform.currentTimeMs() / 1_000L)) return false
+            if (!eligible(ch, st, nowSec())) return false
             when (op) {
                 "add" -> return canAdd(st, canControl(st)) && store.playback.addLiveChannelToMultiView(ch.channelId)
                 "favorite" -> store.toggleFavorite(ch.channelId, ch.title)

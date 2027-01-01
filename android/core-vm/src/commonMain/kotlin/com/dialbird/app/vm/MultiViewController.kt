@@ -134,6 +134,36 @@ class MultiViewController(
         const val RECORDING_HANDOFF_LEGACY = "Watching paused for recording. You can watch again when a connection is free."
         /** Threshold above which [refreshProfileBudget] offloads `computeBudget` to [defaultDispatcher]. */
         const val PROFILE_BUDGET_SYNC_THRESHOLD = 512
+
+        /**
+         * Reconciles active non-NAS recordings and live [StreamCapacity.device] leases per account
+         * onto [reservedByAccount], subtracting [excludedOwnedByAccount] from live device usage.
+         * Callers supply their own initial tile reservations and optional global DEVICE_LIMIT check.
+         */
+        internal fun reconcileAccountReservations(
+            state: MainUiState,
+            reservedByAccount: MutableMap<String, Int>,
+            accountsToCheck: Iterable<String>,
+            excludedOwnedByAccount: Map<String, Int>,
+        ): MutableMap<String, Int> {
+            val accountBySource = state.multiViewBudget.accountBySource
+            for (rec in state.recordings) {
+                if (rec.status == Recording.ACTIVE && rec.sourceId != Recording.NAS_SHARED_SOURCE_ID) {
+                    val acct = accountBySource[rec.sourceId] ?: rec.sourceId
+                    reservedByAccount[acct] = (reservedByAccount[acct] ?: 0) + 1
+                }
+            }
+            val checked = HashSet<String>()
+            for (acct in accountsToCheck) {
+                if (!checked.add(acct)) continue
+                val liveOtherUsage = (StreamCapacity.device.accountUsage(acct) - (excludedOwnedByAccount[acct] ?: 0))
+                    .coerceAtLeast(0)
+                if (liveOtherUsage > (reservedByAccount[acct] ?: 0)) {
+                    reservedByAccount[acct] = liveOtherUsage
+                }
+            }
+            return reservedByAccount
+        }
     }
     private val prefJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -1641,38 +1671,49 @@ class MultiViewController(
                 SmartChannelMapper.networksCompatibleForSameCallSign(a, b)) ||
             (a.sourceId == b.sourceId && a.streamRef.isNotEmpty() && a.streamRef == b.streamRef)
 
+    private fun canMutateMultiViewTiles(state: MainUiState): Boolean =
+        host.isHostForeground() && !state.singlePlayer.isSinglePlayerOpen &&
+            !state.cast.isConnectingOrConnected && state.activeSection == NavSection.MULTI_VIEW &&
+            !state.isProfileSelectionRequired
+
     /**
      * Assigns [newChannel] to [tileIndex] when that tile exists, or appends it when Multi-View
      * currently has empty / fewer tiles than the layout capacity ("Choose Channels" empty state).
      */
-    fun addOrSwapMultiViewTile(tileIndex: Int, newChannel: ChannelEntity) {
-        addOrSwapTile(tileIndex, newChannel, null)
-    }
+    fun addOrSwapMultiViewTile(tileIndex: Int, newChannel: ChannelEntity) =
+        resolveAndCommitTile(tileIndex, newChannel)
 
-    private fun addOrSwapTile(
+    fun swapMultiViewTile(tileIndex: Int, newChannel: ChannelEntity) =
+        resolveAndCommitTile(tileIndex, newChannel, replaceExisting = true)
+
+    private fun resolveAndCommitTile(
         tileIndex: Int,
         newChannel: ChannelEntity,
-        onAccepted: (() -> Unit)?,
+        replaceExisting: Boolean = false,
+        clearedChannelId: String? = null,
+        onAccepted: (() -> Unit)? = null,
         exactLiveFeed: Boolean = false,
     ) {
         val state = ui.value
         if (exactLiveFeed && !canSelectLiveFeed(state, newChannel)) return
         val curTiles = state.multiView.tileChannels
-        if (tileIndex in curTiles.indices) {
-            swapTile(tileIndex, newChannel, null, onAccepted, exactLiveFeed)
+        if (!replaceExisting && tileIndex in curTiles.indices) {
+            resolveAndCommitTile(tileIndex, newChannel, replaceExisting = true, onAccepted = onAccepted, exactLiveFeed = exactLiveFeed)
             return
         }
-        if (!host.isHostForeground() || state.singlePlayer.isSinglePlayerOpen ||
-            state.cast.isConnectingOrConnected || state.activeSection != NavSection.MULTI_VIEW ||
-            state.isProfileSelectionRequired
-        ) return
+        if (!canMutateMultiViewTiles(state)) return
         if (!host.allowsChannelWithPrefs(newChannel, state.effectiveParentRules, state.channelPrefs)) return
+        if (replaceExisting && tileIndex !in curTiles.indices) return
         cancelPendingGridSelection()
+        if (replaceExisting) {
+            // Keep the original start pending until applyTileSwap commits a replacement.
+            tileHydrateJobs.remove(tileIndex)?.cancel()
+        }
         if (newChannel.streamRef.isEmpty()) {
             val expectedGen = multiViewHydrateGen.get()
-            tileHydrateJobs.remove(tileIndex)?.cancel()
+            if (!replaceExisting) tileHydrateJobs.remove(tileIndex)?.cancel()
             val lookup = scope.launch(start = CoroutineStart.LAZY) {
-                val hydrated = com.dialbird.app.data.config.runSuspendCatching {
+                val hydrated = runSuspendCatching {
                     withContext(ioDispatcher) { store.channelById(newChannel.channelId) }
                 }.getOrNull() ?: run {
                     toasts.showToast(strings.str(VmStringKey.ERR_CHANNEL_NO_LONGER_AVAILABLE))
@@ -1681,12 +1722,9 @@ class MultiViewController(
                 ensureActive()
                 if (multiViewHydrateGen.get() != expectedGen) return@launch
                 val cur = ui.value
-                if (!host.isHostForeground() || cur.singlePlayer.isSinglePlayerOpen ||
-                    cur.cast.isConnectingOrConnected || cur.activeSection != NavSection.MULTI_VIEW ||
-                    cur.isProfileSelectionRequired
-                ) return@launch
+                if (!canMutateMultiViewTiles(cur)) return@launch
                 if (hydrated.streamRef.isEmpty() || !host.allowsChannelWithPrefs(hydrated, cur.effectiveParentRules, cur.channelPrefs)) return@launch
-                addOrSwapTile(tileIndex, hydrated, onAccepted, exactLiveFeed)
+                resolveAndCommitTile(tileIndex, hydrated, replaceExisting, onAccepted = onAccepted, exactLiveFeed = exactLiveFeed)
             }
             tileHydrateJobs[tileIndex] = lookup
             if (onAccepted != null) pickerJobs[tileIndex] = lookup
@@ -1694,24 +1732,24 @@ class MultiViewController(
             return
         }
         val budget = state.multiViewBudget
-        if (!budget.isMultiViewSupported) {
+        if (!replaceExisting && !budget.isMultiViewSupported) {
             toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_DISABLED_SINGLE))
             return
         }
         val dupIndex = curTiles.indexOfFirst { existing -> isSameMultiViewFeed(existing, newChannel) }
-        if (dupIndex >= 0) {
+        if (dupIndex >= 0 && (!replaceExisting || dupIndex != tileIndex)) {
             if (onAccepted == null) focusMultiViewTile(dupIndex)
             toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_ALREADY_ON_TILE, newChannel.title, dupIndex + 1))
             return
         }
-        val maxTiles = maxTilesForEffectiveLayout(budget, state.multiView.layout)
-        if (curTiles.size >= maxTiles) {
+        if (!replaceExisting && curTiles.size >= maxTilesForEffectiveLayout(budget, state.multiView.layout)) {
             toasts.showToast(strings.str(VmStringKey.SPORTS_MULTIVIEW_FULL))
             return
         }
+        val targetSlotIndex = if (replaceExisting) tileIndex else curTiles.size
         // Adding a tile has the same account constraints as replacing one, including
         // recorder leases acquired before the corresponding database update arrives.
-        val resolved = tileSwapCandidates(state, curTiles.size, listOf(newChannel), allowSubstitution = !exactLiveFeed)
+        val resolved = tileSwapCandidates(state, targetSlotIndex, listOf(newChannel), allowSubstitution = !exactLiveFeed)
             .firstOrNull()
         if (resolved == null) {
             toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_ACCOUNT_LIMIT, newChannel.title))
@@ -1719,7 +1757,19 @@ class MultiViewController(
         }
         if (resolved.streamRef.isEmpty()) {
             // A fallback can itself be a lightweight row. Keep its lookup cancellable by the picker.
-            addOrSwapTile(tileIndex, resolved, onAccepted, exactLiveFeed)
+            resolveAndCommitTile(tileIndex, resolved, replaceExisting, onAccepted = onAccepted, exactLiveFeed = exactLiveFeed)
+            return
+        }
+        if (replaceExisting) {
+            if (state.effectiveParentRules.restricted && resolved.channelId != clearedChannelId) {
+                launchBroadcastCheck(tileHydrateJobs, tileIndex, resolved, fromPicker = onAccepted != null) { allowed ->
+                    if (allowed) resolveAndCommitTile(tileIndex, newChannel, true, resolved.channelId, onAccepted, exactLiveFeed)
+                    else if (canPlayTiles(ui.value)) toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL))
+                }
+                return
+            }
+            applyTileSwap(state, tileIndex, resolved)
+            onAccepted?.invoke()
             return
         }
         val requested = curTiles + resolved
@@ -1730,80 +1780,6 @@ class MultiViewController(
             }
         }
         if (assignMultiViewChannelsInternal(requested, sportsOnly = false, onHydratedSuccess = ::accepted)) accepted()
-    }
-
-    fun swapMultiViewTile(tileIndex: Int, newChannel: ChannelEntity) =
-        swapTile(tileIndex, newChannel, clearedChannelId = null)
-
-    private fun swapTile(
-        tileIndex: Int, newChannel: ChannelEntity, clearedChannelId: String?,
-        onAccepted: (() -> Unit)? = null,
-        exactLiveFeed: Boolean = false,
-    ) {
-        val state = ui.value
-        if (exactLiveFeed && !canSelectLiveFeed(state, newChannel)) return
-        if (!host.isHostForeground() || state.singlePlayer.isSinglePlayerOpen ||
-            state.cast.isConnectingOrConnected || state.activeSection != NavSection.MULTI_VIEW ||
-            state.isProfileSelectionRequired
-        ) return
-        if (!host.allowsChannelWithPrefs(newChannel, state.effectiveParentRules, state.channelPrefs)) return
-        if (tileIndex !in state.multiView.tileChannels.indices) return
-        cancelPendingGridSelection()
-        // Keep the original start pending until applyTileSwap commits a replacement.
-        tileHydrateJobs.remove(tileIndex)?.cancel()
-        if (newChannel.streamRef.isEmpty()) {
-            val expectedGen = multiViewHydrateGen.get()
-            val lookup = scope.launch(start = CoroutineStart.LAZY) {
-                val hydrated = try {
-                    withContext(ioDispatcher) { store.channelById(newChannel.channelId) }
-                } catch (c: kotlinx.coroutines.CancellationException) {
-                    throw c
-                } catch (_: Exception) {
-                    null
-                } ?: run {
-                    toasts.showToast(strings.str(VmStringKey.ERR_CHANNEL_NO_LONGER_AVAILABLE))
-                    return@launch
-                }
-                ensureActive()
-                if (multiViewHydrateGen.get() != expectedGen) return@launch
-                val cur = ui.value
-                if (!host.isHostForeground() || cur.singlePlayer.isSinglePlayerOpen ||
-                    cur.cast.isConnectingOrConnected || cur.activeSection != NavSection.MULTI_VIEW ||
-                    cur.isProfileSelectionRequired
-                ) return@launch
-                if (hydrated.streamRef.isEmpty() || !host.allowsChannelWithPrefs(hydrated, cur.effectiveParentRules, cur.channelPrefs)) return@launch
-                swapTile(tileIndex, hydrated, null, onAccepted, exactLiveFeed)
-            }
-            tileHydrateJobs[tileIndex] = lookup
-            if (onAccepted != null) pickerJobs[tileIndex] = lookup
-            lookup.start()
-            return
-        }
-        val cur = state.multiView.tileChannels
-        val dupIndex = cur.indexOfFirst { existing -> isSameMultiViewFeed(existing, newChannel) }
-        if (dupIndex >= 0 && dupIndex != tileIndex) {
-            if (onAccepted == null) focusMultiViewTile(dupIndex)
-            toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_ALREADY_ON_TILE, newChannel.title, dupIndex + 1))
-            return
-        }
-        val resolvedChannel = tileSwapCandidates(state, tileIndex, listOf(newChannel), allowSubstitution = !exactLiveFeed).firstOrNull()
-        if (resolvedChannel == null) {
-            toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_ACCOUNT_LIMIT, newChannel.title))
-            return
-        }
-        if (resolvedChannel.streamRef.isEmpty()) {
-            swapTile(tileIndex, resolvedChannel, null, onAccepted, exactLiveFeed)
-            return
-        }
-        if (state.effectiveParentRules.restricted && resolvedChannel.channelId != clearedChannelId) {
-            launchBroadcastCheck(tileHydrateJobs, tileIndex, resolvedChannel, fromPicker = onAccepted != null) { allowed ->
-                if (allowed) swapTile(tileIndex, newChannel, resolvedChannel.channelId, onAccepted, exactLiveFeed)
-                else if (canPlayTiles(ui.value)) toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL))
-            }
-            return
-        }
-        applyTileSwap(state, tileIndex, resolvedChannel)
-        onAccepted?.invoke()
     }
 
     private fun tileSwapCandidates(
@@ -1828,29 +1804,19 @@ class MultiViewController(
                 reservedByAccount[acct] = (reservedByAccount[acct] ?: 0) + 1
             }
         }
-        for (rec in state.recordings) {
-            if (rec.status == Recording.ACTIVE && rec.sourceId != Recording.NAS_SHARED_SOURCE_ID) {
-                val acct = accountFor(rec.sourceId)
-                reservedByAccount[acct] = (reservedByAccount[acct] ?: 0) + 1
-            }
-        }
         // Cross-check live StreamCapacity.device leases per account (catches recordings/catch-up transfers whose
         // lease is already active before Room emits status == ACTIVE) via read-only accountUsage so external leases
         // hitting global DEVICE_LIMIT never poison per-account availability for 1-for-1 tile swaps.
         val currentSlot = if (tileIndex in cur.indices) playerPool.getSlot(tileIndex) else null
-        val currentTileOwnsLease = currentSlot != null && StreamCapacity.device.owns(currentSlot.capacityOwner)
-        val currentTileAccount = if (currentTileOwnsLease) accountFor(cur[tileIndex].sourceId) else null
-        val checkedAccounts = HashSet<String>()
-        for (src in sourcesById.values) {
-            val quota = state.quotaFor(src.id)
-            if (!checkedAccounts.add(quota.account)) continue
-            val liveUsage = StreamCapacity.device.accountUsage(quota.account)
-            val liveOtherUsage = (liveUsage - if (quota.account == currentTileAccount) 1 else 0).coerceAtLeast(0)
-            val prev = reservedByAccount[quota.account] ?: 0
-            if (liveOtherUsage > prev) {
-                reservedByAccount[quota.account] = liveOtherUsage
-            }
-        }
+        val currentTileAccount = if (currentSlot != null && StreamCapacity.device.owns(currentSlot.capacityOwner)) {
+            accountFor(cur[tileIndex].sourceId)
+        } else null
+        reconcileAccountReservations(
+            state = state,
+            reservedByAccount = reservedByAccount,
+            accountsToCheck = sourcesById.values.map { state.quotaFor(it.id).account },
+            excludedOwnedByAccount = if (currentTileAccount != null) mapOf(currentTileAccount to 1) else emptyMap(),
+        )
 
         // Automatic recovery must never expand an exact match into a secondary network match.
         val eligiblePeers = if (allowSubstitution) state.allEnabledChannels else emptyList()
@@ -2021,12 +1987,15 @@ class MultiViewController(
             }
         }.distinctBy { it.gameId }
         if (liveCandidates.isEmpty()) return emptyList()
+        val enabledSourceIds = state.sources.asSequence()
+            .filter { it.enabled }
+            .mapTo(HashSet()) { it.id }
         val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
         return liveCandidates.mapNotNull { game ->
             val feeds = game.feeds.filter { feed ->
                 val ch = host.enabledChannel(feed.channelId, state) ?: return@filter false
                 (feed.sourceId.isBlank() || feed.sourceId == ch.sourceId) &&
-                    canSelectLiveFeed(state, ch) && allows(ch) &&
+                    isLiveFeedSelectable(state, ch, enabledSourceIds) && allows(ch) &&
                     state.multiView.tileChannels.none { isSameMultiViewFeed(it, ch) }
             }
             if (feeds.isEmpty()) null else if (feeds.size == game.feeds.size) game else game.copy(feeds = feeds)
@@ -2054,25 +2023,28 @@ class MultiViewController(
         val id = feed?.channelId ?: game.primaryChannelId?.takeIf { game.feeds.isEmpty() && feedIndex == 0 } ?: return
         val channel = host.enabledChannel(id, state) ?: return
         if (feed != null && feed.sourceId.isNotBlank() && feed.sourceId != channel.sourceId) return
-        addOrSwapTile(slotIndex, channel, onAccepted, exactLiveFeed = true)
+        resolveAndCommitTile(slotIndex, channel, onAccepted = onAccepted, exactLiveFeed = true)
     }
+
+    private fun isLiveFeedSelectable(
+        state: MainUiState,
+        channel: ChannelEntity,
+        enabledSourceIds: Set<String>,
+    ): Boolean =
+        channel.channelId !in state.unhealthyChannelIds &&
+            state.channelPrefs[channel.channelId]?.hidden != true &&
+            channel.sourceId in enabledSourceIds
 
     private fun canSelectLiveFeed(state: MainUiState, channel: ChannelEntity): Boolean =
         state.enabledModules.effectiveSports && !state.effectiveParentRules.restricted &&
             channel.channelId !in state.unhealthyChannelIds && state.channelPrefs[channel.channelId]?.hidden != true &&
             state.sources.any { it.enabled && it.id == channel.sourceId }
 
-    fun assignChannelToTile(slotIndex: Int, channel: ChannelEntity): Boolean {
-        var accepted = false
-        pickChannelToTile(slotIndex, channel) { accepted = true }
-        return accepted
-    }
-
     fun pickChannelToTile(slotIndex: Int, channel: ChannelEntity, onAccepted: () -> Unit) {
         val state = ui.value
         val cap = maxTilesForEffectiveLayout(state.multiViewBudget, state.multiView.layout)
         if (!state.multiViewBudget.isMultiViewSupported || slotIndex !in 0 until cap) return
-        addOrSwapTile(slotIndex, channel, onAccepted)
+        resolveAndCommitTile(slotIndex, channel, onAccepted = onAccepted)
     }
 
     fun cancelTilePick(slotIndex: Int) {

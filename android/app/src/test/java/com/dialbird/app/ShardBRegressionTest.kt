@@ -17,14 +17,12 @@ import com.dialbird.app.data.config.FollowedProgrammeRule
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ParentRules
-import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecretProvider
-import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
@@ -359,7 +357,7 @@ class ShardBRegressionTest {
             }
 
             val bridge = AndroidCastBridge(ops = ops, castDevice = fakeDevice, castPrefs = fakeCastPrefs)
-            bridge.wireIfNeeded()
+            bridge.controller.wireCastControllerIfNeeded()
 
             // 1. Async failure callback tears down activeCastTarget and reports stopped Plex timeline
             val target1 = newMultiTarget("1")

@@ -15,7 +15,6 @@ import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ParentalGate
-import com.dialbird.app.data.config.PersonalizationReadResult
 import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexDownloadMode
@@ -826,9 +825,6 @@ class DialbirdStore(
         liveLimit: Int = 60,
     ): GuideCombinedSearchResult = epgGuide.searchGuideProgramsAndLiveNow(query, includeCatchupDays, programLimit, liveLimit)
 
-    suspend fun searchGuideChannels(query: String, limit: Int = 80): List<ChannelEntity> =
-        epgGuide.searchGuideChannels(query, limit)
-
     suspend fun browseGuideChannels(query: String): List<ChannelEntity> = epgGuide.browseGuideChannels(query)
 
     suspend fun searchEpgChannels(query: String, limit: Int = 80): List<EpgChannelOption> =
@@ -1376,8 +1372,6 @@ class DialbirdStore(
     fun pickChannelToTile(slotIndex: Int, channel: ChannelEntity, onAccepted: () -> Unit) =
         multiView.pickChannelToTile(slotIndex, channel, onAccepted)
     fun cancelTilePick(slotIndex: Int) = multiView.cancelTilePick(slotIndex)
-    fun assignChannelToTile(slotIndex: Int, channel: ChannelEntity): Boolean =
-        multiView.assignChannelToTile(slotIndex, channel)
 
     // ==================== SETTINGS, LAN ONBOARDING & BACKUP ====================
 

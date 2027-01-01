@@ -8,6 +8,7 @@ import androidx.room.Insert
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Upsert
+import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.db.computeSmbTargetId
 import com.dialbird.app.data.db.generateUuid
@@ -314,4 +315,95 @@ fun peakRecordingConcurrency(
         if (active > peak) peak = active
     }
     return peak
+}
+
+/** Narrowed (never widened) neighbor-recording window produced by [computeClampedTrimWindow]. */
+data class ClampedTrimWindow(
+    val startMs: Long,
+    val endMs: Long,
+    val prePaddingMinutes: Int,
+    val postPaddingMinutes: Int,
+) {
+    val isEmpty: Boolean get() = endMs <= startMs
+
+    fun hasChangeFrom(target: Recording): Boolean =
+        startMs != target.startMs ||
+            endMs != target.endMs ||
+            prePaddingMinutes != target.prePaddingMinutes ||
+            postPaddingMinutes != target.postPaddingMinutes
+}
+
+/**
+ * Clamps a neighbor-recording padding trim request to narrow (never widen) [target]'s scheduled
+ * window and padding minutes.
+ */
+fun computeClampedTrimWindow(
+    target: Recording,
+    trimStart: Boolean,
+    trimEnd: Boolean,
+    requestedStartMs: Long,
+    requestedEndMs: Long,
+    requestedPrePaddingMinutes: Int,
+    requestedPostPaddingMinutes: Int,
+): ClampedTrimWindow {
+    val effStart = if (trimStart) maxOf(target.startMs, requestedStartMs) else target.startMs
+    val effEnd = if (trimEnd) minOf(target.endMs, requestedEndMs) else target.endMs
+    val effPre = if (trimStart) {
+        DvrPaddingPolicy.clampPre(minOf(target.prePaddingMinutes, requestedPrePaddingMinutes))
+    } else {
+        target.prePaddingMinutes
+    }
+    val effPost = if (trimEnd) {
+        DvrPaddingPolicy.clampPost(minOf(target.postPaddingMinutes, requestedPostPaddingMinutes))
+    } else {
+        target.postPaddingMinutes
+    }
+    return ClampedTrimWindow(
+        startMs = effStart,
+        endMs = effEnd,
+        prePaddingMinutes = effPre,
+        postPaddingMinutes = effPost,
+    )
+}
+
+/** Scheduling conflict classification returned by [detectRecordingOverlapConflict]. */
+enum class RecordingOverlapConflict {
+    CHANNEL_OVERLAP,
+    PROVIDER_QUOTA_EXCEEDED,
+    DEVICE_LIMIT_EXCEEDED,
+}
+
+/**
+ * Checks whether scheduling [candidateRecordingId] on [candidateChannelId] for
+ * `[windowStartMs, windowEndMs]` violates same-channel overlap, per-provider account connection
+ * quota, or device-wide concurrent recording limit against [pendingRecordings].
+ */
+fun detectRecordingOverlapConflict(
+    pendingRecordings: List<Recording>,
+    candidateRecordingId: String,
+    candidateChannelId: String,
+    windowStartMs: Long,
+    windowEndMs: Long,
+    accountKey: String,
+    accountLimit: Int,
+    accountGroupForSource: (String) -> String,
+    deviceLimit: Int = ProviderQuota.DEVICE_LIMIT,
+): RecordingOverlapConflict? {
+    val overlappingAny = pendingRecordings.filter {
+        it.id != candidateRecordingId && it.startMs < windowEndMs && windowStartMs < it.endMs
+    }
+    if (overlappingAny.any { it.channelId == candidateChannelId }) {
+        return RecordingOverlapConflict.CHANNEL_OVERLAP
+    }
+    val accountIntervals = overlappingAny
+        .filter { accountGroupForSource(it.sourceId) == accountKey }
+        .map { it.startMs to it.endMs }
+    if (peakRecordingConcurrency(accountIntervals, windowStartMs, windowEndMs) >= accountLimit) {
+        return RecordingOverlapConflict.PROVIDER_QUOTA_EXCEEDED
+    }
+    val deviceIntervals = overlappingAny.map { it.startMs to it.endMs }
+    if (peakRecordingConcurrency(deviceIntervals, windowStartMs, windowEndMs) >= deviceLimit) {
+        return RecordingOverlapConflict.DEVICE_LIMIT_EXCEEDED
+    }
+    return null
 }

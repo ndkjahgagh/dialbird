@@ -19,11 +19,9 @@ class RadioIdleTest {
     @Test fun stationFadesToBlackAndReturnsOnActivity() = runDesktopComposeUiTest(width = 480, height = 220) {
         val idle = mutableStateOf(false)
         val channel = ChannelEntity("station", "test", "https://example.invalid", title = "Radio", bucket = "Radio")
-        setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                Box(Modifier.fillMaxSize()) {
-                    PlayerRadioStationOverlay(channel, "Morning", "", true, false, idle.value)
-                }
+        setDialbirdContent {
+            Box(Modifier.fillMaxSize()) {
+                PlayerRadioStationOverlay(channel, "Morning", "", true, false, idle.value)
             }
         }
         fun litPixels(): Int {

@@ -73,8 +73,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test the Apple native release verifier
-        run: python3 -B -m unittest discover -s apple/scripts -p 'test_verify_native_release.py'
+      - name: Test Apple release and artwork scripts
+        run: python3 -B -m unittest discover -s apple/scripts -p 'test_*.py'
 
       - name: Run Apple static release and localization verification
         run: python3 -B apple/scripts/verify_native_release.py static
@@ -123,11 +123,11 @@ jobs:
                   if version[0] >= 26:
                       xcode26_plus.append((version, app))
           if xcode26_plus:
-              chosen_ver, chosen_app = max(xcode26_plus)
+              _, chosen_app = max(xcode26_plus)
           elif os.environ.get("RELEASE_TESTFLIGHT") == "true":
               raise SystemExit("Xcode 26 or later is required for TestFlight")
           elif all_xcodes:
-              chosen_ver, chosen_app = max(all_xcodes)
+              _, chosen_app = max(all_xcodes)
               print(f"::warning::Xcode 26+ not installed on this runner; using highest installed Xcode {chosen_app.name} for simulator tests.")
           else:
               raise SystemExit("No Xcode_*.app installation found under /Applications")
@@ -419,17 +419,7 @@ jobs:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
       - name: Cache Kotlin/Native toolchain (~/.konan)
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.konan
-          key: konan-${{ runner.os }}-${{ hashFiles('android/gradle/libs.versions.toml') }}
-          restore-keys: |
-            konan-${{ runner.os }}-
-
-      - name: Restore Kotlin/Native toolchain cache (~/.konan, read-only)
-        if: github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.konan
           key: konan-${{ runner.os }}-${{ hashFiles('android/gradle/libs.versions.toml') }}
@@ -442,17 +432,7 @@ jobs:
         run: bash apple/scripts/install-pinned-xcodegen.sh
 
       - name: Cache SwiftPM packages (apple/build/SourcePackages)
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: apple/build/SourcePackages
-          key: swiftpm-${{ runner.os }}-${{ hashFiles('apple/project.yml') }}
-          restore-keys: |
-            swiftpm-${{ runner.os }}-
-
-      - name: Restore SwiftPM packages cache (read-only)
-        if: github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: apple/build/SourcePackages
           key: swiftpm-${{ runner.os }}-${{ hashFiles('apple/project.yml') }}
@@ -506,112 +486,18 @@ jobs:
           echo "$ASC_KEY_BASE64" | base64 --decode > "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
 
       - name: Archive and export the iOS IPA
-        working-directory: apple
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-        run: |
-          mkdir -p build
-          PROFILES_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
-          IOS_PROFILE_PLIST=$(security cms -D -i "$PROFILES_DIR/Dialbird_iOS.mobileprovision")
-          IOS_PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" /dev/stdin <<< "$IOS_PROFILE_PLIST")
-          IOS_HAS_MULTICAST=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.developer.networking.multicast" /dev/stdin <<< "$IOS_PROFILE_PLIST" 2>/dev/null | tr '[:upper:]' '[:lower:]' || echo "false")
-          if [ "$IOS_HAS_MULTICAST" = "true" ] || [ "$IOS_HAS_MULTICAST" = "yes" ]; then
-            IOS_ENTITLEMENTS="Dialbird/Dialbird.entitlements"
-          else
-            IOS_ENTITLEMENTS="Dialbird/Dialbird-NoMulticast.entitlements"
-            echo "::warning::iOS provisioning profile '$IOS_PROFILE_NAME' lacks com.apple.developer.networking.multicast; signing with $IOS_ENTITLEMENTS. Raw UDP LAN discovery on physical iOS devices requires Apple multicast approval."
-          fi
-          python3 - "$APPLE_TEAM_ID" "$IOS_PROFILE_NAME" <<'PY'
-          import plistlib, sys
-          team_id, profile_name = sys.argv[1], sys.argv[2]
-          base = {
-              "method": "app-store-connect",
-              "teamID": team_id,
-              "signingStyle": "manual",
-              "provisioningProfiles": {"com.dialbird.app": profile_name},
-          }
-          with open("build/ExportOptions-iOS.plist", "wb") as f:
-              plistlib.dump({**base, "destination": "export"}, f)
-          PY
-          xcodebuild archive \
-            -project Dialbird.xcodeproj \
-            -scheme Dialbird-iOS \
-            -configuration Release \
-            -destination "generic/platform=iOS" \
-            -archivePath build/Dialbird-iOS.xcarchive \
-            -derivedDataPath build/derived-ios \
-            -clonedSourcePackagesDirPath build/SourcePackages \
-            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY="Apple Distribution" \
-            LD_GENERATE_MAP_FILE=YES \
-            "DIALBIRD_IOS_PROFILE=$IOS_PROFILE_NAME" \
-            "DIALBIRD_IOS_ENTITLEMENTS=$IOS_ENTITLEMENTS"
-          xcodebuild -exportArchive \
-            -archivePath build/Dialbird-iOS.xcarchive \
-            -exportPath build/export-ios \
-            -exportOptionsPlist build/ExportOptions-iOS.plist \
-            -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8" \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+        run: bash apple/scripts/archive-and-export.sh ios
+
       - name: Archive and export the tvOS IPA
-        working-directory: apple
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-        run: |
-          mkdir -p build
-          PROFILES_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
-          TVOS_PROFILE_PLIST=$(security cms -D -i "$PROFILES_DIR/Dialbird_tvOS.mobileprovision")
-          TVOS_PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" /dev/stdin <<< "$TVOS_PROFILE_PLIST")
-          TOPSHELF_PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" /dev/stdin <<< "$(security cms -D -i "$PROFILES_DIR/Dialbird_TopShelf.mobileprovision")")
-          TVOS_HAS_MULTICAST=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.developer.networking.multicast" /dev/stdin <<< "$TVOS_PROFILE_PLIST" 2>/dev/null | tr '[:upper:]' '[:lower:]' || echo "false")
-          if [ "$TVOS_HAS_MULTICAST" = "true" ] || [ "$TVOS_HAS_MULTICAST" = "yes" ]; then
-            TVOS_ENTITLEMENTS="Dialbird/DialbirdTV.entitlements"
-          else
-            TVOS_ENTITLEMENTS="Dialbird/DialbirdTV-NoMulticast.entitlements"
-            echo "::warning::tvOS provisioning profile '$TVOS_PROFILE_NAME' lacks com.apple.developer.networking.multicast; signing with $TVOS_ENTITLEMENTS. Raw UDP LAN discovery on physical tvOS devices requires Apple multicast approval."
-          fi
-          python3 - "$APPLE_TEAM_ID" "$TVOS_PROFILE_NAME" "$TOPSHELF_PROFILE_NAME" <<'PY'
-          import plistlib, sys
-          team_id, tvos_prof, topshelf_prof = sys.argv[1], sys.argv[2], sys.argv[3]
-          base = {
-              "method": "app-store-connect",
-              "teamID": team_id,
-              "signingStyle": "manual",
-              "provisioningProfiles": {
-                  "com.dialbird.app": tvos_prof,
-                  "com.dialbird.app.TopShelfExtension": topshelf_prof,
-              },
-          }
-          with open("build/ExportOptions-tvOS.plist", "wb") as f:
-              plistlib.dump({**base, "destination": "export"}, f)
-          PY
-          xcodebuild archive \
-            -project Dialbird.xcodeproj \
-            -scheme Dialbird-tvOS \
-            -configuration Release \
-            -destination "generic/platform=tvOS" \
-            -archivePath build/Dialbird-tvOS.xcarchive \
-            -derivedDataPath build/derived-tvos \
-            -clonedSourcePackagesDirPath build/SourcePackages \
-            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY="Apple Distribution" \
-            LD_GENERATE_MAP_FILE=YES \
-            "DIALBIRD_TVOS_PROFILE=$TVOS_PROFILE_NAME" \
-            "DIALBIRD_TOPSHELF_PROFILE=$TOPSHELF_PROFILE_NAME" \
-            "DIALBIRD_TVOS_ENTITLEMENTS=$TVOS_ENTITLEMENTS"
-          xcodebuild -exportArchive \
-            -archivePath build/Dialbird-tvOS.xcarchive \
-            -exportPath build/export-tvos \
-            -exportOptionsPlist build/ExportOptions-tvOS.plist \
-            -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8" \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+        run: bash apple/scripts/archive-and-export.sh tvos
 
       - name: Verify both IPAs and upload those exact files to TestFlight
         working-directory: apple

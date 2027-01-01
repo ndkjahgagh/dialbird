@@ -22,14 +22,12 @@ import com.dialbird.app.plex.PlexTranscodeDownloader
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.VodDownloadManager
 import java.io.File
-import java.net.InetAddress
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
-import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Response
@@ -58,13 +56,6 @@ class V340Phase3OfflineDownloadsTest {
         return db to dir
     }
 
-    private fun fakePublicDns(): Dns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> = when {
-            hostname.startsWith("192-168-0-50.") -> listOf(InetAddress.getByName("192.168.0.50"))
-            else -> listOf(InetAddress.getByName("203.0.113.20"))
-        }
-    }
-
     @Test
     fun plexOriginalRangeDownloadRewritesSubtitleSidecarsAndPreservesMarkers() = runTest {
         val (db, dir) = createTempDb()
@@ -75,7 +66,7 @@ class V340Phase3OfflineDownloadsTest {
         val posterPayload = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 1, 2, 3, 4)
 
         val recordedRequests = CopyOnWriteArrayList<Pair<String, String?>>()
-        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
+        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(publicIp = "203.0.113.20"), defaultAllowPrivateLan = false)
             .newBuilder()
             .addInterceptor { chain ->
                 val req = chain.request()
@@ -268,7 +259,7 @@ class V340Phase3OfflineDownloadsTest {
         val stopCalls = CopyOnWriteArrayList<String>()
         val failOnSegment1 = AtomicInteger(1)
 
-        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
+        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(publicIp = "203.0.113.20"), defaultAllowPrivateLan = false)
             .newBuilder()
             .addInterceptor { chain ->
                 val req = chain.request()
@@ -529,7 +520,7 @@ class V340Phase3OfflineDownloadsTest {
         val downloadsDir = File(dir, "downloads").apply { mkdirs() }
         val epPayload = "EPISODE_DATA_200_BYTES_".padEnd(200, 'X').encodeToByteArray()
 
-        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
+        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(publicIp = "203.0.113.20"), defaultAllowPrivateLan = false)
             .newBuilder()
             .addInterceptor { chain ->
                 val req = chain.request()
@@ -681,7 +672,7 @@ class V340Phase3OfflineDownloadsTest {
         val payload = "MEDIA_BYTES_".padEnd(128, 'A').encodeToByteArray()
         val requestedTokens = CopyOnWriteArrayList<String>()
 
-        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
+        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(publicIp = "203.0.113.20"), defaultAllowPrivateLan = false)
             .newBuilder()
             .addInterceptor { chain ->
                 val req = chain.request()
@@ -810,7 +801,11 @@ class V340Phase3OfflineDownloadsTest {
                     plexUserUuid = "u-owner",
                 ),
             )
-            smartMgr.markSmartOwnedDownload(smartId, "default|mach-A|500")
+            PlexSmartDownloadManager.markSmartOwnedEpisodeIfNotManual(
+                downloadsPath,
+                smartId,
+                PlexDownloadRuleEntity(profileId = "default", serverMachineId = "mach-A", seriesRatingKey = "500"),
+            )
 
             // 2. Seed a MANUAL episode on the SAME show & SAME server ("510")
             val manualShowFile = File(downloadsDir, "manual_a_510.mp4").apply { writeBytes(payload) }

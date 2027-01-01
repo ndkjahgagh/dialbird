@@ -4,6 +4,33 @@ import Darwin
 import TVServices
 #endif
 
+/// Shared App Group Top Shelf snapshot models consumed by `DialbirdTopShelf`.
+struct TopShelfChannelEntry: Codable, Equatable, Sendable {
+    var channelId: String
+    var title: String
+    var programTitle: String
+    var badge: String
+    var logoUrl: String? = nil
+}
+
+struct TopShelfResumeEntry: Codable, Equatable, Sendable {
+    var itemKey: String
+    var title: String
+    var progressFraction: Double
+    var artworkUrl: String? = nil
+}
+
+struct TopShelfSnapshot: Codable, Equatable, Sendable {
+    static let defaultsKey = "dialbird_top_shelf_snapshot_v1"
+
+    var parentalRestricted: Bool
+    var favoriteChannels: [TopShelfChannelEntry]
+    var continueWatching: [TopShelfResumeEntry]
+    var updatedAtEpochSec: Int64
+    var hasFavorites: Bool? = nil
+    var sportsEnabled: Bool? = nil
+}
+
 /// Shared App Group Top Shelf sports entry consumed by `DialbirdTopShelf`.
 struct TopShelfSportsEntry: Codable, Equatable, Sendable {
     var gameId: String

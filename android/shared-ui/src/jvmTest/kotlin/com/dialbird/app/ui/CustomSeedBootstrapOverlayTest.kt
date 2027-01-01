@@ -1,6 +1,5 @@
 package com.dialbird.app.ui
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -11,8 +10,6 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runDesktopComposeUiTest
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import java.util.Locale
 import kotlinx.coroutines.runBlocking
@@ -48,19 +45,19 @@ class CustomSeedBootstrapOverlayTest {
         var retries = 0
         var continuations = 0
         setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides tv) {
-                DialbirdAppTheme(locale = Locale.getDefault()) {
-                    CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = 2f)) {
-                        CustomSeedBootstrapOverlay(
-                            pending = false,
-                            error = message,
-                            recoveryRequired = mandatory,
-                            isTvDevice = tv,
-                            onRetry = { retries++ },
-                            onContinue = { continuations++ },
-                        )
-                    }
-                }
+            DialbirdUiTestHost(
+                isTv = tv,
+                locale = Locale.getDefault(),
+                extraLocals = listOf(LocalDensity provides Density(1f, fontScale = 2f)),
+            ) {
+                CustomSeedBootstrapOverlay(
+                    pending = false,
+                    error = message,
+                    recoveryRequired = mandatory,
+                    isTvDevice = tv,
+                    onRetry = { retries++ },
+                    onContinue = { continuations++ },
+                )
             }
         }
         waitForIdle()

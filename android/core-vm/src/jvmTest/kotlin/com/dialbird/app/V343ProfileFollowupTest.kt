@@ -9,7 +9,7 @@ import com.dialbird.app.vm.ParentalIdleRelockPolicy
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.vm.ProfileHost
 import com.dialbird.app.vm.ToastController
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import java.nio.file.Files
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -77,10 +77,7 @@ class V343ProfileFollowupTest {
             val parental = ParentalControls(prefs)
             val pinHashes = AtomicInteger(0)
             val uiFlow = MutableStateFlow(MainUiState())
-            val ui = object : UiStateAccess {
-                override val value: MainUiState get() = uiFlow.value
-                override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-            }
+            val ui = TestUiStateAccess(uiFlow)
             val controller = ProfileController(
                 parent = scope,
                 ui = ui,

@@ -1,6 +1,5 @@
 package com.dialbird.app.ui.settings
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasSetTextAction
@@ -13,12 +12,6 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.TmdbConfig
 import com.dialbird.app.data.config.UserSyncConfig
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
-import com.dialbird.app.ui.PlatformUiBridge
-import com.dialbird.app.ui.ProvidePlatformBackHost
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.compose.resources.getString
@@ -30,6 +23,7 @@ import org.junit.Before
 import org.junit.Test
 import java.util.ArrayDeque
 import java.util.Locale
+import com.dialbird.app.ui.setDialbirdContent
 
 @OptIn(ExperimentalTestApi::class)
 class FeedbackDialogRedactionTest {
@@ -143,23 +137,14 @@ class FeedbackDialogRedactionTest {
             val receivedTitle = runBlocking { getString(Res.string.feedback_received_title) }
             var submitted: FeedbackSubmissionSnapshot? = null
 
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            FeedbackDialogContent(
-                                onDismiss = {},
-                                onSubmit = { _, snapshot ->
-                                    submitted = snapshot
-                                    "CASE-42"
-                                },
-                            )
-                        }
-                    }
-                }
+            setDialbirdContent {
+                FeedbackDialogContent(
+                    onDismiss = {},
+                    onSubmit = { _, snapshot ->
+                        submitted = snapshot
+                        "CASE-42"
+                    },
+                )
             }
             waitForIdle()
 

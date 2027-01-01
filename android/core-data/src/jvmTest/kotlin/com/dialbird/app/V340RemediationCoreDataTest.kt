@@ -34,10 +34,7 @@ import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
 import com.dialbird.app.data.db.RecentChannelEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
-import com.dialbird.app.data.db.VodDownloadDao
 import com.dialbird.app.data.db.VodDownloadEntity
-import com.dialbird.app.data.db.VodMetadataCacheDao
-import com.dialbird.app.data.db.VodMetadataCacheEntity
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.detectDesktopOs
 import com.dialbird.app.data.ingest.HttpBufferedResponse
@@ -70,7 +67,6 @@ import com.dialbird.app.vod.VodKind
 import com.dialbird.app.vod.VodMetadataEnricher
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.net.InetAddress
 import java.net.UnknownHostException
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
@@ -233,14 +229,6 @@ class V340RemediationCoreDataTest {
     fun resetStaticResolvers() {
         StreamUrlResolver.resetConfiguredSecretsForTest()
         StreamUrlResolver.clearProgrammeCatchupIds()
-    }
-
-    private fun fakePublicDns(): Dns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> = when {
-            hostname.startsWith("192-168-0-50.") || hostname == "192.168.0.50" || hostname == "192.168.1.50" ->
-                listOf(InetAddress.getByName("192.168.0.50"))
-            else -> listOf(InetAddress.getByName("203.0.113.20"))
-        }
     }
 
     // -------------------------------------------------------------------------
@@ -492,7 +480,7 @@ class V340RemediationCoreDataTest {
                 </tv>
             """.trimIndent()
 
-            val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
+            val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(lanHosts = setOf("192.168.0.50", "192.168.1.50"), publicIp = "203.0.113.20"), defaultAllowPrivateLan = false)
                 .newBuilder()
                 .eventListener(
                     object : okhttp3.EventListener() {
@@ -761,7 +749,7 @@ class V340RemediationCoreDataTest {
         val fs = FakeFileSystem()
         val downloadsDir = "/downloads".toPath()
         fs.createDirectories(downloadsDir)
-        val dao = V340FakeVodDownloadDao()
+        val dao = SharedFakeVodDownloadDao()
 
         // A) Target path containment rejects ../ traversal
         val mgr = VodDownloadManager(
@@ -1137,7 +1125,7 @@ class V340RemediationCoreDataTest {
             assertTrue(fs.exists(epFile))
 
             // 2. Corrupt .plex_smart_manual.json fails closed (never overwritten, blocks pruning)
-            smartMgr.markSmartOwnedDownload(dlId, PlexSmartDownloadManager.ruleOwnershipKey(rule))
+            PlexSmartDownloadManager.markSmartOwnedEpisodeIfNotManual(downloadsDir, dlId, rule, fs)
             val corruptManual = "{corrupt-manual-json!!!"
             fs.write(downloadsDir / ".plex_smart_manual.json") { writeUtf8(corruptManual) }
 
@@ -1174,7 +1162,7 @@ class V340RemediationCoreDataTest {
         val timelineCalls = CopyOnWriteArrayList<String>()
         var failMetadataWith500 = false
 
-        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
+        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(lanHosts = setOf("192.168.0.50", "192.168.1.50"), publicIp = "203.0.113.20"), defaultAllowPrivateLan = false)
             .newBuilder()
             .addInterceptor { chain ->
                 val req = chain.request()
@@ -1574,7 +1562,7 @@ class V340RemediationCoreDataTest {
         val fs = FakeFileSystem()
         val downloadsDir = "/dl_iter1".toPath()
         fs.createDirectories(downloadsDir)
-        val dao = V340FakeVodDownloadDao()
+        val dao = SharedFakeVodDownloadDao()
 
         // A) Mid-stream quota exceeded preserves .part & .ckpt so user can resume later
         val payload = "0123456789ABCDEF0123456789ABCDEF".encodeToByteArray()
@@ -1701,12 +1689,7 @@ class V340RemediationCoreDataTest {
         // B) VodMetadataEnricher persists 24h negative cache on 404/empty search
         var tmdbCalls = 0
         var nowSec = 1_700_000_000L
-        val memCache = LinkedHashMap<String, VodMetadataCacheEntity>()
-        val cacheDao = object : VodMetadataCacheDao {
-            override suspend fun getByKey(cacheKey: String) = memCache[cacheKey]
-            override suspend fun upsert(entity: VodMetadataCacheEntity) { memCache[entity.cacheKey] = entity }
-            override suspend fun pruneOlderThan(cutoffSec: Long) { memCache.entries.removeAll { it.value.fetchedAtEpochSec < cutoffSec } }
-        }
+        val cacheDao = SharedFakeVodMetadataCacheDao()
         val enricher = VodMetadataEnricher(
             cacheDao = cacheDao,
             nowEpochSec = { nowSec },
@@ -1731,7 +1714,7 @@ class V340RemediationCoreDataTest {
         val tempDir = Files.createTempDirectory("dialbird-iter1-db-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
         val seenTokens = CopyOnWriteArrayList<String>()
-        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
+        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(lanHosts = setOf("192.168.0.50", "192.168.1.50"), publicIp = "203.0.113.20"), defaultAllowPrivateLan = false)
             .newBuilder()
             .addInterceptor { chain ->
                 val req = chain.request()
@@ -1976,7 +1959,7 @@ class V340RemediationCoreDataTest {
     fun vodDownloadManagerHttp200OverwritesStalePartInsteadOfSplicing() = runTest {
         val fs = FakeFileSystem()
         val downloadsDir = "/downloads".toPath().also { fs.createDirectories(it) }
-        val dao = V340FakeVodDownloadDao()
+        val dao = SharedFakeVodDownloadDao()
         val freshBytes = "FRESH_COMPLETE_MP4_PAYLOAD".encodeToByteArray()
         val seenRanges = CopyOnWriteArrayList<String?>()
 
@@ -2025,5 +2008,3 @@ class V340RemediationCoreDataTest {
         assertFalse(fs.exists(ckptPath))
     }
 }
-
-private class V340FakeVodDownloadDao : VodDownloadDao by SharedFakeVodDownloadDao()

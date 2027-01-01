@@ -5,7 +5,6 @@ import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
-import com.dialbird.app.MainUiState
 import com.dialbird.app.closeDatabaseAfterWork
 import com.dialbird.app.data.config.CommercialSkipMode
 import com.dialbird.app.data.config.ParentRules
@@ -31,17 +30,13 @@ import com.dialbird.app.recording.SmbTextReadResult
 import com.dialbird.app.store.CatalogIndex
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.SmbDvrSecretStore
-import com.dialbird.app.vm.core.Strings
-import com.dialbird.app.vm.core.UiStateAccess
-import com.dialbird.app.vm.core.VmPluralKey
-import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.core.KeyTokenStrings
+import com.dialbird.app.vm.core.TestUiStateAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -78,12 +73,6 @@ class D03LocalDvrOmissionAndBatchCleanupTest {
                 }
             }
         }
-    }
-
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
     }
 
     private class RecordingDvrHost : DvrHost {
@@ -129,11 +118,6 @@ class D03LocalDvrOmissionAndBatchCleanupTest {
         override fun clearSmbDvrConfig() {
             cfg = SmbDvrConfig()
         }
-    }
-
-    private object StubStrings : Strings {
-        override fun str(key: VmStringKey, vararg args: Any) = key.name
-        override fun quantity(key: VmPluralKey, count: Int, vararg args: Any) = "${key.name}#$count"
     }
 
     private class FakeSmbTransport(
@@ -219,7 +203,7 @@ class D03LocalDvrOmissionAndBatchCleanupTest {
 
     private fun withDvrEnv(
         transport: FakeSmbTransport,
-        block: suspend (CoroutineScope, DvrController, DialbirdDatabase, FakeUi, RecordingDvrHost, TracingSQLiteDriver, String) -> Unit,
+        block: suspend (CoroutineScope, DvrController, DialbirdDatabase, TestUiStateAccess, RecordingDvrHost, TracingSQLiteDriver, String) -> Unit,
     ) = runBlocking {
         val driver = TracingSQLiteDriver()
         val db = Room.inMemoryDatabaseBuilder<DialbirdDatabase>()
@@ -227,7 +211,7 @@ class D03LocalDvrOmissionAndBatchCleanupTest {
             .build()
         val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("d03-local-dvr-main")
         val parent = CoroutineScope(SupervisorJob() + mainDisp)
-        val ui = FakeUi()
+        val ui = TestUiStateAccess()
         val host = RecordingDvrHost()
         val targetId = checkNotNull(SmbRecordingStorage.computeTargetId(smbConfig))
         var controller: DvrController? = null
@@ -242,7 +226,7 @@ class D03LocalDvrOmissionAndBatchCleanupTest {
                 dbProvider = { db },
                 configMutex = Mutex(),
                 toasts = ToastController(parent, mainImmediate = mainDisp),
-                strings = StubStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,
                 nowMs = { 1_700_010_000_000L },
@@ -263,7 +247,7 @@ class D03LocalDvrOmissionAndBatchCleanupTest {
         }
     }
 
-    private suspend fun awaitNasSyncIdle(parent: CoroutineScope, controller: DvrController, ui: FakeUi) {
+    private suspend fun awaitNasSyncIdle(parent: CoroutineScope, controller: DvrController, ui: TestUiStateAccess) {
         val existingJobs = parent.coroutineContext[Job]?.children?.flatMap { it.children }?.toSet().orEmpty()
         controller.syncSharedNasDvrLibrary(silent = true)
         val launched = parent.coroutineContext[Job]?.children?.flatMap { it.children }
@@ -433,11 +417,11 @@ class D03LocalDvrOmissionAndBatchCleanupTest {
             assertNotNull(db.recordingDao().find(keptId), "present row must remain")
 
             assertTrue(
-                db.playbackProgressDao().getByKeyAllProfiles(PlaybackProgressEntity.buildKey("recording", explicitDeletedId)).isEmpty(),
+                db.playbackProgressDao().getByKeysAllProfiles(listOf(PlaybackProgressEntity.buildKey("recording", explicitDeletedId))).isEmpty(),
                 "all profiles' bookmarks for peer-deleted recording must be removed",
             )
             assertTrue(
-                db.playbackProgressDao().getByKeyAllProfiles(PlaybackProgressEntity.buildKey("recording", notFoundId)).isEmpty(),
+                db.playbackProgressDao().getByKeysAllProfiles(listOf(PlaybackProgressEntity.buildKey("recording", notFoundId))).isEmpty(),
                 "all profiles' bookmarks for NotFound recording must be removed",
             )
             assertEquals(

@@ -1,13 +1,11 @@
 package com.dialbird.app.data.config
 
+import com.dialbird.app.data.StreamingSha256
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.SyncApplyCheckpointEntity
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import okio.Buffer
-import okio.HashingSink
-import okio.blackholeSink
 
 /**
  * Legacy v1 single-row checkpoint payload retained strictly for backward-compatible
@@ -31,7 +29,6 @@ internal data class LegacySyncApplyCheckpointDocument(
  * used for both normal apply and post-crash recovery (`S02`, `S06`).
  */
 internal data class DecodedSyncCheckpoint(
-    val operationId: String,
     val snapshotTimestampMs: Long?,
     val payload: UserSyncPayload,
     val expectedPrefsRevision: Long,
@@ -103,16 +100,6 @@ internal object SyncApplyCheckpointStore {
         }
     }
 
-    private class BodyDigest {
-        private val sink = HashingSink.sha256(blackholeSink())
-        private val bytes = Buffer()
-        fun add(chunk: String) {
-            bytes.writeUtf8(chunk)
-            sink.write(bytes, bytes.size)
-        }
-        fun finish(): String = sink.hash.hex()
-    }
-
     suspend fun writeCheckpoint(
         db: DialbirdDatabase,
         checkpointId: String,
@@ -142,7 +129,7 @@ internal object SyncApplyCheckpointStore {
                 baseTombstonesAtValidation = baseTombstonesAtValidation,
             ),
         )
-        val digest = BodyDigest()
+        val digest = StreamingSha256()
         var count = 0
 
         // Remember any stale tail rows so a shorter replacement removes them.
@@ -151,7 +138,7 @@ internal object SyncApplyCheckpointStore {
                 ?.takeIf { it.version == MANIFEST_VERSION && it.chunkCount >= 0 }
         }
         for (chunk in chunkSurrogateSafe(bodyJson)) {
-            digest.add(chunk)
+            digest.addUtf8(chunk)
             val idx = count++
             dao.upsert(
                 SyncApplyCheckpointEntity(
@@ -173,7 +160,7 @@ internal object SyncApplyCheckpointStore {
         val manifest = CheckpointManifest(
             version = MANIFEST_VERSION,
             chunkCount = count,
-            sha256 = digest.finish(),
+            sha256 = digest.hex(),
             expectedPrefsRevision = expectedPrefsRevision,
             hasWatchlistUpdate = hasWatchlistUpdate,
             hasFollowedUpdate = hasFollowedUpdate,
@@ -211,20 +198,19 @@ internal object SyncApplyCheckpointStore {
         val manifest = runCatching { json.decodeFromString<CheckpointManifest>(manifestRow.payloadJson) }.getOrNull()
             ?.takeIf { it.version == MANIFEST_VERSION && it.chunkCount > 0 && it.sha256.isNotBlank() }
         if (manifest != null) {
-            val digest = BodyDigest()
+            val digest = StreamingSha256()
             val builder = StringBuilder()
             for (idx in 0 until manifest.chunkCount) {
                 val part = dao.getById(chunkId(checkpointId, idx)) ?: return null
                 if (part.operationId != manifestRow.operationId || part.phase != manifestRow.phase ||
                     part.payloadJson.length > MAX_CHUNK_CHARS
                 ) return null
-                digest.add(part.payloadJson)
+                digest.addUtf8(part.payloadJson)
                 builder.append(part.payloadJson)
             }
-            if (!digest.finish().equals(manifest.sha256, ignoreCase = true)) return null
+            if (!digest.hex().equals(manifest.sha256, ignoreCase = true)) return null
             val body = runCatching { json.decodeFromString<CheckpointBody>(builder.toString()) }.getOrNull() ?: return null
             return DecodedSyncCheckpoint(
-                operationId = manifestRow.operationId,
                 snapshotTimestampMs = snapMs,
                 payload = body.payload,
                 expectedPrefsRevision = manifest.expectedPrefsRevision,
@@ -248,7 +234,6 @@ internal object SyncApplyCheckpointStore {
         }.getOrNull()
         if (legacyDoc != null) {
             return DecodedSyncCheckpoint(
-                operationId = manifestRow.operationId,
                 snapshotTimestampMs = snapMs,
                 payload = legacyDoc.payload,
                 expectedPrefsRevision = legacyDoc.expectedPrefsRevision,
@@ -269,7 +254,6 @@ internal object SyncApplyCheckpointStore {
         val rawPayload = runCatching { json.decodeFromString<UserSyncPayload>(manifestRow.payloadJson) }.getOrNull()
             ?: return null
         return DecodedSyncCheckpoint(
-            operationId = manifestRow.operationId,
             snapshotTimestampMs = snapMs,
             payload = rawPayload,
             expectedPrefsRevision = -1L,

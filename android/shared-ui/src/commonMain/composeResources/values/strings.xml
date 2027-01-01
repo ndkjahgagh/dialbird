@@ -333,7 +333,6 @@
     <string name="guide_ctx_per_channel_audio_sync_ms">Per-Channel Audio Sync (%1$dms)</string>
     <string name="guide_ctx_epg_offset_min">Channel EPG Time Offset (%1$d min)</string>
     <string name="guide_ctx_epg_picker_active">EPG Channel Picker (Active: %1$s)</string>
-    <string name="guide_ctx_manual_tvgid_default">Manual EPG TVG-ID Override (Provider default: %1$s)</string>
     <string name="guide_ctx_search_epg_channels">Search indexed EPG channels</string>
     <string name="guide_ctx_find_seed">Find "%1$s"</string>
     <string name="guide_ctx_clear_search">Clear Search</string>
@@ -1354,9 +1353,6 @@
 
     <!-- Dialbird 2.5.0: HDHomeRun OTA, Group Sync, Backup Failover, Shared NAS DVR, Commercial Skip, Disk Timeshift & TV Clone -->
     <string name="common_hide">Hide</string>
-    <string name="guide_ctx_backup_active">Backup feed: %1$s</string>
-    <string name="guide_ctx_backup_auto">Backup feed: Auto (matched peers)</string>
-    <string name="guide_ctx_backup_choose">Choose Backup Feed</string>
     <string name="guide_ctx_backup_cleared">Backup feed reset to automatic.</string>
     <string name="guide_ctx_backup_saved">Backup feed set to %1$s.</string>
     <string name="guide_ctx_backup_search">Search by channel or provider</string>

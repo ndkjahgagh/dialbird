@@ -1,7 +1,6 @@
 package com.dialbird.app.ui.multiview
 
 import androidx.compose.foundation.layout.size
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -25,13 +24,11 @@ import androidx.compose.ui.unit.dp
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.ui.RecordingStubPlaybackEngine
 import com.dialbird.app.ui.resetJvmKeyRepeatState
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.dialbird.app.ui.setDialbirdContent
 
 @OptIn(ExperimentalTestApi::class)
 class MultiViewTileInputTest {
@@ -57,31 +54,27 @@ class MultiViewTileInputTest {
         var chromeVisible by mutableStateOf(true)
         var selections = 0
         var promotions = 0
-        setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
-                CompositionLocalProvider(LocalIsTvDevice provides false) {
-                    MultiViewGridTile(
-                        playbackEngine = engine,
-                        tileIndex = 1,
-                        channel = channel,
-                        isFocusedTile = selected,
-                        isAudioPlaying = selected,
-                        errorMessage = null,
-                        showHudInlineFullscreen = !hudVisible,
-                        tileChromeVisible = chromeVisible,
-                        tileFocusRequester = focus,
-                        onFocusTile = {
-                            selections++
-                            selected = true
-                            hudVisible = true
-                        },
-                        onPromoteFullscreen = { promotions++ },
-                        onRetry = {},
-                        onSwap = {},
-                        modifier = Modifier.size(400.dp, 225.dp).testTag("tile"),
-                    )
-                }
-            }
+        setDialbirdContent(locale = null) {
+            MultiViewGridTile(
+                playbackEngine = engine,
+                tileIndex = 1,
+                channel = channel,
+                isFocusedTile = selected,
+                isAudioPlaying = selected,
+                errorMessage = null,
+                showHudInlineFullscreen = !hudVisible,
+                tileChromeVisible = chromeVisible,
+                tileFocusRequester = focus,
+                onFocusTile = {
+                    selections++
+                    selected = true
+                    hudVisible = true
+                },
+                onPromoteFullscreen = { promotions++ },
+                onRetry = {},
+                onSwap = {},
+                modifier = Modifier.size(400.dp, 225.dp).testTag("tile"),
+            )
         }
 
         val tile = onNodeWithTag("tile")

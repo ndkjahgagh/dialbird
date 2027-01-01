@@ -64,7 +64,7 @@ import com.dialbird.app.vm.core.SuspendStartupCatalogWriter
 import com.dialbird.app.vm.core.SyncPrefs
 import com.dialbird.app.vm.core.TilePlayback
 import com.dialbird.app.vm.core.TileSlot
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -76,7 +76,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -106,12 +105,6 @@ class MultiViewAndSyncRemediationTest {
 
     @Before fun setUp() { Dispatchers.setMain(dispatcher) }
     @After fun tearDown() { Dispatchers.resetMain() }
-
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
 
     // ==================== MULTIVIEW HARNESS ====================
 
@@ -260,7 +253,7 @@ class MultiViewAndSyncRemediationTest {
 
     private class MvEnv(
         val c: MultiViewController,
-        val ui: FakeUi,
+        val ui: TestUiStateAccess,
         val host: FakeMvHost,
         val tiles: FakeMvTiles,
         val platform: FakeMvPlatform,
@@ -297,7 +290,7 @@ class MultiViewAndSyncRemediationTest {
 
     private fun TestScope.mvEnv(initial: MainUiState = mvState()): MvEnv {
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[Job]) + dispatcher)
-        val ui = FakeUi(initial)
+        val ui = TestUiStateAccess(initial)
         val host = FakeMvHost()
         val tiles = FakeMvTiles()
         val platform = FakeMvPlatform()
@@ -677,7 +670,7 @@ class MultiViewAndSyncRemediationTest {
     fun startupCacheMutexPreventsInFlightPersistFromSurvivingParentalClear() = runTest(dispatcher) {
         val src = PlaylistSourceEntity("s1", "AdultSrc", SourceType.M3U_PLAYLIST.name, ClassificationMode.CURATED_PASSTHROUGH.name, enabled = true)
         val ch = mvChan("adult1", "s1")
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 sources = listOf(src),
                 visibleChannels = listOf(ch),
@@ -746,7 +739,7 @@ class MultiViewAndSyncRemediationTest {
                 errors = emptyList(),
             )
         }
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 sources = listOf(dispatcharrSource),
                 parent = ParentRules(enabled = false),
@@ -829,7 +822,7 @@ class MultiViewAndSyncRemediationTest {
 
     @Test
     fun sportsRefreshAndEpgExceptionsMarkScoresStaleInsteadOfAbortingSilently() = runTest(dispatcher) {
-        val ui = FakeUi(MainUiState(enabledLeagues = setOf("nfl"), scoresStale = false))
+        val ui = TestUiStateAccess(MainUiState(enabledLeagues = setOf("nfl"), scoresStale = false))
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[Job]) + dispatcher)
         var failTeams = true
         var failEspn = false
@@ -970,7 +963,7 @@ class MultiViewAndSyncRemediationTest {
                     lastSuccessEpochSec = 100.0,
                 )
             }
-            val ui = FakeUi(MainUiState(enabledLeagues = setOf("nfl")))
+            val ui = TestUiStateAccess(MainUiState(enabledLeagues = setOf("nfl")))
             val c = SportsController(
                 parent = parent,
                 ui = ui,
@@ -1065,7 +1058,7 @@ class MultiViewAndSyncRemediationTest {
             override suspend fun getEnabledTeams(): List<MyTeamEntity> = emptyList()
             override suspend fun setTeamEnabled(teamKey: String, enabled: Boolean) = Unit
         }
-        val ui = FakeUi(MainUiState(enabledLeagues = setOf("nfl")))
+        val ui = TestUiStateAccess(MainUiState(enabledLeagues = setOf("nfl")))
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[Job]) + dispatcher)
         val c = SportsController(
             parent = parent,
@@ -1190,7 +1183,7 @@ class MultiViewAndSyncRemediationTest {
         }
         val c1 = LanOnboardingController(
             parent = parent,
-            ui = FakeUi(),
+            ui = TestUiStateAccess(),
             host = host,
             platform = platform,
             toasts = ToastController(parent, mainImmediate = dispatcher),
@@ -1210,7 +1203,7 @@ class MultiViewAndSyncRemediationTest {
         // Fresh controller: pending language is applied upon first startLanOnboarding(), and onCleared stops it.
         val c2 = LanOnboardingController(
             parent = parent,
-            ui = FakeUi(),
+            ui = TestUiStateAccess(),
             host = host,
             platform = platform,
             toasts = ToastController(parent, mainImmediate = dispatcher),

@@ -65,7 +65,7 @@ class V343DesktopMpvProxyHardeningTest {
         )
         assertEquals(wl, MpvSlotSecurity.joinLavfOptions("", wl, ""))
         // Before any open, both lavf layers are already restricted (fail closed).
-        val sec = LibMpvPlaybackEngine.buildMpvSecurityOptions(null)
+        val sec = MpvSlotSecurity.buildMpvSecurityOptions(null)
         assertEquals(wl, sec["stream-lavf-o"])
         assertEquals(wl, sec["demuxer-lavf-o"])
     }
@@ -77,7 +77,7 @@ class V343DesktopMpvProxyHardeningTest {
         val failingDns = object : Dns {
             override fun lookup(hostname: String): List<InetAddress> = throw UnknownHostException(hostname)
         }
-        fun allowed(url: String, lan: Boolean) = LibMpvPlaybackEngine.isAllowedNativeNetworkTarget(url, lan, failingDns)
+        fun allowed(url: String, lan: Boolean) = MpvSlotSecurity.isAllowedNativeNetworkTarget(url, lan, failingDns)
 
         // Link-local control block (mDNS 224.0.0.251) and RFC 2365 local scope (SSDP 239.255.255.250).
         for (url in listOf("udp://224.0.0.251:5353", "udp://@239.255.255.250:1900", "rtp://[ff02::fb]:5004", "udp://[ff05::2]:1234")) {
@@ -102,15 +102,15 @@ class V343DesktopMpvProxyHardeningTest {
 
     @Test
     fun displaySizeAndAspectAreObservedSoMidStreamAspectChangesResizeSurfaces() {
-        val observed = LibMpvPlaybackEngine.OBSERVED_MPV_PROPERTIES.toMap()
+        val observed = MpvHdrMetadataExtractor.OBSERVED_MPV_PROPERTIES.toMap()
         assertEquals(LibMpvNative.MPV_FORMAT_INT64, observed["dwidth"])
         assertEquals(LibMpvNative.MPV_FORMAT_INT64, observed["dheight"])
         assertEquals(LibMpvNative.MPV_FORMAT_DOUBLE, observed["video-params/aspect"])
         for (prop in listOf("dwidth", "dheight", "video-params/aspect")) {
-            assertTrue("$prop must re-sync video dimensions", prop in LibMpvPlaybackEngine.VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES)
+            assertTrue("$prop must re-sync video dimensions", prop in MpvHdrMetadataExtractor.VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES)
         }
         // Same storage size, SAR switch 4:3 -> 16:9: the display size (render target ratio) follows.
-        assertEquals(768 to 576, LibMpvPlaybackEngine.computeDisplayVideoSize(720, 576, 4f / 3f))
-        assertEquals(1024 to 576, LibMpvPlaybackEngine.computeDisplayVideoSize(720, 576, 16f / 9f))
+        assertEquals(768 to 576, MpvRenderPipeline.computeDisplayVideoSize(720, 576, 4f / 3f))
+        assertEquals(1024 to 576, MpvRenderPipeline.computeDisplayVideoSize(720, 576, 16f / 9f))
     }
 }

@@ -654,7 +654,7 @@ class Review391CoreDataRegressionsTest {
                 isWifiConnected = { true },
                 maxStorageBytes = 500L, // 100% full before Pass 1 prunes watched-b1.mkv
             )
-            mgr.markSmartOwnedDownload(watchedId, PlexSmartDownloadManager.ruleOwnershipKey(ruleB, "mach-bh6"))
+            PlexSmartDownloadManager.markSmartOwnedEpisodeIfNotManual(downloadsDir.absolutePath.toPath(), watchedId, ruleB)
 
             val result = mgr.evaluateAndSync(cfg, baseUrl)
             assertEquals(1, result.prunedCount, "Pass 1 must prune watched episode from rule B despite 100% quota")

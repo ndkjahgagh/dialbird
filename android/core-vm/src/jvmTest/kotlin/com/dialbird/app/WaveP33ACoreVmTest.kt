@@ -14,27 +14,17 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.GroupPrefEntity
-import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
-import com.dialbird.app.player.api.PlaybackEngine
-import com.dialbird.app.player.api.PlaybackEngineListener
-import com.dialbird.app.player.api.PlayerSlotHandle
-import com.dialbird.app.player.api.PlayerSlotState
-import com.dialbird.app.recording.Recording
-import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.app.vm.core.LocaleHost
-import com.dialbird.app.vm.core.TvHomeHook
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -50,20 +40,6 @@ class WaveP33ACoreVmTest {
         Room.inMemoryDatabaseBuilder<DialbirdDatabase>()
             .setDriver(BundledSQLiteDriver())
             .build()
-
-    private class NoOpEngine : PlaybackEngine {
-        private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
-        override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots
-        override fun hasSlot(slotId: Int): Boolean = false
-        override fun acquireSlot(slotId: Int): PlayerSlotHandle = error("not used")
-        override fun releaseSlot(slotId: Int) = Unit
-        override fun releaseAll() = Unit
-        override fun setFocusedAudioSlot(slotId: Int) = Unit
-        override fun supportsSoftwareVideoDecoder(): Boolean = false
-        override fun recommendedMaxMultiViewSlots(): Int = 4
-        override fun addListener(listener: PlaybackEngineListener) = Unit
-        override fun removeListener(listener: PlaybackEngineListener) = Unit
-    }
 
     private fun createStore(
         db: DialbirdDatabase,
@@ -81,30 +57,9 @@ class WaveP33ACoreVmTest {
         jellyfinSecretStore = secrets,
         plexSecretStore = secrets,
         dbProvider = { db },
-        playbackEngine = NoOpEngine(),
+        playbackEngine = NoOpPlaybackEngine(failOnAcquire = true),
         storePlatform = JvmStorePlatformHost(),
         localeHost = localeHost,
-        tvHomeHook = object : TvHomeHook {
-            override val isSupported: Boolean = false
-            override fun invalidateCache() = Unit
-            override suspend fun syncHomeChannel(
-                favoriteChannels: List<ChannelEntity>,
-                liveGames: List<GameEventItem>,
-                allEnabledChannels: List<ChannelEntity>,
-                channelPrefs: Map<String, com.dialbird.app.data.db.ChannelPrefEntity>,
-            ) = Unit
-            override suspend fun publishWatchNext(
-                progressItems: List<PlaybackProgressEntity>,
-                recordings: List<Recording>,
-                allEnabledChannels: List<ChannelEntity>,
-                liveReplayIds: Set<String>,
-                channelPrefs: Map<String, com.dialbird.app.data.db.ChannelPrefEntity>,
-                channelsByIdOverride: Map<String, ChannelEntity>?,
-                channelsByFeedKey: Map<String, List<ChannelEntity>>?,
-                channelsByNormTitle: Map<String, List<ChannelEntity>>?,
-                canPublishDownload: (com.dialbird.app.data.db.VodDownloadEntity) -> Boolean,
-            ) = Unit
-        },
         ioDispatcher = Dispatchers.IO,
         defaultDispatcher = Dispatchers.Default,
         mainImmediate = mainImmediate,

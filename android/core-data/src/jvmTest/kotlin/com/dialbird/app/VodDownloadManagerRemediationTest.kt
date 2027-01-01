@@ -9,9 +9,7 @@ import com.dialbird.app.data.config.TmdbConfig
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
-import com.dialbird.app.data.db.VodDownloadDao
 import com.dialbird.app.data.db.VodDownloadEntity
-import com.dialbird.app.data.db.VodMetadataCacheDao
 import com.dialbird.app.data.db.VodMetadataCacheEntity
 import com.dialbird.app.data.ingest.HttpBufferedResponse
 import com.dialbird.app.data.ingest.HttpRawResponse
@@ -29,7 +27,6 @@ import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodDownloadManager
 import com.dialbird.app.vod.VodKind
 import com.dialbird.app.vod.VodMetadataEnricher
-import java.net.InetAddress
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -52,16 +49,12 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Response
@@ -82,7 +75,7 @@ class VodDownloadManagerRemediationTest {
     fun stagedMediaSurvivesDeathOnEitherSideOfTheRename() = runTest {
         val fs = FakeFileSystem()
         val dir = "/offline".toPath().also { fs.createDirectories(it) }
-        val dao = ThreadSafeVodDownloadDao()
+        val dao = SharedFakeVodDownloadDao()
         val manager = VodDownloadManager(dao = dao, downloadsDir = dir, fileSystem = fs)
         val plex = PlexTranscodeDownloader(dao, dir, PlexClient(IptvHttpClient()), fs)
         for (kind in listOf("iptv_movie", VodDownloadManager.CATCHUP, "plex_movie")) {
@@ -131,7 +124,7 @@ class VodDownloadManagerRemediationTest {
             }
             var requests = 0
             val manager = VodDownloadManager(
-                dao = ThreadSafeVodDownloadDao(), downloadsDir = dir, fileSystem = storage,
+                dao = SharedFakeVodDownloadDao(), downloadsDir = dir, fileSystem = storage,
                 minHostRequestIntervalMs = 0L, streamOpener = { _, _, _, _ ->
                     requests++
                     HttpBufferedResponse(Buffer().writeUtf8("A".repeat(128)), code = 200, finalUrl = url,
@@ -185,7 +178,7 @@ class VodDownloadManagerRemediationTest {
         val fs = FakeFileSystem()
         val dir = "/offline".toPath().also { fs.createDirectories(it) }
         val media = dir / "movie.mp4"
-        val dao = ThreadSafeVodDownloadDao()
+        val dao = SharedFakeVodDownloadDao()
         var locked = true
         val storage = object : okio.ForwardingFileSystem(fs) {
             override fun delete(path: okio.Path, mustExist: Boolean) {
@@ -220,11 +213,6 @@ class VodDownloadManagerRemediationTest {
         assertNull(dao.getById(entry.downloadId))
     }
 
-    private fun fakePublicDns(): Dns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> =
-            listOf(InetAddress.getByName("203.0.113.42"))
-    }
-
     // -------------------------------------------------------------------------
     // P0-13: Fail-closed streamRef sealing, sidecar sanitization, poster & LAN SSRF
     // -------------------------------------------------------------------------
@@ -233,7 +221,7 @@ class VodDownloadManagerRemediationTest {
     fun p013EnqueueFailsClosedWhenStreamFieldCipherSealFails() = runTest {
         val fs = FakeFileSystem()
         val dir = "/p013_seal".toPath().also { fs.createDirectories(it) }
-        val dao = ThreadSafeVodDownloadDao()
+        val dao = SharedFakeVodDownloadDao()
         val secretStore = InMemorySecretStore()
         // Corrupt key (not 32 bytes) must fail CLOSED instead of persisting plaintext streamRef.
         secretStore.setSecrets("src-bad", SourceSecrets(streamStorageKey = "not-a-valid-32-byte-key!!!"))
@@ -400,7 +388,7 @@ class VodDownloadManagerRemediationTest {
 
         val fs = FakeFileSystem()
         val dir = "/p106_redact".toPath().also { fs.createDirectories(it) }
-        val dao = ThreadSafeVodDownloadDao()
+        val dao = SharedFakeVodDownloadDao()
 
         // 1. Resolution-phase failure (old L466) redacts request headers + posterHeaders case-insensitively
         val resolutionFailMgr = VodDownloadManager(
@@ -484,7 +472,7 @@ class VodDownloadManagerRemediationTest {
     fun p137MultiInstancePauseCancelAndSanitizedDetachPreemptedTransfer() = runBlocking {
         val fs = FakeFileSystem()
         val dir = "/p137_multi".toPath().also { fs.createDirectories(it) }
-        val dao = ThreadSafeVodDownloadDao()
+        val dao = SharedFakeVodDownloadDao()
         val rawId = "dl/multi:unsafe"
 
         var streamStarted = CompletableDeferred<Unit>()
@@ -567,7 +555,7 @@ class VodDownloadManagerRemediationTest {
             val dir = "/overflow".toPath().also { fs.createDirectories(it) }
             val requests = mutableListOf<String?>()
             val manager = VodDownloadManager(
-                dao = ThreadSafeVodDownloadDao(), downloadsDir = dir, fileSystem = fs,
+                dao = SharedFakeVodDownloadDao(), downloadsDir = dir, fileSystem = fs,
                 minHostRequestIntervalMs = 0L,
                 streamOpener = { _, _, headers, _ ->
                     requests.add(headers["Range"])
@@ -602,7 +590,7 @@ class VodDownloadManagerRemediationTest {
             val fs = FakeFileSystem()
             val dir = "/fresh".toPath().also { fs.createDirectories(it) }
             val manager = VodDownloadManager(
-                dao = ThreadSafeVodDownloadDao(), downloadsDir = dir, fileSystem = fs,
+                dao = SharedFakeVodDownloadDao(), downloadsDir = dir, fileSystem = fs,
                 minHostRequestIntervalMs = 0L,
                 streamOpener = { _, _, _, _ ->
                     HttpBufferedResponse(
@@ -623,7 +611,7 @@ class VodDownloadManagerRemediationTest {
     fun p137StrictHttp206RequiresContentRangeAndCheckpointAndHttp200DeletesStaleCkpt() = runTest {
         val fs = FakeFileSystem()
         val dir = "/p137_206".toPath().also { fs.createDirectories(it) }
-        val dao = ThreadSafeVodDownloadDao()
+        val dao = SharedFakeVodDownloadDao()
         val fullData = "0123456789ABCDEFGHIJ".encodeToByteArray()
 
         // A) HTTP 206 with no .ckpt and no Content-Range/ETag MUST restart cleanly from byte 0 (never splice!)
@@ -874,7 +862,7 @@ class VodDownloadManagerRemediationTest {
     fun p137EnqueueProtectsCompletedRowAndQuotaCoversConcurrentAndSidecarBytes() = runBlocking {
         val fs = FakeFileSystem()
         val dir = "/p137_quota".toPath().also { fs.createDirectories(it) }
-        val dao = ThreadSafeVodDownloadDao()
+        val dao = SharedFakeVodDownloadDao()
 
         // A) Completed download is not overwritten back to STATUS_QUEUED by duplicate enqueue()
         val simpleMgr = VodDownloadManager(
@@ -1188,7 +1176,7 @@ class VodDownloadManagerRemediationTest {
     fun p237JellyfinFallbackRememberedAcrossChunksSkip416AtByte0BoundedThrottlesAndStatusParser() = runTest {
         val fs = FakeFileSystem()
         val dir = "/p237_vod".toPath().also { fs.createDirectories(it) }
-        val dao = ThreadSafeVodDownloadDao()
+        val dao = SharedFakeVodDownloadDao()
 
         // 1. Jellyfin /Download -> /Stream fallback is remembered across range chunks (only 1 failed /Download probe)
         val downloadEndpointHits = AtomicInteger(0)
@@ -1304,7 +1292,7 @@ class VodDownloadManagerRemediationTest {
         }
 
         // 2. Transient fallback 503 does not poison 24h negative cache; credits 503 does not lock 30d empty cast; CRLF sanitized
-        val cacheDao = InMemoryVodMetadataCacheDao()
+        val cacheDao = SharedFakeVodMetadataCacheDao()
         val nowSec = AtomicLong(1_700_000_000L)
         var failFallback = true
         var failCredits = true
@@ -1530,7 +1518,7 @@ class VodDownloadManagerRemediationTest {
         var published = false
         val tmdbUrls = CopyOnWriteArrayList<String>()
         val enricher = VodMetadataEnricher(
-            cacheDao = InMemoryVodMetadataCacheDao(),
+            cacheDao = SharedFakeVodMetadataCacheDao(),
             nowEpochSec = { nowSec },
             tmdbConfigProvider = { TmdbConfig(enabled = true, apiReadAccessToken = "tmdb-tok") },
             rawExecutor = { spec ->
@@ -1559,7 +1547,7 @@ class VodDownloadManagerRemediationTest {
 
     @Test
     fun m123_resolveImdbIdAndIntroDbMovieVsEpisodeRequests() = runTest {
-        val cacheDao = InMemoryVodMetadataCacheDao()
+        val cacheDao = SharedFakeVodMetadataCacheDao()
         val seriesKey = VodMetadataEnricher.buildCacheKey(VodKind.SERIES, "Dark", "2017")
         cacheDao.upsert(
             VodMetadataCacheEntity(
@@ -1613,21 +1601,5 @@ class VodDownloadManagerRemediationTest {
             ),
             introUrls,
         )
-    }
-}
-
-private class ThreadSafeVodDownloadDao : VodDownloadDao by SharedFakeVodDownloadDao()
-
-private class InMemoryVodMetadataCacheDao : VodMetadataCacheDao {
-    private val map = LinkedHashMap<String, VodMetadataCacheEntity>()
-
-    override suspend fun getByKey(cacheKey: String): VodMetadataCacheEntity? = map[cacheKey]
-
-    override suspend fun upsert(entity: VodMetadataCacheEntity) {
-        map[entity.cacheKey] = entity
-    }
-
-    override suspend fun pruneOlderThan(cutoffSec: Long) {
-        map.entries.removeAll { it.value.fetchedAtEpochSec < cutoffSec }
     }
 }

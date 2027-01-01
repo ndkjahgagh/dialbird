@@ -159,7 +159,7 @@ struct SportsHubView: View {
 
     @ViewBuilder
     private func gameHubContent(_ st: MainUiState) -> some View {
-        let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
+        let tz = DialbirdTimeFormatter.resolvedTimeZone(for: st)
         let games = filteredGames(st)
         ScrollView {
             if games.isEmpty {
@@ -313,7 +313,7 @@ struct SportsHubView: View {
 
     @ViewBuilder
     private func myTeamsContent(_ st: MainUiState) -> some View {
-        let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
+        let tz = DialbirdTimeFormatter.resolvedTimeZone(for: st)
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if !st.myTeams.isEmpty {

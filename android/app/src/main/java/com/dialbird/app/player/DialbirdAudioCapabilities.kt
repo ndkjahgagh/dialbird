@@ -440,8 +440,6 @@ object DialbirdAudioCapabilities {
         var maxChannels = safeChannels
         var trueHdForced = false
         if (config.forceTrueHdPassthrough &&
-            !bitstreamForceFailed &&
-            !bluetoothAudioActive &&
             PlexAudioPassthroughCodec.TRUEHD in config.plexAudioPassthroughCodecs
         ) {
             effective.add(C.ENCODING_DOLBY_TRUEHD)
@@ -530,27 +528,48 @@ object DialbirdAudioCapabilities {
             ffmpegFormatSupport != null &&
             RendererCapabilities.getFormatSupport(ffmpegFormatSupport) == C.FORMAT_HANDLED
 
+    private fun isAudioTrackPlaybackError(error: Throwable): Boolean =
+        error is PlaybackException &&
+            (error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+                error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED)
+
+    private fun inspectAudioSinkFailure(error: Throwable?): Pair<Boolean, Format?> {
+        if (error == null) return false to null
+        var isSinkFailure = isAudioTrackPlaybackError(error)
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 12) {
+            val sinkFormat = when (cur) {
+                is AudioSink.InitializationException -> {
+                    isSinkFailure = true
+                    cur.format
+                }
+                is AudioSink.WriteException -> {
+                    isSinkFailure = true
+                    cur.format
+                }
+                else -> null
+            }
+            if (sinkFormat != null) {
+                return true to sinkFormat
+            }
+            cur = cur.cause
+            depth++
+        }
+        return isSinkFailure to null
+    }
+
     /**
      * `M143`: Returns `true` only when [error] is an AudioSink failure on an *encoded/compressed*
      * output stream (not a benign PCM AudioTrack write/init error), by inspecting the sink's
      * exception `format` (or falling back to the tracked `AudioTrack.audioFormat` encoding).
      */
     fun isEncodedAudioSinkFailure(error: Throwable?, trackedAudioEncoding: Int? = null): Boolean {
-        if (!isAudioSinkFailure(error)) return false
-        var cur: Throwable? = error
-        var depth = 0
-        while (cur != null && depth < 12) {
-            val sinkFormat = when (cur) {
-                is AudioSink.InitializationException -> cur.format
-                is AudioSink.WriteException -> cur.format
-                else -> null
-            }
-            if (sinkFormat != null) {
-                val mime = sinkFormat.sampleMimeType
-                return !mime.isNullOrBlank() && !mime.equals(MimeTypes.AUDIO_RAW, ignoreCase = true)
-            }
-            cur = cur.cause
-            depth++
+        val (isSinkFailure, sinkFormat) = inspectAudioSinkFailure(error)
+        if (!isSinkFailure) return false
+        if (sinkFormat != null) {
+            val mime = sinkFormat.sampleMimeType
+            return !mime.isNullOrBlank() && !mime.equals(MimeTypes.AUDIO_RAW, ignoreCase = true)
         }
         return trackedAudioEncoding != null && !isLinearPcmPlatformEncoding(trackedAudioEncoding)
     }
@@ -562,22 +581,8 @@ object DialbirdAudioCapabilities {
      */
     fun isAudioSinkFailure(error: Throwable?): Boolean {
         if (error == null) return false
-        if (error is PlaybackException &&
-            (error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
-                error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED)
-        ) {
-            return true
-        }
-        var cur: Throwable? = error
-        var depth = 0
-        while (cur != null && depth < 12) {
-            if (cur is AudioSink.InitializationException || cur is AudioSink.WriteException) {
-                return true
-            }
-            cur = cur.cause
-            depth++
-        }
-        return false
+        if (isAudioTrackPlaybackError(error)) return true
+        return inspectAudioSinkFailure(error).first
     }
 
     /** True when bitstream passthrough (or forced TrueHD passthrough) may be attempted for [config]. */

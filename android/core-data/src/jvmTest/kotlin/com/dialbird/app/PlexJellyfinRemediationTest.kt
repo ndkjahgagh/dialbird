@@ -40,7 +40,6 @@ import com.dialbird.app.plex.readBoundedSseLine
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import java.io.File
 import java.io.IOException
-import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.nio.file.Files
@@ -60,7 +59,6 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -91,16 +89,6 @@ class PlexJellyfinRemediationTest {
         val dir = Files.createTempDirectory(prefix).toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(dir, "test.db"))
         return db to dir
-    }
-
-    private fun fakePublicDns(
-        lanHosts: Set<String> = emptySet(),
-    ): Dns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> = when {
-            hostname in lanHosts || hostname.startsWith("192-168-0-50.") ->
-                listOf(InetAddress.getByName("192.168.0.50"))
-            else -> listOf(InetAddress.getByName("203.0.113.42"))
-        }
     }
 
     private fun jsonResponse(req: okhttp3.Request, code: Int, body: String): Response =
@@ -1143,7 +1131,17 @@ class PlexJellyfinRemediationTest {
             assertEquals(0, afterOffline.single().retryCount)
 
             // H07: Strictly newer revision via upsertIfNewer resets retryCount to 0.
-            dao.recordAttemptFailureIfRevisionMatches("default", "u1", "srv-1", "500-item", 3_000L, "err")
+            dao.markRetryableFailureIfRevisionMatches(
+                profileId = "default",
+                plexUserUuid = "u1",
+                serverMachineId = "srv-1",
+                ratingKey = "500-item",
+                expectedUpdatedAtEpochMs = 3_000L,
+                expectedQueueRevision = afterOffline.single().queueRevision,
+                failedOperation = PlexOfflineProgressOutboxEntity.OP_REPORT_PROGRESS,
+                lastHttpStatus = 500,
+                lastError = "err",
+            )
             assertEquals(1, dao.getPending().filter { it.serverMachineId == "srv-1" }.single().retryCount)
             dao.upsertIfNewer(
                 PlexOfflineProgressOutboxEntity(

@@ -1,17 +1,11 @@
 package com.dialbird.app.ui.onboarding
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runDesktopComposeUiTest
 import com.dialbird.app.OnboardingStepKind
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.resolveOnboardingSteps
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
-import com.dialbird.app.ui.PlatformUiBridge
-import com.dialbird.app.ui.ProvidePlatformBackHost
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.withTestDialbirdStore
 import com.dialbird.shared.ui.generated.resources.*
 import java.util.Locale
@@ -20,6 +14,7 @@ import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getString
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class)
 class OnboardingOverlayFocusTest {
@@ -60,15 +55,8 @@ class OnboardingOverlayFocusTest {
                 sources = emptyList(),
             )
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(locale = Locale.getDefault()) {
-                        ProvidePlatformBackHost {
-                            OnboardingScreen(state = state, viewModel = store)
-                        }
-                    }
+                DialbirdUiTestHost(isTv = true, locale = Locale.getDefault()) {
+                    OnboardingScreen(state = state, viewModel = store)
                 }
             }
             val default = onNodeWithText(label(initial))

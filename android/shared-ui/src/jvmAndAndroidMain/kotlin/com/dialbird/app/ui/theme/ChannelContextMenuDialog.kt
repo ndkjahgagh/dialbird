@@ -57,8 +57,8 @@ import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdChevronGlyph
+import com.dialbird.app.ui.SnapshotKey
 import com.dialbird.shared.ui.generated.resources.*
-import com.dialbird.app.ui.guide.SnapshotKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -91,11 +91,11 @@ fun ChannelContextMenuDialog(
     backupCandidates: List<ChannelEntity> = emptyList(),
     backupSources: List<PlaylistSourceEntity> = emptyList(),
     backupPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
-    lookupBackup: ((String) -> ChannelEntity?)? = null,
+    lookupBackup: (String) -> ChannelEntity?,
     grouping: ChannelGrouping = ChannelGrouping.EMPTY,
     onEditGrouping: ((ChannelGrouping.Edit) -> Unit)? = null,
-    onSetBackupChannelId: ((String?) -> Unit)? = null,
     onSetBackupSlot: ((Int, String?) -> Unit)? = null,
+    onClearAllBackups: (() -> Unit)? = null,
     onCastChannel: (() -> Unit)? = null,
     onOpenExternal: (() -> Unit)?,
     onDismiss: () -> Unit,
@@ -381,14 +381,14 @@ fun ChannelContextMenuDialog(
             )
 
             if (showAdvancedOverrides) {
-                if (onSetBackupChannelId != null) {
+                if (onSetBackupSlot != null) {
                     val providerLabel = stringResource(Res.string.provider_health_fallback)
                     val providers = remember(backupSources, providerLabel) {
                         backupProviderNames(backupSources, providerLabel)
                     }
                     if (onEditGrouping != null) {
                         ChannelGroupingControls(
-                            channel, grouping, backupCandidates, backupSources, providers, isRtl, onEditGrouping,
+                            channel, grouping, backupCandidates, backupSources, providers, lookupBackup, isRtl, onEditGrouping,
                         )
                     }
                     val activeBackupId = orderedBackups.firstOrNull().orEmpty()
@@ -397,13 +397,9 @@ fun ChannelContextMenuDialog(
                         orderedBackups, SnapshotKey(backupCandidates), SnapshotKey(backupPrefs), lookupBackup,
                     ) {
                         value = withContext(Dispatchers.Default) {
-                            resolveBackupRows(orderedBackups, backupPrefs) { id ->
-                                if (lookupBackup != null) lookupBackup(id)
-                                else backupCandidates.firstOrNull { it.channelId == id }
-                            }
+                            resolveBackupRows(orderedBackups, backupPrefs, lookupBackup)
                         }
                     }
-                    val activeBackupCh = backupRows[activeBackupId]
                     val rankedBackups by produceState(
                         initialValue = emptyList<ChannelEntity>(),
                         showBackupPicker,
@@ -435,17 +431,7 @@ fun ChannelContextMenuDialog(
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = when {
-                                onSetBackupSlot != null -> stringResource(Res.string.guide_ctx_backup_order)
-                                activeBackupCh != null -> stringResource(
-                                    Res.string.guide_ctx_backup_active,
-                                    backupChannelLabel(activeBackupCh, providers, isRtl),
-                                )
-                                activeBackupId.isNotEmpty() -> stringResource(
-                                    Res.string.guide_ctx_backup_active, stringResource(Res.string.err_channel_unavailable),
-                                )
-                                else -> stringResource(Res.string.guide_ctx_backup_auto)
-                            },
+                            text = stringResource(Res.string.guide_ctx_backup_order),
                             color = DialbirdTextMuted,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -456,53 +442,46 @@ fun ChannelContextMenuDialog(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            if (onSetBackupSlot != null) {
-                                repeat(ChannelPrefEntity.MAX_BACKUP_SLOTS) { slot ->
-                                    val id = orderedBackups.getOrNull(slot)
-                                    val slotLabel = stringResource(Res.string.guide_ctx_backup_slot, slot + 1)
-                                    val title = when {
-                                        id == null -> stringResource(Res.string.common_add)
-                                        else -> backupRows[id]?.let { backupChannelLabel(it, providers, isRtl) }
-                                            ?: stringResource(Res.string.err_channel_unavailable)
-                                    }
-                                    FlowRow(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            repeat(ChannelPrefEntity.MAX_BACKUP_SLOTS) { slot ->
+                                val id = orderedBackups.getOrNull(slot)
+                                val slotLabel = stringResource(Res.string.guide_ctx_backup_slot, slot + 1)
+                                val title = when {
+                                    id == null -> stringResource(Res.string.common_add)
+                                    else -> backupRows[id]?.let { backupChannelLabel(it, providers, isRtl) }
+                                        ?: stringResource(Res.string.err_channel_unavailable)
+                                }
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    DialbirdActionPill(
+                                        label = "$slotLabel · $title",
+                                        selected = showBackupPicker && editingBackup == slot,
+                                        enabled = slot <= orderedBackups.size && backupCandidates.size > 1,
                                     ) {
-                                        DialbirdActionPill(
-                                            label = "$slotLabel · $title",
-                                            selected = showBackupPicker && editingBackup == slot,
-                                            enabled = slot <= orderedBackups.size && backupCandidates.size > 1,
-                                        ) {
-                                            showBackupPicker = editingBackup != slot || !showBackupPicker
-                                            editingBackup = slot
-                                            backupSearchQuery = ""
-                                        }
-                                        if (id != null) {
-                                            if (slot > 0) {
-                                                DialbirdActionPill(label = stringResource(Res.string.a11y_move_up, slotLabel)) {
-                                                    showBackupPicker = false
-                                                    onSetBackupSlot(slot - 1, id)
-                                                }
-                                            }
-                                            val clear = stringResource(Res.string.common_clear)
-                                            DialbirdActionPill(label = clear, contentDescription = "$clear, $slotLabel") {
+                                        showBackupPicker = editingBackup != slot || !showBackupPicker
+                                        editingBackup = slot
+                                        backupSearchQuery = ""
+                                    }
+                                    if (id != null) {
+                                        if (slot > 0) {
+                                            DialbirdActionPill(label = stringResource(Res.string.a11y_move_up, slotLabel)) {
                                                 showBackupPicker = false
-                                                onSetBackupSlot(slot, null)
+                                                onSetBackupSlot(slot - 1, id)
                                             }
+                                        }
+                                        val clear = stringResource(Res.string.common_clear)
+                                        DialbirdActionPill(label = clear, contentDescription = "$clear, $slotLabel") {
+                                            showBackupPicker = false
+                                            onSetBackupSlot(slot, null)
                                         }
                                     }
                                 }
-                            } else DialbirdActionPill(
-                                label = stringResource(if (showBackupPicker) Res.string.common_hide else Res.string.guide_ctx_backup_choose),
-                                selected = showBackupPicker,
-                                accentTint = DialbirdGold,
-                                enabled = backupCandidates.size > 1,
-                            ) { showBackupPicker = !showBackupPicker }
-                            if (activeBackupId.isNotEmpty()) {
+                            }
+                            if (activeBackupId.isNotEmpty() && onClearAllBackups != null) {
                                 DialbirdActionPill(stringResource(Res.string.common_reset_default)) {
                                     showBackupPicker = false
-                                    onSetBackupChannelId(null)
+                                    onClearAllBackups()
                                 }
                             }
                         }
@@ -528,8 +507,7 @@ fun ChannelContextMenuDialog(
                                         accentTint = DialbirdGold,
                                         selectable = true,
                                     ) {
-                                        if (onSetBackupSlot != null) onSetBackupSlot(editingBackup, cand.channelId)
-                                        else onSetBackupChannelId(cand.channelId)
+                                        onSetBackupSlot(editingBackup, cand.channelId)
                                         showBackupPicker = false
                                     }
                                 }
@@ -614,140 +592,116 @@ fun ChannelContextMenuDialog(
                     }
                 }
 
-                if (onSetCustomEpgTvgId != null) {
+                if (onSetCustomEpgTvgId != null && onSearchEpgChannels != null) {
                     val activeCustomTvg = pref?.customEpgTvgId?.trim().orEmpty()
                     val effectiveTvgId = activeCustomTvg.ifEmpty { channel.tvgId.trim() }
                     val noneLower = stringResource(Res.string.common_none_lower)
                     val wrappedEffectiveTvg = if (effectiveTvgId.isBlank()) noneLower else LocaleFormatters.bidiWrap(effectiveTvgId, isRtl)
-                    val wrappedDefaultTvg = if (channel.tvgId.isBlank()) noneLower else LocaleFormatters.bidiWrap(channel.tvgId, isRtl)
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            if (onSearchEpgChannels != null) {
-                                stringResource(Res.string.guide_ctx_epg_picker_active, wrappedEffectiveTvg)
-                            } else {
-                                stringResource(Res.string.guide_ctx_manual_tvgid_default, wrappedDefaultTvg)
-                            },
+                            stringResource(Res.string.guide_ctx_epg_picker_active, wrappedEffectiveTvg),
                             color = DialbirdTextMuted,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (onSearchEpgChannels != null) {
-                            if (onSuggestEpgChannel != null && activeCustomTvg.isBlank() &&
-                                (channel.tvgIdLower.isBlank() || channel.tvgIdLower.startsWith("dialbird-name:"))
-                            ) {
-                                var suggestion by remember(channel.channelId, channel.title) { mutableStateOf<String?>(null) }
-                                val suggest by rememberUpdatedState(onSuggestEpgChannel)
-                                LaunchedEffect(channel.channelId, channel.title) {
-                                    suggestion = suggest()
-                                }
-                                suggestion?.takeIf { epgSearchQuery.isBlank() && customTvgDraft.isBlank() }?.let { id ->
-                                    DialbirdActionPill(
-                                        stringResource(Res.string.guide_ctx_apply_suggested_epg, LocaleFormatters.bidiWrap(id, isRtl)),
-                                    ) {
-                                        customTvgDraft = id
-                                        onSetCustomEpgTvgId(id)
-                                    }
-                                }
+                        if (onSuggestEpgChannel != null && activeCustomTvg.isBlank() &&
+                            (channel.tvgIdLower.isBlank() || channel.tvgIdLower.startsWith("dialbird-name:"))
+                        ) {
+                            var suggestion by remember(channel.channelId, channel.title) { mutableStateOf<String?>(null) }
+                            val suggest by rememberUpdatedState(onSuggestEpgChannel)
+                            LaunchedEffect(channel.channelId, channel.title) {
+                                suggestion = suggest()
                             }
-                            ClubhouseTextField(
-                                value = epgSearchQuery,
-                                onValueChange = { epgSearchQuery = it },
-                                label = { Text(stringResource(Res.string.guide_ctx_search_epg_channels)) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            val quickSeed = remember(channel.channelId, channel.callSign, channel.network, channel.title) {
-                                channel.callSign.ifBlank {
-                                    channel.network.ifBlank {
-                                        com.dialbird.app.ui.takeGraphemes(channel.title.trim(), 18)
-                                    }
-                                }.trim()
-                            }
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                if (epgSearchQuery.isBlank() && quickSeed.isNotBlank()) {
-                                    DialbirdActionPill(stringResource(Res.string.guide_ctx_find_seed, quickSeed)) {
-                                        epgSearchQuery = quickSeed
-                                    }
-                                }
-                                if (epgSearchQuery.isNotBlank()) {
-                                    DialbirdActionPill(stringResource(Res.string.guide_ctx_clear_search)) {
-                                        epgSearchQuery = ""
-                                    }
-                                }
-                                if (activeCustomTvg.isNotEmpty() || customTvgDraft.isNotBlank()) {
-                                    DialbirdActionPill(stringResource(Res.string.common_reset_default)) {
-                                        customTvgDraft = ""
-                                        onSetCustomEpgTvgId("")
-                                    }
-                                }
+                            suggestion?.takeIf { epgSearchQuery.isBlank() && customTvgDraft.isBlank() }?.let { id ->
                                 DialbirdActionPill(
-                                    label = stringResource(if (showManualTvgInput) Res.string.guide_ctx_hide_manual_tvgid else Res.string.guide_ctx_manual_tvgid),
-                                    selected = showManualTvgInput,
+                                    stringResource(Res.string.guide_ctx_apply_suggested_epg, LocaleFormatters.bidiWrap(id, isRtl)),
                                 ) {
-                                    showManualTvgInput = !showManualTvgInput
+                                    customTvgDraft = id
+                                    onSetCustomEpgTvgId(id)
                                 }
                             }
-                            when {
-                                isSearchingEpg && epgOptions.isEmpty() -> {
-                                    Text(stringResource(Res.string.guide_ctx_searching_epg), color = DialbirdTextMuted, fontSize = 12.sp)
+                        }
+                        ClubhouseTextField(
+                            value = epgSearchQuery,
+                            onValueChange = { epgSearchQuery = it },
+                            label = { Text(stringResource(Res.string.guide_ctx_search_epg_channels)) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        val quickSeed = remember(channel.channelId, channel.callSign, channel.network, channel.title) {
+                            channel.callSign.ifBlank {
+                                channel.network.ifBlank {
+                                    com.dialbird.app.ui.takeGraphemes(channel.title.trim(), 18)
                                 }
-                                epgOptions.isEmpty() -> {
-                                    Text(
-                                        stringResource(Res.string.guide_ctx_no_epg_matches),
-                                        color = DialbirdTextMuted,
-                                        fontSize = 12.sp,
-                                    )
-                                }
-                                else -> {
-                                    val displayed = epgOptions.take(12)
-                                    Column(
-                                        modifier = Modifier.selectableGroup(),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        displayed.forEach { option ->
-                                            EpgChannelOptionRow(
-                                                option = option,
-                                                selected = option.tvgId.equals(effectiveTvgId, ignoreCase = true),
-                                                onClick = {
-                                                    customTvgDraft = option.tvgId
-                                                    onSetCustomEpgTvgId(option.tvgId)
-                                                },
-                                            )
-                                        }
-                                        if (epgOptions.size > displayed.size) {
-                                            Text(
-                                                stringResource(Res.string.guide_ctx_showing_epg_matches, displayed.size, epgOptions.size),
-                                                color = DialbirdTextSubtle,
-                                                fontSize = 11.sp,
-                                            )
-                                        }
-                                    }
+                            }.trim()
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (epgSearchQuery.isBlank() && quickSeed.isNotBlank()) {
+                                DialbirdActionPill(stringResource(Res.string.guide_ctx_find_seed, quickSeed)) {
+                                    epgSearchQuery = quickSeed
                                 }
                             }
-                            if (showManualTvgInput) {
-                                ClubhouseTextField(
-                                    value = customTvgDraft,
-                                    onValueChange = { customTvgDraft = it },
-                                    label = { Text(stringResource(Res.string.guide_ctx_custom_tvgid_label)) },
-                                    singleLine = true,
-                                    forceLtr = true,
-                                    modifier = Modifier.fillMaxWidth(),
+                            if (epgSearchQuery.isNotBlank()) {
+                                DialbirdActionPill(stringResource(Res.string.guide_ctx_clear_search)) {
+                                    epgSearchQuery = ""
+                                }
+                            }
+                            if (activeCustomTvg.isNotEmpty() || customTvgDraft.isNotBlank()) {
+                                DialbirdActionPill(stringResource(Res.string.common_reset_default)) {
+                                    customTvgDraft = ""
+                                    onSetCustomEpgTvgId("")
+                                }
+                            }
+                            DialbirdActionPill(
+                                label = stringResource(if (showManualTvgInput) Res.string.guide_ctx_hide_manual_tvgid else Res.string.guide_ctx_manual_tvgid),
+                                selected = showManualTvgInput,
+                            ) {
+                                showManualTvgInput = !showManualTvgInput
+                            }
+                        }
+                        when {
+                            isSearchingEpg && epgOptions.isEmpty() -> {
+                                Text(stringResource(Res.string.guide_ctx_searching_epg), color = DialbirdTextMuted, fontSize = 12.sp)
+                            }
+                            epgOptions.isEmpty() -> {
+                                Text(
+                                    stringResource(Res.string.guide_ctx_no_epg_matches),
+                                    color = DialbirdTextMuted,
+                                    fontSize = 12.sp,
                                 )
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            }
+                            else -> {
+                                val displayed = epgOptions.take(12)
+                                Column(
+                                    modifier = Modifier.selectableGroup(),
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    DialbirdActionPill(stringResource(Res.string.guide_ctx_apply_epg_id), selected = true, accentTint = DialbirdGold) {
-                                        onSetCustomEpgTvgId(customTvgDraft.trim())
+                                    displayed.forEach { option ->
+                                        EpgChannelOptionRow(
+                                            option = option,
+                                            selected = option.tvgId.equals(effectiveTvgId, ignoreCase = true),
+                                            onClick = {
+                                                customTvgDraft = option.tvgId
+                                                onSetCustomEpgTvgId(option.tvgId)
+                                            },
+                                        )
+                                    }
+                                    if (epgOptions.size > displayed.size) {
+                                        Text(
+                                            stringResource(Res.string.guide_ctx_showing_epg_matches, displayed.size, epgOptions.size),
+                                            color = DialbirdTextSubtle,
+                                            fontSize = 11.sp,
+                                        )
                                     }
                                 }
                             }
-                        } else {
+                        }
+                        if (showManualTvgInput) {
                             ClubhouseTextField(
                                 value = customTvgDraft,
                                 onValueChange = { customTvgDraft = it },
@@ -762,12 +716,6 @@ fun ChannelContextMenuDialog(
                             ) {
                                 DialbirdActionPill(stringResource(Res.string.guide_ctx_apply_epg_id), selected = true, accentTint = DialbirdGold) {
                                     onSetCustomEpgTvgId(customTvgDraft.trim())
-                                }
-                                if (customTvgDraft.isNotBlank() || !pref?.customEpgTvgId.isNullOrBlank()) {
-                                    DialbirdActionPill(stringResource(Res.string.common_reset_default)) {
-                                        customTvgDraft = ""
-                                        onSetCustomEpgTvgId("")
-                                    }
                                 }
                             }
                         }

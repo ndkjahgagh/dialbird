@@ -14,6 +14,7 @@ import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDetailCodes
+import com.dialbird.app.recording.RecordingOverlapConflict
 import com.dialbird.app.recording.RecordingRemoveResult
 import com.dialbird.app.recording.ScheduledWindowTrim
 import com.dialbird.app.recording.SmbDeleteResult
@@ -21,6 +22,7 @@ import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSharedDvrIndex
 import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.recording.SmbTestResult
+import com.dialbird.app.recording.computeClampedTrimWindow
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.DvrScheduleErrorReason
 import com.dialbird.app.vm.core.DvrScheduleRejectedException
@@ -213,7 +215,7 @@ class WindowsRecordingScheduler(
                         for (trim in trims) {
                             val cur = dao.find(trim.recordingId) ?: continue
                             if (cur.status != Recording.SCHEDULED) continue
-                            val clamped = DvrSchedulePlanner.computeClampedTrimWindow(
+                            val clamped = computeClampedTrimWindow(
                                 target = cur,
                                 trimStart = trim.trimStart,
                                 trimEnd = trim.trimEnd,
@@ -227,10 +229,7 @@ class WindowsRecordingScheduler(
                                     tasksToDelete.add(cur.id)
                                     deletedTrimRows.add(cur)
                                 }
-                            } else if (clamped.startMs != cur.startMs || clamped.endMs != cur.endMs ||
-                                clamped.prePaddingMinutes != cur.prePaddingMinutes ||
-                                clamped.postPaddingMinutes != cur.postPaddingMinutes
-                            ) {
+                            } else if (clamped.hasChangeFrom(cur)) {
                                 if (dao.updateScheduledWindow(
                                         cur.id,
                                         clamped.startMs,
@@ -267,17 +266,17 @@ class WindowsRecordingScheduler(
                                 quota = quota,
                             )
                         ) {
-                            DvrSchedulePlanner.OverlapConflictKind.CHANNEL_OVERLAP ->
+                            RecordingOverlapConflict.CHANNEL_OVERLAP ->
                                 throw DvrScheduleRejectedException(
                                     DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN,
                                     "Another recording is already scheduled on this channel at that time.",
                                 )
-                            DvrSchedulePlanner.OverlapConflictKind.PROVIDER_QUOTA_EXCEEDED ->
+                            RecordingOverlapConflict.PROVIDER_QUOTA_EXCEEDED ->
                                 throw DvrScheduleRejectedException(
                                     DvrScheduleErrorReason.CONNECTION_OVERLAP,
                                     "This recording overlaps another recording using all available connections for this provider.",
                                 )
-                            DvrSchedulePlanner.OverlapConflictKind.DEVICE_LIMIT_EXCEEDED ->
+                            RecordingOverlapConflict.DEVICE_LIMIT_EXCEEDED ->
                                 throw DvrScheduleRejectedException(
                                     DvrScheduleErrorReason.DEVICE_LIMIT,
                                     "At most ${ProviderQuota.DEVICE_LIMIT} concurrent recordings are supported.",
@@ -843,11 +842,5 @@ class WindowsRecordingScheduler(
         ) {
             if (!condition) throw DvrScheduleRejectedException(reason, message(), limit)
         }
-
-        internal fun peakConcurrentInWindow(
-            intervals: List<Pair<Long, Long>>,
-            windowStartMs: Long,
-            windowEndMs: Long,
-        ): Int = DvrSchedulePlanner.peakConcurrentInWindow(intervals, windowStartMs, windowEndMs)
     }
 }

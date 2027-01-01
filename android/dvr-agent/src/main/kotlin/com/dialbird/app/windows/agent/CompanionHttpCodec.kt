@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.agent
 
+import com.dialbird.app.data.smb.SmbLoopbackHttpProxy
 import com.dialbird.app.vm.core.DvrScheduleErrorReason
 import kotlinx.serialization.json.Json
 import java.io.BufferedInputStream
@@ -267,38 +268,10 @@ internal object CompanionHttpCodec {
     }
 
     fun parseByteRange(rangeHeader: String?, totalLen: Long): Triple<Long, Long, Boolean>? {
-        if (rangeHeader.isNullOrBlank()) {
+        if (rangeHeader.isNullOrBlank() || !rangeHeader.startsWith("bytes=", ignoreCase = true)) {
             return Triple(0L, (totalLen - 1L).coerceAtLeast(0L), false)
         }
-        if (!rangeHeader.startsWith("bytes=", ignoreCase = true)) {
-            return Triple(0L, (totalLen - 1L).coerceAtLeast(0L), false)
-        }
-        if (totalLen <= 0L) return null
-        val spec = rangeHeader.substringAfter('=').substringBefore(',').trim()
-        if ('-' !in spec) return null
-        val startStr = spec.substringBefore('-').trim()
-        val endStr = spec.substringAfter('-', "").trim()
-        if (startStr.isEmpty() && endStr.isEmpty()) return null
-
-        val start: Long
-        val end: Long
-        if (startStr.isEmpty()) {
-            val suffix = endStr.toLongOrNull() ?: return null
-            if (suffix <= 0L) return null
-            start = (totalLen - suffix).coerceAtLeast(0L)
-            end = totalLen - 1L
-        } else {
-            val parsedStart = startStr.toLongOrNull() ?: return null
-            if (parsedStart < 0L || parsedStart >= totalLen) return null
-            start = parsedStart
-            if (endStr.isEmpty()) {
-                end = totalLen - 1L
-            } else {
-                val parsedEnd = endStr.toLongOrNull() ?: return null
-                if (parsedEnd < start) return null
-                end = parsedEnd.coerceAtMost(totalLen - 1L)
-            }
-        }
-        return Triple(start, end, true)
+        val parsed = SmbLoopbackHttpProxy.parseByteRange(rangeHeader, totalLen) ?: return null
+        return Triple(parsed.start, parsed.endInclusive, true)
     }
 }

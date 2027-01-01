@@ -20,7 +20,7 @@ import java.util.logging.Logger
  * Ordered per-slot FIFO command queue backed by an unbounded [Channel] drained by a single
  * sequential worker coroutine, eliminating out-of-order races between back-to-back commands.
  */
-open class SharedMpvSlotCommandDispatcher(
+class SharedMpvSlotCommandDispatcher(
     scope: CoroutineScope,
     private val mutex: Mutex = Mutex(),
     private val isClosed: () -> Boolean = { false },

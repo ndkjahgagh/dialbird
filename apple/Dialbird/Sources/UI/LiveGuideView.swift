@@ -130,12 +130,11 @@ struct LiveGuideView: View {
         let displayed = cachedChannels
         let activeSearchSnap: AppleGuideProgramSearchSnapshot? = {
             guard let snap = programSearchSnapshot,
-                  snap.key.query == searchTaskKey.query,
-                  snap.key.queryRevision == searchTaskKey.queryRevision,
-                  snap.key.profileId == st.activeProfile.id,
-                  snap.key.rules == st.effectiveParentRules,
-                  snap.key.hiddenUnhealthy == searchTaskKey.hiddenUnhealthy,
-                  snap.key.epgRevision == st.epgRevision else {
+                  snap.key.matchesSearchContext(
+                      query: searchTaskKey.query,
+                      queryRevision: searchTaskKey.queryRevision,
+                      state: st
+                  ) else {
                 return nil
             }
             return snap
@@ -344,7 +343,7 @@ struct LiveGuideView: View {
                 }
                 let geometry = activeGridGeometry
                 let nowSec = Int64(Date().timeIntervalSince1970)
-                let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: curSt.useDeviceLocalTimezone, manualId: curSt.manualTimezoneId)
+                let tz = DialbirdTimeFormatter.resolvedTimeZone(for: curSt)
                 let wStart = geometry.windowStart(nowSec: nowSec, offsetSteps: gridOffset(nowSec: nowSec, geometry: geometry, timeZone: tz), timeZone: tz)
                 let wEnd = wStart + geometry.windowDurationSeconds
                 let progList = windowPrograms[pKey.channelId]
@@ -833,7 +832,7 @@ struct LiveGuideView: View {
     @ViewBuilder
     private func channelListContent(_ channels: [ChannelEntity], liveNowMatches: [LiveNowSearchHit], programMatches: [EpgSearchResult], state st: MainUiState, selectedId: String?) -> some View {
         let nowSec = guideNowSec
-        let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
+        let tz = DialbirdTimeFormatter.resolvedTimeZone(for: st)
 
         ScrollView {
             LazyVStack(spacing: 8) {
@@ -1136,7 +1135,7 @@ struct LiveGuideView: View {
                   let channel = cachedChannel(cid) else { return }
             let geometry = activeGridGeometry
             let nowSec = Int64(Date().timeIntervalSince1970)
-            let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: curSt.useDeviceLocalTimezone, manualId: curSt.manualTimezoneId)
+            let tz = DialbirdTimeFormatter.resolvedTimeZone(for: curSt)
             let start = geometry.windowStart(nowSec: nowSec, offsetSteps: gridOffset(nowSec: nowSec, geometry: geometry, timeZone: tz), timeZone: tz)
             let end = start + geometry.windowDurationSeconds
             let fallbackProgs = AppleModelBuilders.shared.programsInWindowForChannel(
@@ -1255,12 +1254,7 @@ struct LiveGuideView: View {
         let st = model.currentState
         let query = (pendingQuery ?? st.directorySearchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let snap = programSearchSnapshot,
-              snap.key.query == query,
-              snap.key.queryRevision == queryRevision,
-              snap.key.profileId == st.activeProfile.id,
-              snap.key.rules == st.effectiveParentRules,
-              snap.key.hiddenUnhealthy == (st.showUnhealthyFeeds ? [] : st.unhealthyChannelIds),
-              snap.key.epgRevision == st.epgRevision else { return }
+              snap.key.matchesSearchContext(query: query, queryRevision: queryRevision, state: st) else { return }
         let wanted = Set(snap.hits.map { $0.channel.channelId })
         let visibleById = Self.resolveVisibleChannelsById(
             wantedIds: wanted,
@@ -1388,7 +1382,7 @@ struct LiveGuideView: View {
 
     @ViewBuilder
     private func followedMatchesStrip(_ st: MainUiState) -> some View {
-        let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
+        let tz = DialbirdTimeFormatter.resolvedTimeZone(for: st)
         DialbirdShelf {
             HStack(spacing: 8) {
                 Label(model.loc("guide_followed_upcoming"), systemImage: "bell.badge.fill")

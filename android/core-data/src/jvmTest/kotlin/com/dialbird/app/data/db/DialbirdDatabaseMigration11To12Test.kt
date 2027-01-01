@@ -242,7 +242,7 @@ class DialbirdDatabaseMigration11To12Test {
     fun daoP103DeleteAllProfilesP147FtsSafetyMultiChunkSortCachePragmaAndCopyOffset() = runBlocking {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
         try {
-            // P1-03: PlaybackProgressDao.deleteByKeyAllProfiles wipes recording progress across all profiles.
+            // P1-03: PlaybackProgressDao.deleteByKeysAllProfiles wipes recording progress across all profiles.
             val key = PlaybackProgressEntity.buildKey("recording", "rec-42")
             val otherKey = PlaybackProgressEntity.buildKey("recording", "rec-99")
             db.playbackProgressDao().upsertAll(
@@ -252,7 +252,7 @@ class DialbirdDatabaseMigration11To12Test {
                     PlaybackProgressEntity(itemKey = otherKey, profileId = "kids", itemType = "recording", itemId = "rec-99", title = "Keep", positionMs = 5_000L, durationMs = 60_000L, updatedAtEpochMs = 1_000L),
                 ),
             )
-            db.playbackProgressDao().deleteByKeyAllProfiles(key)
+            db.playbackProgressDao().deleteByKeysAllProfiles(listOf(key))
             assertNull(db.playbackProgressDao().getByKey(key, "default"))
             assertNull(db.playbackProgressDao().getByKey(key, "kids"))
             assertNotNull(db.playbackProgressDao().getByKey(otherKey, "kids"))

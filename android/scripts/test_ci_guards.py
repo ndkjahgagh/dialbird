@@ -211,13 +211,13 @@ class CiGuardsTest(unittest.TestCase):
             with patch.object(ci_guards, "resolve_android_libmpv_aar", return_value=aar), \
                     patch.object(ZipFile, "open", counted_open):
                 with redirect_stdout(StringIO()):
-                    self.assertEqual(0, ci_guards.cmd_post_build(".", ("arm64-v8a",), False, verify_media=True, root=root))
+                    self.assertEqual(0, ci_guards.cmd_post_build(".", ("arm64-v8a",), verify_media=True, root=root))
                     self.assertEqual(3, len(reads))
-                    self.assertEqual(1, ci_guards.cmd_post_build(".", ("unused-abi",), False, verify_media=True, root=root))
+                    self.assertEqual(1, ci_guards.cmd_post_build(".", ("unused-abi",), verify_media=True, root=root))
                 with ZipFile(aar, "w") as z:
                     z.writestr("jni/arm64-v8a/libexample.so", b"List of enabled features: gpl\n")
                 with self.assertRaisesRegex(ValueError, "mpv-feature:gpl"):
-                    ci_guards.cmd_post_build(".", ("arm64-v8a",), False, verify_media=True, root=root)
+                    ci_guards.cmd_post_build(".", ("arm64-v8a",), verify_media=True, root=root)
 
     def test_resolve_android_libmpv_aar_reads_inventory(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parents[2]
@@ -250,6 +250,24 @@ class CiGuardsTest(unittest.TestCase):
 
             matrix.unlink()
             self.assertIn("Missing required G04", ci_guards.check_release_verification_matrix_links(root, matrix) or "")
+
+    def test_crash_logs_scrubber_skips_secret_logs_and_copies_clean_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            out_dir = root / "android/build/crash-logs"
+            clean = root / "android/hs_err_pid100.log"
+            dirty = root / "android/app/hs_err_pid200.log"
+            clean.parent.mkdir(parents=True, exist_ok=True)
+            dirty.parent.mkdir(parents=True, exist_ok=True)
+            clean.write_text("# A fatal error occurred in JVM\n", encoding="utf-8")
+            dirty.write_text("Authorization: Bearer secretToken123456\n", encoding="utf-8")
+            with redirect_stdout(StringIO()) as out:
+                rc = ci_guards.cmd_crash_logs(out_dir, root=root)
+            self.assertEqual(rc, 0)
+            self.assertIn("Crash logs cleared for upload: 1", out.getvalue())
+            self.assertIn("::warning::Skipping crash log", out.getvalue())
+            self.assertTrue((out_dir / "android__hs_err_pid100.log").is_file())
+            self.assertFalse((out_dir / "android__app__hs_err_pid200.log").exists())
 
 
 if __name__ == "__main__":

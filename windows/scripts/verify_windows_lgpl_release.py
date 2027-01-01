@@ -1,7 +1,6 @@
 """Verify Windows Desktop LGPL libmpv inventory, notices, MSIX payload, and companion source materials."""
 
 import argparse
-import hashlib
 import io
 import json
 from pathlib import Path, PurePosixPath
@@ -13,6 +12,17 @@ from zipfile import BadZipFile, ZipFile
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "android/scripts"))
+from release_common import require, sha256_bytes, sha256_stream as sha256, zip_members  # noqa: E402
+from release_media import (  # noqa: E402
+    ENABLED_FEATURES_RE,
+    FORBIDDEN_NATIVE_MARKERS as FORBIDDEN_GPL_MARKERS,
+    FOREIGN_WINDOWS_OFFER_FILES,
+    LICENSE_FILES,
+    find_forbidden_markers,
+    verify_archive,
+)
+
 DEFAULT_LICENSES_DIR = REPO_ROOT / "android/app-desktop/src/main/resources/licenses"
 INVENTORY_NAME = "WINDOWS-NATIVE-INVENTORY.json"
 NOTICES_NAME = "THIRD-PARTY-NOTICES.txt"
@@ -21,32 +31,9 @@ FORBIDDEN_GPL_LICENSE_NAME = "GPL-3.0.txt"
 DEFAULT_INVENTORY_PATH = DEFAULT_LICENSES_DIR / INVENTORY_NAME
 DEFAULT_NOTICES_PATH = DEFAULT_LICENSES_DIR / NOTICES_NAME
 DEFAULT_DLL_PATH = REPO_ROOT / "windows/.tools/mpv-lgpl/libmpv-2.dll"
-GPL_MARKERS_CONFIG_PATH = REPO_ROOT / "android/scripts/gpl-prohibited-markers.json"
 EXPECTED_RELEASE_CHANNEL_URL = "https://github.com/ndkjahgagh/dialbird/releases"
 
-REQUIRED_BASE_NOTICES = (
-    "Apache-2.0.txt",
-    "LGPL-2.1.txt",
-    "LGPL-3.0.txt",
-    "LGPL-3.0-GPL-reference.txt",
-    "OFL-IBM-Plex-Sans.txt",
-    "THIRD-PARTY-NOTICES.txt",
-)
-
-
-def _load_gpl_markers_config():
-    data = json.loads(GPL_MARKERS_CONFIG_PATH.read_text(encoding="utf-8"))
-    markers = tuple(item.encode("ascii") for item in data["forbidden_gpl_markers"])
-    if not markers:
-        raise ValueError(f"Empty forbidden_gpl_markers in {GPL_MARKERS_CONFIG_PATH}")
-    foreign = frozenset(name.casefold() for name in data.get("foreign_windows_offer_files", ()))
-    return markers, foreign
-
-
-FORBIDDEN_GPL_MARKERS, FOREIGN_WINDOWS_OFFER_FILES = _load_gpl_markers_config()
-
-ENABLED_FEATURES_RE = re.compile(rb"List of enabled features:\s*([^\x00\r\n]+)")
-MPV_CONFIGURATION_RE = re.compile(rb"Configuration:\s*([^\x00\r\n]+)")
+REQUIRED_BASE_NOTICES = tuple(sorted(LICENSE_FILES))
 
 # C02: statically linked LGPL library markers that MUST be accounted for in lgpl_components.
 REQUIRED_LGPL_DLL_MARKERS = (
@@ -164,24 +151,6 @@ FORBIDDEN_RUNTIME_DLL_SUBSTRINGS = (
     "fdk_aac",
     "dvdcss",
 )
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
-def sha256(stream):
-    digest = hashlib.sha256()
-    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-        digest.update(chunk)
-    return digest.hexdigest()
-
-
-def zip_members(archive):
-    members = [item.filename for item in archive.infolist() if not item.is_dir()]
-    require(len(members) == len(set(members)), "ZIP contains duplicate file names")
-    return set(members)
 
 
 def verify_public_https_url(url_text, label):
@@ -348,34 +317,33 @@ def verify_notices_directory(notices_path, inventory):
     verify_notices_text(notices_path.read_text(encoding="utf-8"), inventory, label=str(notices_path))
 
 
-def verify_no_forbidden_gpl_markers(data, label="libmpv-2.dll"):
-    lower = data.lower()
-    for marker in FORBIDDEN_GPL_MARKERS:
-        require(
-            marker.lower() not in lower,
-            f"{label}: forbidden GPL/nonfree marker found: {marker.decode('ascii')}",
-        )
-    for feat_match in ENABLED_FEATURES_RE.finditer(data):
-        tokens = feat_match.group(1).decode("latin1", "ignore").split()
-        require(
-            "gpl" not in tokens,
-            f"{label}: forbidden mpv 'gpl' feature token found in 'List of enabled features:'",
-        )
+def _raise_marker_hit(hit, label):
+    if hit == "mpv-feature:gpl":
+        raise ValueError(f"{label}: forbidden mpv 'gpl' feature token found in 'List of enabled features:'")
+    if hit == "missing:-Dgpl=false":
+        raise ValueError(f"{label}: missing positive LGPL evidence ('Configuration: ... -Dgpl=false')")
+    raise ValueError(f"{label}: forbidden GPL/nonfree marker found: {hit}")
 
 
-def verify_dll_bytes(data, inventory, label="libmpv-2.dll", notices_text=None):
-    verify_no_forbidden_gpl_markers(data, label=label)
+def verify_no_forbidden_gpl_markers(data, label="libmpv-2.dll", filename=""):
+    for hit in find_forbidden_markers(data, filename=filename):
+        _raise_marker_hit(hit, label)
+
+
+def verify_dll_bytes(data, inventory, label="libmpv-2.dll", notices_text=None, *, media_already_verified=False):
+    hits = () if media_already_verified else find_forbidden_markers(data, filename="libmpv-2.dll")
+    for hit in hits:
+        if hit != "missing:-Dgpl=false":
+            _raise_marker_hit(hit, label)
     expected_size = inventory["binary_artifact"]["size_bytes"]
     require(len(data) == expected_size, f"{label}: DLL size mismatch ({len(data)} != {expected_size})")
-    actual_sha = hashlib.sha256(data).hexdigest()
+    actual_sha = sha256_bytes(data)
     expected_sha = inventory["binary_artifact"]["sha256"].lower()
     require(actual_sha == expected_sha, f"{label}: DLL SHA-256 mismatch ({actual_sha} != {expected_sha})")
 
     # L223: require positive LGPL build evidence (-Dgpl=false) in mpv Configuration string.
-    require(
-        any(b"-Dgpl=false" in cfg_match.group(1) for cfg_match in MPV_CONFIGURATION_RE.finditer(data)),
-        f"{label}: missing positive LGPL evidence ('Configuration: ... -Dgpl=false')",
-    )
+    if "missing:-Dgpl=false" in hits:
+        _raise_marker_hit("missing:-Dgpl=false", label)
     # H48: if inventory pins the exact mpv Configuration string, require byte-for-byte match in DLL.
     expected_cfg = inventory["binary_artifact"].get("mpv_configuration")
     if expected_cfg:
@@ -428,95 +396,134 @@ def verify_dll_bytes(data, inventory, label="libmpv-2.dll", notices_text=None):
 
 def verify_dll_file(dll_path, inventory, notices_text=None):
     require(dll_path.is_file(), f"Missing Windows LGPL DLL: {dll_path}")
-    return verify_dll_bytes(dll_path.read_bytes(), inventory, label=str(dll_path), notices_text=notices_text)
-
-
-def verify_msix(msix_path, inventory, require_offer=False, expected_offer=None):
-    require(msix_path.is_file(), f"Missing MSIX package: {msix_path}")
-    with ZipFile(msix_path) as archive:
-        members = zip_members(archive)
-        for member in members:
-            leaf_lower = PurePosixPath(member).name.casefold()
-            require(
-                leaf_lower != FORBIDDEN_GPL_LICENSE_NAME.casefold(),
-                f"{msix_path.name}!/{member}: forbidden {FORBIDDEN_GPL_LICENSE_NAME} packaged in MSIX",
-            )
-            require(
-                leaf_lower not in FOREIGN_WINDOWS_OFFER_FILES,
-                f"{msix_path.name}!/{member}: forbidden foreign-OS source offer/inventory packaged in Windows archive",
-            )
-        prefix = "DialbirdDesktop/" if msix_path.suffix.lower() == ".zip" else ""
-        require(all(member.startswith(prefix) and "\\" not in member and ".." not in member.split("/")
-                    and not member.startswith("/") for member in members), "Unexpected Windows package path")
-        require(len(members) == len({name.casefold() for name in members}), "Duplicate Windows package path")
-        inv_member = f"{prefix}licenses/{INVENTORY_NAME}"
+    actual_sha = verify_dll_bytes(dll_path.read_bytes(), inventory, label=str(dll_path), notices_text=notices_text)
+    for comp_name, expected_digest in inventory.get("companion_dlls", {}).items():
         require(
-            inv_member in members and archive.getinfo(inv_member).file_size > 0,
-            f"{msix_path.name}: missing {inv_member}",
+            isinstance(comp_name, str)
+            and re.fullmatch(r"[a-zA-Z0-9_.+-]+\.dll", comp_name)
+            and comp_name.casefold() != "libmpv-2.dll"
+            and isinstance(expected_digest, str)
+            and HEX_SHA256_ANYCASE.fullmatch(expected_digest),
+            f"Invalid companion_dlls inventory entry: {comp_name!r}",
         )
-        packaged_inventory = json.loads(archive.read(inv_member).decode("utf-8"))
-        require(packaged_inventory == inventory, f"{msix_path.name}: packaged {inv_member} differs from inventory")
-        for name in inventory["notices"]:
-            lic_member = f"{prefix}licenses/{name}"
-            require(
-                lic_member in members and archive.getinfo(lic_member).file_size > 0,
-                f"{msix_path.name}: missing or empty {lic_member}",
-            )
-        notices_member = f"{prefix}licenses/{NOTICES_NAME}"
-        notices_text = archive.read(notices_member).decode("utf-8")
-        verify_notices_text(
-            notices_text,
-            inventory,
-            label=f"{msix_path.name}!/{notices_member}",
+        comp_path = dll_path.parent / comp_name
+        require(comp_path.is_file(), f"Missing companion DLL: {comp_path}")
+        comp_bytes = comp_path.read_bytes()
+        require(
+            sha256_bytes(comp_bytes) == expected_digest.lower(),
+            f"{comp_path}: companion DLL SHA-256 mismatch",
         )
-        dll_member = prefix + inventory["binary_artifact"]["filename"]
-        require(dll_member in members, f"{msix_path.name}: missing {dll_member}")
-        verify_dll_bytes(
-            archive.read(dll_member),
-            inventory,
-            label=f"{msix_path.name}!/{dll_member}",
-            notices_text=notices_text,
-        )
-        companions = {name.casefold(): digest.lower() for name, digest in inventory.get("companion_dlls", {}).items()}
-        allowed_launchers = {"applauncher.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"}
-        for member in sorted(members):
-            normalized = member[len(prefix):]
-            lower_member = normalized.casefold()
-            if lower_member.endswith(".dll"):
-                if member == dll_member:
-                    continue
-                data = archive.read(member)
-                verify_no_forbidden_gpl_markers(data, label=f"{msix_path.name}!/{member}")
-                if lower_member.startswith("runtime/"):
-                    require(
-                        lower_member.startswith("runtime/bin/"),
-                        f"{msix_path.name}!/{member}: unexpected DLL outside runtime/bin/",
-                    )
-                    leaf_name = PurePosixPath(lower_member).name
-                    require(
-                        not any(bad in leaf_name for bad in FORBIDDEN_RUNTIME_DLL_SUBSTRINGS),
-                        f"{msix_path.name}!/{member}: unexpected media/prohibited DLL inside runtime/",
-                    )
-                    continue
-                if lower_member in allowed_launchers:
-                    continue
-                require(lower_member in companions, f"{msix_path.name}!/{member}: unlisted DLL")
-                require(hashlib.sha256(data).hexdigest() == companions.pop(lower_member),
-                        f"{msix_path.name}!/{member}: companion DLL SHA-256 mismatch")
-        require(not companions, f"{msix_path.name}: missing companion DLLs {sorted(companions)}")
+        verify_no_forbidden_gpl_markers(comp_bytes, label=str(comp_path))
+    return actual_sha
 
-        offer_member = f"{prefix}licenses/{OFFER_NAME}"
-        if require_offer:
-            require(
-                offer_member in members and archive.getinfo(offer_member).file_size > 0,
-                f"{msix_path.name}: missing required {offer_member}",
-            )
-        if expected_offer is not None and offer_member in members:
-            actual_offer = archive.read(offer_member).decode("utf-8").replace("\r\n", "\n")
-            require(
-                actual_offer == expected_offer.replace("\r\n", "\n"),
-                f"{msix_path.name}: {offer_member} differs from expected source offer",
-            )
+
+def _verify_msix_archive(archive, msix_path, inventory, require_offer=False, expected_offer=None, *, media_already_verified=False):
+    members = zip_members(archive)
+    for member in members:
+        leaf_lower = PurePosixPath(member).name.casefold()
+        require(
+            leaf_lower != FORBIDDEN_GPL_LICENSE_NAME.casefold(),
+            f"{msix_path.name}!/{member}: forbidden {FORBIDDEN_GPL_LICENSE_NAME} packaged in MSIX",
+        )
+        require(
+            leaf_lower not in FOREIGN_WINDOWS_OFFER_FILES,
+            f"{msix_path.name}!/{member}: forbidden foreign-OS source offer/inventory packaged in Windows archive",
+        )
+    prefix = "DialbirdDesktop/" if msix_path.suffix.lower() == ".zip" else ""
+    require(all(member.startswith(prefix) and "\\" not in member and ".." not in member.split("/")
+                and not member.startswith("/") for member in members), "Unexpected Windows package path")
+    require(len(members) == len({name.casefold() for name in members}), "Duplicate Windows package path")
+    inv_member = f"{prefix}licenses/{INVENTORY_NAME}"
+    require(
+        inv_member in members and archive.getinfo(inv_member).file_size > 0,
+        f"{msix_path.name}: missing {inv_member}",
+    )
+    packaged_inventory = json.loads(archive.read(inv_member).decode("utf-8"))
+    require(packaged_inventory == inventory, f"{msix_path.name}: packaged {inv_member} differs from inventory")
+    for name in inventory["notices"]:
+        lic_member = f"{prefix}licenses/{name}"
+        require(
+            lic_member in members and archive.getinfo(lic_member).file_size > 0,
+            f"{msix_path.name}: missing or empty {lic_member}",
+        )
+    notices_member = f"{prefix}licenses/{NOTICES_NAME}"
+    notices_text = archive.read(notices_member).decode("utf-8")
+    verify_notices_text(
+        notices_text,
+        inventory,
+        label=f"{msix_path.name}!/{notices_member}",
+    )
+    dll_member = prefix + inventory["binary_artifact"]["filename"]
+    require(dll_member in members, f"{msix_path.name}: missing {dll_member}")
+    verify_dll_bytes(
+        archive.read(dll_member),
+        inventory,
+        label=f"{msix_path.name}!/{dll_member}",
+        notices_text=notices_text,
+        media_already_verified=media_already_verified,
+    )
+    companions = {name.casefold(): digest.lower() for name, digest in inventory.get("companion_dlls", {}).items()}
+    allowed_launchers = {"applauncher.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"}
+    for member in sorted(members):
+        normalized = member[len(prefix):]
+        lower_member = normalized.casefold()
+        if lower_member.endswith(".dll"):
+            if member == dll_member:
+                continue
+            if lower_member.startswith("runtime/"):
+                if not media_already_verified:
+                    verify_no_forbidden_gpl_markers(archive.read(member), label=f"{msix_path.name}!/{member}")
+                require(
+                    lower_member.startswith("runtime/bin/"),
+                    f"{msix_path.name}!/{member}: unexpected DLL outside runtime/bin/",
+                )
+                leaf_name = PurePosixPath(lower_member).name
+                require(
+                    not any(bad in leaf_name for bad in FORBIDDEN_RUNTIME_DLL_SUBSTRINGS),
+                    f"{msix_path.name}!/{member}: unexpected media/prohibited DLL inside runtime/",
+                )
+                continue
+            if lower_member in allowed_launchers:
+                if not media_already_verified:
+                    verify_no_forbidden_gpl_markers(archive.read(member), label=f"{msix_path.name}!/{member}")
+                continue
+            data = archive.read(member)
+            if not media_already_verified:
+                verify_no_forbidden_gpl_markers(data, label=f"{msix_path.name}!/{member}")
+            require(lower_member in companions, f"{msix_path.name}!/{member}: unlisted DLL")
+            require(sha256_bytes(data) == companions.pop(lower_member),
+                    f"{msix_path.name}!/{member}: companion DLL SHA-256 mismatch")
+    require(not companions, f"{msix_path.name}: missing companion DLLs {sorted(companions)}")
+
+    offer_member = f"{prefix}licenses/{OFFER_NAME}"
+    if require_offer:
+        require(
+            offer_member in members and archive.getinfo(offer_member).file_size > 0,
+            f"{msix_path.name}: missing required {offer_member}",
+        )
+    if expected_offer is not None and offer_member in members:
+        actual_offer = archive.read(offer_member).decode("utf-8").replace("\r\n", "\n")
+        require(
+            actual_offer == expected_offer.replace("\r\n", "\n"),
+            f"{msix_path.name}: {offer_member} differs from expected source offer",
+        )
+
+
+def verify_msix(msix_path, inventory, require_offer=False, expected_offer=None, *, archive=None, media_already_verified=False):
+    require(msix_path.is_file(), f"Missing MSIX package: {msix_path}")
+    if archive is not None:
+        _verify_msix_archive(
+            archive, msix_path, inventory,
+            require_offer=require_offer, expected_offer=expected_offer,
+            media_already_verified=media_already_verified,
+        )
+        return
+    with ZipFile(msix_path) as opened:
+        _verify_msix_archive(
+            opened, msix_path, inventory,
+            require_offer=require_offer, expected_offer=expected_offer,
+            media_already_verified=media_already_verified,
+        )
 
 
 def verify_local(
@@ -527,6 +534,10 @@ def verify_local(
     msix_path=None,
     default_dll_path=DEFAULT_DLL_PATH,
     require_offer=False,
+    *,
+    skip_dll=False,
+    archive=None,
+    media_already_verified=False,
 ):
     require(inventory_path.is_file(), f"Missing Windows native inventory: {inventory_path}")
     inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
@@ -534,15 +545,21 @@ def verify_local(
     verify_notices_directory(notices_path, inventory)
     notices_text = notices_path.read_text(encoding="utf-8")
 
-    if dll_path is not None:
-        verify_dll_file(dll_path, inventory, notices_text=notices_text)
-    elif default_dll_path is not None and default_dll_path.is_file():
-        verify_dll_file(default_dll_path, inventory, notices_text=notices_text)
-    elif not allow_missing_dll:
-        raise ValueError(f"Missing Windows LGPL DLL: {default_dll_path}")
+    if not skip_dll:
+        if dll_path is not None:
+            verify_dll_file(dll_path, inventory, notices_text=notices_text)
+        elif default_dll_path is not None and default_dll_path.is_file():
+            verify_dll_file(default_dll_path, inventory, notices_text=notices_text)
+        elif not allow_missing_dll:
+            raise ValueError(f"Missing Windows LGPL DLL: {default_dll_path}")
 
     if msix_path is not None:
-        verify_msix(msix_path, inventory, require_offer=require_offer)
+        verify_msix(
+            msix_path, inventory,
+            require_offer=require_offer,
+            archive=archive,
+            media_already_verified=media_already_verified,
+        )
     return inventory
 
 
@@ -789,7 +806,6 @@ def build_parser():
     parser.add_argument("--verify-local", action="store_true", help="Run Windows LGPL inventory/notices/DLL preflight")
     parser.add_argument(
         "--verify-materials",
-        "--materials",
         dest="verify_materials",
         type=Path,
         help="Verify companion Windows LGPL corresponding-source ZIP archive",
@@ -798,13 +814,17 @@ def build_parser():
     parser.add_argument("--notices", type=Path, default=DEFAULT_NOTICES_PATH)
     parser.add_argument("--dll", type=Path, default=None)
     parser.add_argument("--allow-missing-dll", action="store_true")
+    parser.add_argument("--skip-local-dll", action="store_true",
+                        help="Skip re-reading the on-disk DLL when already verified in an earlier step")
     parser.add_argument("--msix", type=Path, default=None)
-    parser.add_argument("--verify-portable-media", action="store_true",
-                        help="Check portable media and locales alongside the Windows package checks")
+    parser.add_argument("--verify-media", action="store_true",
+                        help="Check media, nested JARs, licenses, and locales alongside the Windows package checks")
     parser.add_argument("--expected-sha256", default=None)
     parser.add_argument("--source-url", default=None)
     parser.add_argument("--app-version", default=None)
     parser.add_argument("--write-offer", type=Path, default=None)
+    parser.add_argument("--expected-offer-file", type=Path, default=None,
+                        help="Verify the packaged source offer matches a previously written offer file")
     parser.add_argument("--require-msix-offer", action="store_true")
     return parser
 
@@ -812,8 +832,10 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.verify_portable_media and (not args.verify_local or not args.msix or args.msix.suffix.lower() != ".zip"):
-        parser.error("--verify-portable-media requires --verify-local and --msix <portable.zip>")
+    if args.skip_local_dll and args.dll is not None:
+        parser.error("--skip-local-dll cannot be combined with --dll")
+    if args.verify_media and (not args.verify_local or not args.msix or args.msix.suffix.lower() not in (".zip", ".msix")):
+        parser.error("--verify-media requires --verify-local and --msix <.msix|.zip>")
     if args.package_output:
         try:
             verify_package_paths(args.package_input, args.package_output, args.package_staging)
@@ -825,6 +847,11 @@ def main(argv=None):
         parser.error("Specify --verify-local and/or --verify-materials <zip>")
     if args.require_msix_offer and args.msix is None:
         parser.error("--require-msix-offer requires --msix")
+    if args.expected_offer_file is not None:
+        if args.msix is None:
+            parser.error("--expected-offer-file requires --msix")
+        if args.verify_materials is not None:
+            parser.error("--expected-offer-file cannot be combined with --verify-materials")
     if args.verify_materials is not None:
         if not args.expected_sha256 or not args.source_url:
             parser.error("--verify-materials requires --expected-sha256 and --source-url")
@@ -836,18 +863,8 @@ def main(argv=None):
                 notices_path=args.notices,
                 dll_path=args.dll,
                 allow_missing_dll=args.allow_missing_dll,
-                msix_path=args.msix if args.verify_materials is None else None,
-                require_offer=args.require_msix_offer,
+                skip_dll=args.skip_local_dll,
             )
-            if args.verify_portable_media:
-                # The standalone media command checks the repository inventory too. Require the
-                # staged inventory to match it and let verify_msix check the package just once.
-                require(inventory == verify_local(allow_missing_dll=True),
-                        "Staged inventory differs from the repository inventory")
-                sys.path.insert(0, str(REPO_ROOT / "android/scripts"))
-                from release_media import verify_archive
-                with ZipFile(args.msix) as archive:
-                    verify_archive(archive, args.msix)
             print(
                 f"Windows LGPL preflight passed: {len(inventory['lgpl_components'])} LGPL components, "
                 f"{len(inventory['notices'])} notices verified."
@@ -857,21 +874,46 @@ def main(argv=None):
             inventory = json.loads(args.inventory.read_text(encoding="utf-8"))
             verify_inventory(inventory)
 
+        expected_offer = None
         if args.verify_materials is not None:
-            verify_materials(
+            expected_offer = verify_materials(
                 materials_path=args.verify_materials,
                 inventory=inventory,
                 expected_sha=args.expected_sha256,
                 source_url=args.source_url,
                 app_version=args.app_version,
-                msix_path=args.msix,
-                require_msix_offer=args.require_msix_offer,
                 write_offer_path=args.write_offer,
             )
             print(
                 f"Windows LGPL companion materials verified: {args.verify_materials.name} "
                 f"(SHA-256 {args.expected_sha256.lower()})"
             )
+        elif args.expected_offer_file is not None:
+            require(args.expected_offer_file.is_file(), f"Missing expected offer file: {args.expected_offer_file}")
+            expected_offer = args.expected_offer_file.read_text(encoding="utf-8")
+
+        if args.msix is not None:
+            if args.verify_media:
+                # Require the staged inventory to match the repository inventory and scan the open archive once.
+                require(inventory == verify_local(skip_dll=True),
+                        "Staged inventory differs from the repository inventory")
+                with ZipFile(args.msix) as archive:
+                    verify_msix(
+                        args.msix,
+                        inventory,
+                        require_offer=args.require_msix_offer,
+                        expected_offer=expected_offer,
+                        archive=archive,
+                        media_already_verified=True,
+                    )
+                    verify_archive(archive, args.msix)
+            else:
+                verify_msix(
+                    args.msix,
+                    inventory,
+                    require_offer=args.require_msix_offer,
+                    expected_offer=expected_offer,
+                )
     except (ValueError, KeyError, OSError, BadZipFile, tarfile.TarError, json.JSONDecodeError) as error:
         parser.exit(1, f"Windows LGPL release verification failed: {error}\n")
     return 0

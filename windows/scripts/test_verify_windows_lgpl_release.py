@@ -6,6 +6,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import warnings
 from zipfile import ZipFile
 
@@ -736,23 +737,57 @@ class WindowsLgplReleaseTest(unittest.TestCase):
                 app_version="3.4.0",
             )
 
-    def test_portable_media_requires_windows_package_checks(self):
-        from unittest.mock import patch
+    def test_verify_media_checks_both_portable_zip_and_msix_and_supports_expected_offer_file(self):
         with self.assertRaises(SystemExit):
-            main(["--verify-portable-media", "--verify-local"])
+            main(["--verify-media", "--verify-local"])
         inventory, inventory_path, notices_path, dll_path = self.make_fixture()
-        portable = self.root / "portable.zip"
-        with ZipFile(portable, "w") as output:
-            output.writestr("DialbirdDesktop/libmpv-2.dll", b"fixture")
-        args = ["--verify-local", "--msix", str(portable), "--inventory", str(inventory_path),
-                "--notices", str(notices_path), "--dll", str(dll_path), "--verify-portable-media"]
-        with patch("verify_windows_lgpl_release.verify_msix") as verify_package, \
-                patch("verify_windows_lgpl_release.verify_local", wraps=verify_local) as local:
-            # The synthetic fixture differs from the real pinned repository inventory.
-            local.side_effect = lambda **kw: inventory if list(kw) == ["allow_missing_dll"] else verify_local(**kw)
-            with self.assertRaises(SystemExit):
-                main(args)  # media scan must reject the missing resources
-            verify_package.assert_called_once()
+        for pkg_name, dll_member in (
+            ("portable.zip", "DialbirdDesktop/libmpv-2.dll"),
+            ("DialbirdDesktop.msix", "libmpv-2.dll"),
+        ):
+            with self.subTest(package=pkg_name):
+                pkg = self.root / pkg_name
+                with ZipFile(pkg, "w") as output:
+                    output.writestr(dll_member, b"fixture")
+                args = ["--verify-local", "--msix", str(pkg), "--inventory", str(inventory_path),
+                        "--notices", str(notices_path), "--dll", str(dll_path), "--verify-media"]
+                with patch("verify_windows_lgpl_release.verify_msix") as verify_package, \
+                        patch("verify_windows_lgpl_release.verify_local", wraps=verify_local) as local:
+                    # The synthetic fixture differs from the real pinned repository inventory.
+                    local.side_effect = lambda **kw: inventory if kw == {"skip_dll": True} else verify_local(**kw)
+                    with self.assertRaises(SystemExit):
+                        main(args)  # media scan must reject the missing resources
+                    verify_package.assert_called_once()
+                    self.assertTrue(verify_package.call_args.kwargs.get("media_already_verified"))
+
+        offer_path = notices_path.parent / OFFER_NAME
+        offer_path.write_text("Windows LGPL corresponding source materials\n\nhttps://example.invalid/a.zip\nSHA-256 " + "a" * 64 + "\n", encoding="utf-8")
+        msix_path = self.make_msix(notices_path.parent, dll_path)
+        self.assertEqual(
+            main([
+                "--verify-local",
+                "--skip-local-dll",
+                "--inventory", str(inventory_path),
+                "--notices", str(notices_path),
+                "--msix", str(msix_path),
+                "--expected-offer-file", str(offer_path),
+                "--require-msix-offer",
+            ]),
+            0,
+        )
+        wrong_offer = self.root / "wrong-offer.txt"
+        wrong_offer.write_text("mismatch\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            main([
+                "--verify-local",
+                "--skip-local-dll",
+                "--inventory", str(inventory_path),
+                "--notices", str(notices_path),
+                "--msix", str(msix_path),
+                "--expected-offer-file", str(wrong_offer),
+                "--require-msix-offer",
+            ])
+        self.assertEqual(ctx.exception.code, 1)
 
     def test_restamp_windows_lgpl_sources_updates_version_notices_and_posix_paths(self):
         from restamp_windows_lgpl_sources import restamp_archive
@@ -770,8 +805,6 @@ class WindowsLgplReleaseTest(unittest.TestCase):
         notices_path.write_text(updated_notices, encoding="utf-8", newline="\n")
 
         dst_zip = self.root / "DialbirdDesktop-3.5.7-windows-x86_64-lgpl-sources.zip"
-        import io
-        from unittest.mock import patch
         component = json.loads(DEFAULT_INVENTORY_PATH.read_text(encoding="utf-8"))["lgpl_components"]["openal-soft"]
         inventory["lgpl_components"]["openal-soft"] = component
         inventory["source_components"].append("openal-soft")

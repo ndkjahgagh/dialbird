@@ -76,7 +76,7 @@ class V340CoreModelRemediationTest {
             scte35Pid = 0x0200,
             paddingDescriptorLen = 180,
         )
-        val scteSection = buildScte35OutSection(durationTicks90k = 30L * 90_000L)
+        val scteSection = buildSpliceInsertSection(durationTicks90k = 30L * 90_000L)
 
         // Valid multi-packet PMT with valid CRC32 -> PID 0x0200 registered & break detected
         val scannerValid = Scte35TsScanner(startElapsedMs = 0L)
@@ -180,53 +180,5 @@ class V340CoreModelRemediationTest {
         out[esOffset + 3] = 0xF0.toByte()
         out[esOffset + 4] = 0x00 // ES_info_length = 0
         return appendPsiCrc32(out)
-    }
-
-    private fun buildScte35OutSection(durationTicks90k: Long): ByteArray {
-        val secLen = 32 // splice_insert command, empty descriptor loop and CRC
-        val b = ByteArray(3 + secLen - 4)
-        b[0] = 0xFC.toByte()
-        b[1] = (0x30 or ((secLen ushr 8) and 0x0F)).toByte()
-        b[2] = (secLen and 0xFF).toByte()
-        // protocol_version(0), encrypted(0), pts_adjustment(0) = bytes 3..8 zeroed
-        b[9] = 0x00 // cw_index
-        b[10] = 0xFF.toByte()
-        b[11] = 0xF0.toByte() // tier + splice_command_length=0
-        b[12] = 0x0F // splice_command_length low
-        b[13] = 0x05 // splice_insert
-        // splice_event_id = 1
-        b[17] = 0x01
-        b[18] = 0x00 // splice_event_cancel_indicator=0
-        // flags: out_of_network=1, program_splice=1, duration_flag=1, splice_immediate=1 -> 0xF0
-        b[19] = 0xF0.toByte()
-        // break_duration: auto_return=1 (0x80) + 33-bit ticks
-        b[20] = (0xFE or (((durationTicks90k ushr 32) and 0x01).toInt())).toByte()
-        b[21] = ((durationTicks90k ushr 24) and 0xFF).toByte()
-        b[22] = ((durationTicks90k ushr 16) and 0xFF).toByte()
-        b[23] = ((durationTicks90k ushr 8) and 0xFF).toByte()
-        b[24] = (durationTicks90k and 0xFF).toByte()
-        return appendPsiCrc32(b)
-    }
-
-    private fun feedPsiSection(scanner: Scte35TsScanner, pid: Int, section: ByteArray, elapsedMs: Long) {
-        var pos = 0
-        var cc = 0
-        while (pos < section.size) {
-            val pkt = ByteArray(188) { 0xFF.toByte() }
-            val isFirst = pos == 0
-            pkt[0] = 0x47
-            pkt[1] = ((if (isFirst) 0x40 else 0x00) or ((pid ushr 8) and 0x1F)).toByte()
-            pkt[2] = (pid and 0xFF).toByte()
-            pkt[3] = (0x10 or (cc and 0x0F)).toByte()
-            cc = (cc + 1) and 0x0F
-            var dst = 4
-            if (isFirst) {
-                pkt[dst++] = 0x00 // pointer_field = 0
-            }
-            val copyLen = minOf(188 - dst, section.size - pos)
-            section.copyInto(pkt, destinationOffset = dst, startIndex = pos, endIndex = pos + copyLen)
-            pos += copyLen
-            scanner.feed(pkt, 0, pkt.size, elapsedMs)
-        }
     }
 }

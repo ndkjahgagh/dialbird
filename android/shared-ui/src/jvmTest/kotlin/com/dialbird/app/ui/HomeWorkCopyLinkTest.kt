@@ -1,6 +1,5 @@
 package com.dialbird.app.ui
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.focus.FocusRequester
@@ -16,9 +15,6 @@ import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import com.dialbird.app.data.db.PlaybackProgressEntity
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import java.util.Locale
 import kotlinx.coroutines.runBlocking
@@ -63,19 +59,12 @@ class HomeWorkCopyLinkTest {
                     groups.size == 2 && groups.any { it.workGroupKey == "isolated:${second.itemKey}" }
                 }
                 setContent {
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides simple,
-                        LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                    ) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            ProvidePlatformBackHost {
-                                WatchNowHomeScreen(
-                                    state = store.uiState.collectAsState().value.copy(simpleTvMode = simple),
-                                    viewModel = store,
-                                    entryFocus = remember { FocusRequester() },
-                                )
-                            }
-                        }
+                    DialbirdUiTestHost(isTv = simple) {
+                        WatchNowHomeScreen(
+                            state = store.uiState.collectAsState().value.copy(simpleTvMode = simple),
+                            viewModel = store,
+                            entryFocus = remember { FocusRequester() },
+                        )
                     }
                 }
                 waitForIdle()

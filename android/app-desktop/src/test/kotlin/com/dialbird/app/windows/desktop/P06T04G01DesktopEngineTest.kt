@@ -24,7 +24,6 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -32,7 +31,9 @@ import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Permanent asserting desktop unit tests covering:
@@ -177,6 +178,115 @@ class P06T04G01DesktopEngineTest {
                 assertEquals(seekCountBeforeEnded, recordedCommands.count { it.firstOrNull() == "seek" })
             }
         } finally {
+            engine.shutdown()
+        }
+    }
+
+    @Test
+    fun d18_playbackRestartWhileSeekUndispatchedDoesNotPrematurelySettlePendingSeek() {
+        val liveTimePosSec = AtomicReference<Double?>(45.0)
+        LibMpvNative.apiForTest = object : LibMpvApi by mpv {
+            override fun mpv_command(ctx: Pointer, args: StringArray): Int {
+                recordedCommands.add(args.getStringArray(0L, "UTF-8").toList())
+                return mpv.mpv_command(ctx, args)
+            }
+
+            override fun mpv_get_property(ctx: Pointer, name: String, format: Int, data: Pointer): Int {
+                if (name == "time-pos" && format == LibMpvNative.MPV_FORMAT_DOUBLE) {
+                    val value = liveTimePosSec.get() ?: return -1
+                    data.setDouble(0, value)
+                    return 0
+                }
+                return mpv.mpv_get_property(ctx, name, format, data)
+            }
+        }
+        val engine = LibMpvPlaybackEngine(
+            paths = paths,
+            useCustomGlRender = false,
+            audioEndpointMonitor = null,
+            desktopOsProvider = { DesktopOs.LINUX },
+        )
+        val allowSeek1 = CountDownLatch(1)
+        val allowSeek2 = CountDownLatch(1)
+        try {
+            runBlocking {
+                val seekCompletedEvents = CopyOnWriteArrayList<Pair<Int, Long>>()
+                engine.addListener(
+                    object : PlaybackEngineListener {
+                        override fun onSeekCompleted(slotId: Int, confirmedPositionMs: Long) {
+                            seekCompletedEvents.add(slotId to confirmedPositionMs)
+                        }
+                    },
+                )
+                val clip = localClip(paths.recordingsDir, "d18-seek.ts")
+                val slot = engine.acquireSlot(0)
+                mpv.entryId = 1L
+                slot.open(
+                    ResolvedPlaybackRequest(url = clip.absolutePath, userAgent = "DialbirdTest/1.0", allowPrivateLan = true),
+                    SlotPlaybackConfig(channelId = "movie-d18", isLive = false, playWhenReady = true),
+                )
+                val startMem = Memory(8).apply { setLong(0, 1L) }
+                retainedMemory.add(startMem)
+                mpv.deliver(LibMpvNative.MPV_EVENT_START_FILE, startMem)
+                mpv.deliver(LibMpvNative.MPV_EVENT_FILE_LOADED)
+                deliverDoubleProperty("time-pos", 45.0)
+                assertEquals(45_000L, slot.confirmedPositionMs())
+
+                // Gate seek #1 before markSeekDispatched() runs so dispatchedSeekSeq stays 0L.
+                val seek1Queued = CountDownLatch(1)
+                engine.beforeSeekDispatchHookForTest = { _, _ ->
+                    seek1Queued.countDown()
+                    allowSeek1.await(5, TimeUnit.SECONDS)
+                }
+                slot.seekTo(180_000L)
+                assertTrue("Timed out waiting for seek #1 worker pickup", seek1Queued.await(5, TimeUnit.SECONDS))
+
+                // An unrelated MPV_EVENT_PLAYBACK_RESTART while dispatchedSeekSeq == 0L must NOT settle pending seek #1.
+                mpv.deliver(LibMpvNative.MPV_EVENT_PLAYBACK_RESTART)
+                assertEquals(180_000L, slot.pendingSeekPositionMs())
+                assertEquals(45_000L, slot.confirmedPositionMs())
+                assertTrue("Undispatched seek must not emit onSeekCompleted", seekCompletedEvents.isEmpty())
+
+                // Release seek #1 dispatch, then deliver the real restart at 180s.
+                allowSeek1.countDown()
+                awaitUntil("seek #1 mpv command") {
+                    recordedCommands.any { it.size >= 3 && it[0] == "seek" && it[1] == "180.000" }
+                }
+                liveTimePosSec.set(180.0)
+                mpv.deliver(LibMpvNative.MPV_EVENT_PLAYBACK_RESTART)
+                assertNull(slot.pendingSeekPositionMs())
+                assertEquals(180_000L, slot.confirmedPositionMs())
+                awaitUntil("seek #1 onSeekCompleted") { seekCompletedEvents.size == 1 }
+                assertEquals(listOf(0 to 180_000L), seekCompletedEvents.toList())
+
+                // Verify dispatchedSeekSeq was reset to 0L on completion: seek #2 undispatched must also reject restart.
+                val seek2Queued = CountDownLatch(1)
+                engine.beforeSeekDispatchHookForTest = { _, _ ->
+                    seek2Queued.countDown()
+                    allowSeek2.await(5, TimeUnit.SECONDS)
+                }
+                slot.seekTo(240_000L)
+                assertTrue("Timed out waiting for seek #2 worker pickup", seek2Queued.await(5, TimeUnit.SECONDS))
+
+                mpv.deliver(LibMpvNative.MPV_EVENT_PLAYBACK_RESTART)
+                assertEquals(240_000L, slot.pendingSeekPositionMs())
+                assertEquals(180_000L, slot.confirmedPositionMs())
+                assertEquals(1, seekCompletedEvents.size)
+
+                allowSeek2.countDown()
+                awaitUntil("seek #2 mpv command") {
+                    recordedCommands.any { it.size >= 3 && it[0] == "seek" && it[1] == "240.000" }
+                }
+                liveTimePosSec.set(240.0)
+                mpv.deliver(LibMpvNative.MPV_EVENT_PLAYBACK_RESTART)
+                assertNull(slot.pendingSeekPositionMs())
+                assertEquals(240_000L, slot.confirmedPositionMs())
+                awaitUntil("seek #2 onSeekCompleted") { seekCompletedEvents.size == 2 }
+                assertEquals(listOf(0 to 180_000L, 0 to 240_000L), seekCompletedEvents.toList())
+            }
+        } finally {
+            allowSeek1.countDown()
+            allowSeek2.countDown()
             engine.shutdown()
         }
     }

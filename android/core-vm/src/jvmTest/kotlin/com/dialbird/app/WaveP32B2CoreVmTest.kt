@@ -9,31 +9,19 @@ import com.dialbird.app.data.ingest.IptvHttpClient
 import okhttp3.ResponseBody.Companion.toResponseBody
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.PlexConfig
-import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.db.ChannelEntity
-import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
-import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
-import com.dialbird.app.player.BroadcastLoudnessMode
-import com.dialbird.app.player.StreamDiagnosticsSnapshot
-import com.dialbird.app.player.TrackType
-import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.player.api.PlaybackEngine
-import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
-import com.dialbird.app.player.api.SlotPlaybackConfig
-import com.dialbird.app.recording.Recording
-import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.vm.core.CastBridge
 import com.dialbird.app.vm.core.CastStoreOps
 import com.dialbird.app.vm.core.JvmStorePlatformHost
-import com.dialbird.app.vm.core.TvHomeHook
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -61,24 +49,12 @@ class WaveP32B2CoreVmTest {
             .setDriver(BundledSQLiteDriver())
             .build()
 
-    private class StubEngine : PlaybackEngine {
+    private class StubEngine : NoOpPlaybackEngine() {
         private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
         override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots
         val slot0Reads = AtomicInteger(0)
         override fun hasSlot(slotId: Int): Boolean = _slots.value.containsKey(slotId)
-        override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
-            override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) = Unit
-            override fun play() = Unit
-            override fun pause() = Unit
-            override fun stop() = Unit
-            override fun seekTo(positionMs: Long) = Unit
-            override fun setVolume(volume: Float) = Unit
-            override fun setPlaybackSpeed(speed: Float) = Unit
-            override fun setAudioDelayMs(delayMs: Long) = Unit
-            override fun setLoudnessMode(mode: BroadcastLoudnessMode) = Unit
-            override fun selectTrack(type: TrackType, trackId: String?) = Unit
-            override fun setVideoDecoderOverride(mode: VideoDecoderMode?) = Unit
-            override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
+        override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle by NoOpPlayerSlotHandle {
             override fun currentPositionMs(): Long? {
                 if (slotId == 0) slot0Reads.incrementAndGet()
                 return 0L
@@ -87,11 +63,6 @@ class WaveP32B2CoreVmTest {
         }
         override fun releaseSlot(slotId: Int) { _slots.update { it - slotId } }
         override fun releaseAll() { _slots.value = emptyMap() }
-        override fun setFocusedAudioSlot(slotId: Int) = Unit
-        override fun supportsSoftwareVideoDecoder(): Boolean = false
-        override fun recommendedMaxMultiViewSlots(): Int = 4
-        override fun addListener(listener: PlaybackEngineListener) = Unit
-        override fun removeListener(listener: PlaybackEngineListener) = Unit
     }
 
     private fun createStore(
@@ -116,27 +87,6 @@ class WaveP32B2CoreVmTest {
         playbackEngine = engine,
         storePlatform = JvmStorePlatformHost(),
         castBridgeFactory = castBridgeFactory,
-        tvHomeHook = object : TvHomeHook {
-            override val isSupported: Boolean = false
-            override fun invalidateCache() = Unit
-            override suspend fun syncHomeChannel(
-                favoriteChannels: List<ChannelEntity>,
-                liveGames: List<GameEventItem>,
-                allEnabledChannels: List<ChannelEntity>,
-                channelPrefs: Map<String, ChannelPrefEntity>,
-            ) = Unit
-            override suspend fun publishWatchNext(
-                progressItems: List<PlaybackProgressEntity>,
-                recordings: List<Recording>,
-                allEnabledChannels: List<ChannelEntity>,
-                liveReplayIds: Set<String>,
-                channelPrefs: Map<String, ChannelPrefEntity>,
-                channelsByIdOverride: Map<String, ChannelEntity>?,
-                channelsByFeedKey: Map<String, List<ChannelEntity>>?,
-                channelsByNormTitle: Map<String, List<ChannelEntity>>?,
-                canPublishDownload: (com.dialbird.app.data.db.VodDownloadEntity) -> Boolean,
-            ) = Unit
-        },
         ioDispatcher = Dispatchers.IO,
         defaultDispatcher = Dispatchers.Default,
         mainImmediate = mainImmediate,

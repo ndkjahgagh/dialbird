@@ -10,6 +10,7 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.fakePublicDns
 import com.dialbird.app.jellyfin.JellyfinExternalSubtitle
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
@@ -22,7 +23,6 @@ import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexMediaStream
 import com.dialbird.app.plex.PlexMediaVersion
 import java.io.File
-import java.net.InetAddress
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.AfterTest
@@ -33,7 +33,6 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
-import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -59,11 +58,6 @@ class P04JellyfinOfflineSidecarTest {
         createdClients.forEach { it.closeForTest() }
         createdClients.clear()
         StreamUrlResolver.resetConfiguredSecretsForTest()
-    }
-
-    private fun fakePublicDns(): Dns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> =
-            listOf(InetAddress.getByName("203.0.113.42"))
     }
 
     private fun createVault(baseUrl: String, token: String): SourceSecretProvider =

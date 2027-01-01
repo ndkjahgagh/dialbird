@@ -38,7 +38,10 @@ done
 if [[ -z "${APP_VERSION}" && -f "${REPO_ROOT}/android/gradle.properties" ]]; then
     APP_VERSION="$(grep -E '^\s*dialbirdVersionName\s*=' "${REPO_ROOT}/android/gradle.properties" | head -n1 | cut -d= -f2 | tr -d '[:space:]')"
 fi
-APP_VERSION="${APP_VERSION:-3.9.1}"
+if [[ -z "${APP_VERSION}" ]]; then
+    echo "ERROR: APP_VERSION not provided and dialbirdVersionName missing from ${REPO_ROOT}/android/gradle.properties" >&2
+    exit 1
+fi
 
 ARCHIVES_DIR="${WORK_DIR}/archives"
 SRC_DIR="${WORK_DIR}/src"
@@ -271,34 +274,15 @@ for soname in "${BUNDLED_SONAMES[@]}"; do
 done
 
 echo "=== Verifying zero GPL/nonfree markers & positive -Dgpl=false ==="
-python3 -B - "${OUT_DIR}" "${REPO_ROOT}/android/scripts/gpl-prohibited-markers.json" <<'PY'
-import json, pathlib, re, sys
-
-out_dir = pathlib.Path(sys.argv[1])
-cfg = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
-forbidden = [m.encode("ascii") for m in cfg["forbidden_gpl_markers"]]
-feat_re = re.compile(rb"List of enabled features:\s*([^\x00\r\n]+)")
-cfg_re = re.compile(rb"Configuration:\s*([^\x00\r\n]+)")
-
-for lib in sorted(out_dir.glob("*.so*")):
-    data = lib.read_bytes()
-    lower = data.lower()
-    for m in forbidden:
-        if m.lower() in lower:
-            raise SystemExit(f"FORBIDDEN GPL marker {m.decode()} found in {lib}")
-    if lib.name.startswith("libmpv"):
-        for fm in feat_re.finditer(data):
-            if "gpl" in fm.group(1).decode("latin1", "ignore").split():
-                raise SystemExit(f"FORBIDDEN mpv 'gpl' feature token in {lib}")
-        if not any(b"-Dgpl=false" in cm.group(1) for cm in cfg_re.finditer(data)):
-            raise SystemExit(f"Missing positive -Dgpl=false in {lib}")
-print(f"Verified LGPL-only build across {len(list(out_dir.glob('*.so*')))} Linux shared libraries.")
-PY
+python3 -B "${REPO_ROOT}/android/scripts/release_media.py" --scan-files "${BUNDLED_SONAMES[@]/#/${OUT_DIR}/}"
 
 if [[ -n "${SOURCE_ZIP}" ]]; then
     echo "=== Packaging companion LGPL source archive -> ${SOURCE_ZIP} ==="
-    python3 -B - "${SOURCE_ZIP}" "${APP_VERSION}" "${BASH_SOURCE[0]}" "${ARCHIVES_DIR}" "${PREFIX}/lib" "${OUT_DIR}" <<'PY'
-import hashlib, json, os, pathlib, sys, zipfile
+    DAV1D_VER="${DAV1D_VER}" MBEDTLS_VER="${MBEDTLS_VER}" FRIBIDI_VER="${FRIBIDI_VER}" \
+    HARFBUZZ_VER="${HARFBUZZ_VER}" LIBASS_VER="${LIBASS_VER}" LIBPLACEBO_TAG="${LIBPLACEBO_TAG}" \
+    FFMPEG_TAG="${FFMPEG_TAG}" MPV_VER="${MPV_VER}" MPV_COMMIT="${MPV_COMMIT}" \
+    python3 -B - "${SOURCE_ZIP}" "${APP_VERSION}" "${BASH_SOURCE[0]}" "${ARCHIVES_DIR}" "${PREFIX}/lib" "${OUT_DIR}" "${REPO_ROOT}/android/scripts" <<'PY'
+import json, os, pathlib, sys, zipfile
 
 dst_zip = pathlib.Path(sys.argv[1])
 app_version = sys.argv[2]
@@ -306,13 +290,8 @@ recipe_path = pathlib.Path(sys.argv[3])
 archives_dir = pathlib.Path(sys.argv[4])
 prefix_lib = pathlib.Path(sys.argv[5])
 out_dir = pathlib.Path(sys.argv[6])
-
-def sha256_file(p: pathlib.Path) -> str:
-    h = hashlib.sha256()
-    with p.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+sys.path.insert(0, sys.argv[7])
+from release_common import sha256_file
 
 source_archives = []
 for arc in sorted(archives_dir.iterdir()):
@@ -332,19 +311,20 @@ for so in sorted(out_dir.glob("*.so*")):
         "sha256": sha256_file(so),
     })
 
+env = os.environ
 manifest = {
     "app_version": app_version,
     "platform": "linux-x86_64",
     "build_recipe": "build_linux_lgpl_mpv.sh",
     "lgpl_configuration": {
-        "mpv": {"version": "0.41.0", "commit": "41f6a645068483470267271e1d09966ca3b9f413", "license": "LGPL-2.1-or-later", "flags": "-Dgpl=false -Dlibmpv=true -Dcplayer=false"},
-        "ffmpeg": {"version": "7.1.1", "tag": "n7.1.1", "license": "LGPL-3.0-or-later", "flags": "--enable-version3 (zero --enable-gpl / --enable-nonfree)"},
-        "libplacebo": {"version": "7.349.0", "tag": "v7.349.0", "license": "LGPL-2.1-or-later"},
-        "fribidi": {"version": "1.0.16", "tag": "v1.0.16", "license": "LGPL-2.1-or-later"},
-        "libass": {"version": "0.17.3", "tag": "0.17.3", "license": "ISC"},
-        "harfbuzz": {"version": "10.1.0", "tag": "10.1.0", "license": "MIT"},
-        "dav1d": {"version": "1.5.1", "tag": "1.5.1", "license": "BSD-2-Clause"},
-        "mbedtls": {"version": "3.6.2", "tag": "mbedtls-3.6.2", "license": "Apache-2.0"},
+        "mpv": {"version": env["MPV_VER"], "commit": env["MPV_COMMIT"], "license": "LGPL-2.1-or-later", "flags": "-Dgpl=false -Dlibmpv=true -Dcplayer=false"},
+        "ffmpeg": {"version": env["FFMPEG_TAG"].lstrip("n"), "tag": env["FFMPEG_TAG"], "license": "LGPL-3.0-or-later", "flags": "--enable-version3 (zero --enable-gpl / --enable-nonfree)"},
+        "libplacebo": {"version": env["LIBPLACEBO_TAG"].lstrip("v"), "tag": env["LIBPLACEBO_TAG"], "license": "LGPL-2.1-or-later"},
+        "fribidi": {"version": env["FRIBIDI_VER"], "tag": f"v{env['FRIBIDI_VER']}", "license": "LGPL-2.1-or-later"},
+        "libass": {"version": env["LIBASS_VER"], "tag": env["LIBASS_VER"], "license": "ISC"},
+        "harfbuzz": {"version": env["HARFBUZZ_VER"], "tag": env["HARFBUZZ_VER"], "license": "MIT"},
+        "dav1d": {"version": env["DAV1D_VER"], "tag": env["DAV1D_VER"], "license": "BSD-2-Clause"},
+        "mbedtls": {"version": env["MBEDTLS_VER"], "tag": f"mbedtls-{env['MBEDTLS_VER']}", "license": "Apache-2.0"},
     },
     "source_archives": source_archives,
     "bundled_shared_libraries": bundled_libs,

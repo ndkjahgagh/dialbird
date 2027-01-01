@@ -3,6 +3,7 @@ package com.dialbird.app
 import com.dialbird.app.data.config.DoviProfile7Mode
 import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.player.AndroidMpvPlaybackEngine
 import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.DrmPlaybackConfig
@@ -32,7 +33,7 @@ class V340Phase2MpvTest {
             PlexAudioPassthroughCodec.DTS_HD,
             PlexAudioPassthroughCodec.TRUEHD,
         )
-        val spdif = AndroidMpvPlaybackEngine.buildAudioSpdifString(withBoth)
+        val spdif = MpvOptionsBuilder.buildAudioSpdifString(withBoth)
         assertEquals("ac3,eac3,dts-hd,truehd", spdif)
         val tokens = spdif.split(',')
         assertTrue("dts-hd must be present", "dts-hd" in tokens)
@@ -43,14 +44,14 @@ class V340Phase2MpvTest {
             PlexAudioPassthroughCodec.AC3,
             PlexAudioPassthroughCodec.DTS,
         )
-        assertEquals("ac3,dts", AndroidMpvPlaybackEngine.buildAudioSpdifString(dtsOnly))
+        assertEquals("ac3,dts", MpvOptionsBuilder.buildAudioSpdifString(dtsOnly))
 
         // forceTrueHd appends truehd even if not explicitly toggled in set.
         val withoutTrueHd = setOf(
             PlexAudioPassthroughCodec.AC3,
             PlexAudioPassthroughCodec.DTS_HD,
         )
-        assertEquals("ac3,dts-hd,truehd", AndroidMpvPlaybackEngine.buildAudioSpdifString(withoutTrueHd, forceTrueHd = true))
+        assertEquals("ac3,dts-hd,truehd", MpvOptionsBuilder.buildAudioSpdifString(withoutTrueHd, forceTrueHd = true))
     }
 
     @Test
@@ -164,7 +165,7 @@ class V340Phase2MpvTest {
     @Test
     fun rewritePlexDirectForMpvRewritesPlexDirectToIpv4WithVerifyHostAndLeavesOtherUrlsUntouched() {
         val plexDirectUrl = "https://192-168-0-50.abc123.plex.direct:32400/library/parts/1/file.mkv?X-Plex-Token=abc"
-        val (rewrittenUrl, verifyHost) = AndroidMpvPlaybackEngine.rewritePlexDirectForMpv(plexDirectUrl)
+        val (rewrittenUrl, verifyHost) = LanHostAddressPolicy.rewritePlexDirectForMpv(plexDirectUrl)
         assertEquals("https://192.168.0.50:32400/library/parts/1/file.mkv?X-Plex-Token=abc", rewrittenUrl)
         assertEquals("192-168-0-50.abc123.plex.direct", verifyHost)
 
@@ -175,7 +176,7 @@ class V340Phase2MpvTest {
         assertEquals("verifyhost=192-168-0-50.abc123.plex.direct", mpvOpts["stream-lavf-o"])
 
         val nonPlexUrl = "https://cdn.example.com:8443/library/parts/1/file.mkv"
-        val (unchangedUrl, unchangedHost) = AndroidMpvPlaybackEngine.rewritePlexDirectForMpv(nonPlexUrl)
+        val (unchangedUrl, unchangedHost) = LanHostAddressPolicy.rewritePlexDirectForMpv(nonPlexUrl)
         assertEquals(nonPlexUrl, unchangedUrl)
         assertNull(unchangedHost)
 

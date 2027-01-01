@@ -20,7 +20,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -42,13 +41,11 @@ import androidx.compose.ui.window.rememberWindowState
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.runSuspendCatching
-import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.detectDesktopOs
 import com.dialbird.app.i18n.DesktopAppLocale
 import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.player.VideoAspectMode
-import com.dialbird.app.recording.Recording
 import com.dialbird.app.ui.DesktopDirectorySearch
 import com.dialbird.app.ui.DialbirdRootApp
 import com.dialbird.app.ui.LocalDesktopDirectorySearch
@@ -69,17 +66,12 @@ import com.dialbird.app.ui.LocalToggleFullscreen
 import com.dialbird.app.ui.PlatformSavedRecordingPlayer
 import com.dialbird.app.ui.VideoBoundsPx
 import com.dialbird.app.ui.settings.CompanionPairingResetDialog
-import com.dialbird.app.ui.theme.AppThemeMode
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalCanForceOrientation
 import com.dialbird.app.ui.theme.LocalDialbirdLocale
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
 import com.dialbird.app.ui.theme.LocalMotionEnabled
-import com.dialbird.app.ui.theme.SystemTimeZoneRevision
-import com.dialbird.app.ui.theme.resolveDialbirdPalette
-import com.dialbird.app.ui.theme.resolveDisplayTimeZone
-import com.dialbird.app.vm.ParentalIdleRelockPolicy
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.windows.desktop.player.WindowsLiveVideoSurface
 import com.dialbird.app.windows.desktop.player.WindowsNativeWidCanvas
@@ -89,30 +81,16 @@ import com.sun.jna.Platform
 import com.sun.jna.ptr.IntByReference
 import com.sun.jna.win32.StdCallLibrary
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.debounce
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.awt.AWTEvent
-import java.awt.Desktop
-import java.awt.Dimension
-import java.awt.Frame
 import java.awt.GraphicsConfiguration
 import java.awt.GraphicsEnvironment
 import java.awt.Point
 import java.awt.Rectangle
 import java.awt.Toolkit
 import java.awt.Window
-import java.awt.desktop.AppReopenedListener
 import java.awt.desktop.QuitResponse
-import java.awt.event.AWTEventListener
-import java.awt.event.WindowAdapter
-import java.awt.event.WindowEvent
-import java.awt.event.WindowStateListener
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
@@ -120,7 +98,6 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.SwingUtilities
 import kotlin.math.roundToInt
@@ -206,27 +183,6 @@ internal object DesktopMainWindowPolicies {
         )
     }
 
-    /** Fallback for hosts without a separate composited player layer. */
-    fun shouldSuppressNativeWidForOverlay(
-        state: MainUiState,
-        volumeOsdPercent: Int?,
-        pairingResetOpen: Boolean = false,
-    ): Boolean = volumeOsdPercent != null ||
-        pairingResetOpen ||
-        state.showProfilePicker ||
-        state.showOnboardingOverlay ||
-        state.showCastCredentialWarning ||
-        state.lanSetup.isActive ||
-        state.activeReminderBanner != null ||
-        state.activeScoreAlert != null ||
-        state.pendingForceRemoveRecording != null ||
-        state.catchupDiagnostics.isLoading ||
-        state.catchupDiagnostics.report != null ||
-        state.activeSection == NavSection.SETTINGS ||
-        state.singlePlayer.errorMessage != null ||
-        state.singlePlayer.upNextCountdownSec > 0 ||
-        state.playerEngineUnavailable
-
     /** Transient chrome must never change the video backend. */
     fun useNativePlayerLayer(
         windows: Boolean,
@@ -293,33 +249,6 @@ internal suspend fun pickedLocalMediaFileOrNull(
         .getOrNull()
         ?.takeIf { it.isFile && it.canRead() }
         ?.let { registry.authorizeSingleFile(it) }
-
-@Composable
-private fun DesktopPlaybackEffects(
-    powerInhibitor: DesktopPowerInhibitor,
-    displayActive: Boolean,
-    systemActive: Boolean,
-    dispatchMediaKey: (Int) -> Boolean,
-    holdMediaKeys: Boolean,
-) {
-    LaunchedEffect(powerInhibitor, displayActive, systemActive) {
-        powerInhibitor.updatePlaybackActive(displayActive, systemActive)
-        // A platform helper can exit even while playback state stays constant.
-        while (displayActive || systemActive) {
-            delay(15_000)
-            powerInhibitor.updatePlaybackActive(displayActive, systemActive)
-        }
-    }
-    val keys = remember(dispatchMediaKey) {
-        DesktopGlobalMediaKeys.createForCurrentOs { key -> dispatchMediaKey(key) }
-    }
-    DisposableEffect(keys) {
-        onDispose { keys.close() }
-    }
-    LaunchedEffect(keys, holdMediaKeys) {
-        withContext(Dispatchers.IO) { keys.setActive(holdMediaKeys) }
-    }
-}
 
 @Composable
 internal fun ApplicationScope.DesktopApplicationHost(
@@ -517,40 +446,12 @@ internal fun ApplicationScope.DesktopApplicationHost(
         )
     }
 
-    // M176: Route macOS Cmd+Q through ordered shutdown and Dock click reopen through raiseMainWindowOnEdt.
-    DisposableEffect(Unit) {
-        if (!Desktop.isDesktopSupported()) {
-            onDispose { }
-        } else {
-            val desktop = Desktop.getDesktop()
-            val installedQuit = runCatching {
-                if (desktop.isSupported(Desktop.Action.APP_QUIT_HANDLER)) {
-                    desktop.setQuitHandler { _, response ->
-                        pendingQuitResponse.set(response)
-                        if (!shuttingDown.get()) {
-                            SwingUtilities.invokeLater { shutdownUiKeepDvrActive() }
-                        }
-                    }
-                    true
-                } else {
-                    false
-                }
-            }.getOrDefault(false)
-            val reopenListener = AppReopenedListener { raiseMainWindowOnEdt() }
-            val installedReopen = runCatching {
-                if (desktop.isSupported(Desktop.Action.APP_EVENT_REOPENED)) {
-                    desktop.addAppEventListener(reopenListener)
-                    true
-                } else {
-                    false
-                }
-            }.getOrDefault(false)
-            onDispose {
-                if (installedQuit) runCatching { desktop.setQuitHandler(null) }
-                if (installedReopen) runCatching { desktop.removeAppEventListener(reopenListener) }
-            }
-        }
-    }
+    DesktopMacAppHandlersEffect(
+        shuttingDown = shuttingDown,
+        pendingQuitResponse = pendingQuitResponse,
+        onRaiseMainWindow = ::raiseMainWindowOnEdt,
+        onShutdownUiKeepDvrActive = ::shutdownUiKeepDvrActive,
+    )
 
     val toggleActiveSlotMute: () -> Unit = remember(store, uiBridge) {
         toggle@{
@@ -628,11 +529,8 @@ internal fun ApplicationScope.DesktopApplicationHost(
     LaunchedEffect(isVisible, popOutActive) {
         if (isVisible) {
             store.onHostWindowShownFromTray()
-            withContext(Dispatchers.IO) { DesktopTimeZoneRefresher.refresh() }
-            periodicSyncScheduler.nudge()
         } else {
-            val playbackVisibleElsewhere = popOutActive
-            store.onHostWindowHiddenToTray(playbackVisibleElsewhere = playbackVisibleElsewhere)
+            store.onHostWindowHiddenToTray(playbackVisibleElsewhere = popOutActive)
         }
     }
 
@@ -646,7 +544,10 @@ internal fun ApplicationScope.DesktopApplicationHost(
             hidden = effectivelyHidden,
             playbackVisibleElsewhere = playbackVisibleElsewhere,
         )
-        if (!effectivelyHidden) {
+    }
+
+    LaunchedEffect(isVisible, windowState.isMinimized) {
+        if (isVisible && !windowState.isMinimized) {
             withContext(Dispatchers.IO) { DesktopTimeZoneRefresher.refresh() }
             periodicSyncScheduler.nudge()
         }
@@ -695,381 +596,78 @@ internal fun ApplicationScope.DesktopApplicationHost(
         ),
     )
 
-    val systemMediaControls = remember {
-        WindowsSystemMediaControls(
-            backendFactory = {
-                WindowsSystemMediaControls.defaultBackendForCurrentOs {
-                    mediaInput.submitRaise { raiseMainWindowOnEdt() }
-                }
-            },
-            onButton = { button ->
-                mediaInput.submit {
-                    val slot0PlayingNow = DesktopGlobalMediaKeys.isSlotActivelyPlaying(
-                        rawPlaybackEngine.slots.value[0],
-                        store.uiState.value.singlePlayer.isPaused,
-                    )
-                    WindowsSystemMediaControls.dispatch(
-                        store,
-                        button,
-                        isPlaying = slot0PlayingNow,
-                        allowStart = DesktopGlobalMediaKeys.allowsStartFromMediaButton(
-                            windowVisible = mediaInput.isWindowVisibleAndUnminimized,
-                            isActivelyPlaying = slot0PlayingNow,
-                        ),
-                    )
-                }
-            },
-        )
-    }
-    DisposableEffect(systemMediaControls) {
-        onDispose { systemMediaControls.close() }
-    }
-    val mediaSessionState = DesktopMainWindowPolicies.buildMediaSessionState(
-        state = uiState,
+    val smtcHandlingActiveProvider = rememberDesktopSystemMediaControlsActiveProvider(
+        store = store,
+        rawPlaybackEngine = rawPlaybackEngine,
+        mediaInput = mediaInput,
+        primaryWindow = primaryWindow,
+        uiState = uiState,
         slot0ActivelyPlaying = slot0ActivelyPlaying,
         sessionLocked = sessionLocked,
+        onRaiseMainWindow = ::raiseMainWindowOnEdt,
     )
-    val latestMediaSessionActive by rememberUpdatedState(mediaSessionState.active)
-    LaunchedEffect(systemMediaControls, primaryWindow, mediaSessionState) {
-        systemMediaControls.update(primaryWindow, mediaSessionState)
-    }
 
-    // M12 / P106 / P123: track monitor moves and display-configuration changes without recomposing on every drag frame.
-    var displayTopologyRevision by remember { mutableIntStateOf(0) }
-    DisposableEffect(primaryWindow) {
-        val w = primaryWindow ?: return@DisposableEffect onDispose {}
-        fun displaySignature() = runCatching {
-            val gc = w.graphicsConfiguration
-            val dev = gc?.device
-            val dm = dev?.displayMode
-            val scale = gc?.defaultTransform
-            "${dev?.iDstring.orEmpty()}|${dm?.width}x${dm?.height}@${dm?.refreshRate}|${scale?.scaleX}x${scale?.scaleY}"
-        }.getOrDefault("")
-        var lastDisplaySig = displaySignature()
-        fun maybeBumpTopology() {
-            val nextSig = displaySignature()
-            if (nextSig != lastDisplaySig) {
-                lastDisplaySig = nextSig
-                rawPlaybackEngine.displayHdrController.onDisplayTopologyChanged()
-                displayTopologyRevision++
-            }
-        }
-        val isWindows = com.sun.jna.Platform.isWindows()
-        val compListener = if (isWindows) {
-            object : java.awt.event.ComponentAdapter() {
-                override fun componentMoved(e: java.awt.event.ComponentEvent?) = maybeBumpTopology()
-                override fun componentResized(e: java.awt.event.ComponentEvent?) = maybeBumpTopology()
-            }
-        } else {
-            null
-        }
-        val gcListener = java.beans.PropertyChangeListener { maybeBumpTopology() }
-        if (compListener != null) w.addComponentListener(compListener)
-        w.addPropertyChangeListener("graphicsConfiguration", gcListener)
-        onDispose {
-            if (compListener != null) w.removeComponentListener(compListener)
-            w.removePropertyChangeListener("graphicsConfiguration", gcListener)
-        }
-    }
-
-    // VP1-DSK-17: Require visible, unminimized window before holding a cinema AFR refresh rate.
-    val currentAfrRequest by rememberUpdatedState(
-        WindowsDisplayAfrManager.AfrUpdateRequest(
-            afrMode = uiState.afrMode,
-            afrScope = uiState.afrScope,
-            videoActive = DesktopMainWindowPolicies.isAfrVideoActive(
-                windowVisible = isVisible,
-                windowMinimized = windowState.isMinimized,
-                state = uiState,
-                isFullscreen = fullscreenState.isFullscreen,
-                windowFocused = primaryFocused && !sessionLocked,
-            ),
-            isLiveStream = uiState.singlePlayer.isLiveStream,
-            videoFpsFloat = DesktopMainWindowPolicies.quantizeAfrFps(
-                playbackSlots[0]?.videoFpsFloat?.takeIf { it > 1f }
-                    ?: uiState.singlePlayer.decodedFpsFloat,
-            ),
-            isMultiView = uiState.activeSection == NavSection.MULTI_VIEW && !uiState.singlePlayer.isSinglePlayerOpen,
-            isCasting = uiState.cast.isConnected,
-            holdTransition = uiState.activeSection == NavSection.SETTINGS ||
-                uiState.showOnboardingOverlay ||
-                uiState.showProfilePicker ||
-                uiState.showCastCredentialWarning ||
-                uiState.lanSetup.isActive ||
-                uiState.activeReminderBanner != null ||
-                uiState.catchupDiagnostics.isLoading ||
-                uiState.catchupDiagnostics.report != null,
-            window = primaryWindow,
-            displayTopologyRevision = displayTopologyRevision,
-        ),
+    DesktopDisplayAndAfrEffects(
+        rawPlaybackEngine = rawPlaybackEngine,
+        uiBridge = uiBridge,
+        afrManager = afrManager,
+        fullscreenState = fullscreenState,
+        primaryWindow = primaryWindow,
+        isVisible = isVisible,
+        windowMinimized = windowState.isMinimized,
+        primaryFocused = primaryFocused,
+        sessionLocked = sessionLocked,
+        uiState = uiState,
+        playbackSlots = playbackSlots,
     )
-    DisposableEffect(uiBridge, fullscreenState) {
-        // The AFR collector below releases the display immediately when fullscreen ends.
-        uiBridge.onExternalPlayerStarted = fullscreenState::exitFullscreen
-        onDispose { uiBridge.onExternalPlayerStarted = null }
-    }
-    val afrSwitchDelay by rememberUpdatedState(uiState.afrSwitchDelayMs)
-    LaunchedEffect(afrManager) {
-        snapshotFlow { currentAfrRequest to afrSwitchDelay }
-            .distinctUntilChanged()
-            .collectLatest { (req, delayMs) ->
-                if (req.videoActive && !req.holdTransition && req.videoFpsFloat > 1f &&
-                    req.afrMode != com.dialbird.app.player.AfrMode.OFF
-                ) delay(delayMs.coerceAtLeast(0).toLong())
-                afrManager.updateForPlaybackAsync(req)
-            }
-    }
 
-    // VP2-DSK-05: Only run the 1s ITaskbarList3 shell progress loop on Windows, keyed on minimal
-    // derived state rather than the whole uiState.singlePlayer / recordings / downloads snapshots.
-    val latestUiStateForTaskbar by rememberUpdatedState(uiState)
-    val taskbarSinglePlayerOpen = uiState.singlePlayer.isSinglePlayerOpen
-    val taskbarActiveChannelId = uiState.singlePlayer.activeChannelId
-    val taskbarActiveTitle = uiState.singlePlayer.title
-    val taskbarSinglePlayerPaused = uiState.singlePlayer.isPaused
-    val taskbarActiveRecordingCount = uiState.recordings.count { it.status == Recording.ACTIVE }
-    val taskbarActiveDownloadCount = uiState.vodDownloads.count { it.status == VodDownloadEntity.STATUS_DOWNLOADING }
-    val taskbarCastConnected = uiState.cast.isConnected
-    val taskbarSlot0Playing = playbackSlots[0]?.isPlaying == true
-    val taskbarSlot0Buffering = playbackSlots[0]?.isBuffering == true
-    LaunchedEffect(
-        taskbarSinglePlayerOpen,
-        taskbarActiveChannelId,
-        taskbarActiveTitle,
-        taskbarSinglePlayerPaused,
-        taskbarActiveRecordingCount,
-        taskbarActiveDownloadCount,
-        taskbarCastConnected,
-        uiState.vodDownloads.count { it.status == VodDownloadEntity.STATUS_PAUSED },
-        isVisible,
-        windowState.isMinimized,
-        taskbarSlot0Playing,
-        taskbarSlot0Buffering,
-        primaryWindow,
-    ) {
-        if (!Platform.isWindows()) return@LaunchedEffect
-        val win = primaryWindow
-        if (!isVisible) {
-            mediaAndTaskbarBridge.clearTaskbarProgress(win)
-            return@LaunchedEffect
-        }
-        val hasPeriodicWork = taskbarSinglePlayerOpen ||
-            taskbarActiveRecordingCount > 0 ||
-            taskbarActiveDownloadCount > 0
-        while (true) {
-            val slot0 = if (playbackEngine.hasSlot(0)) playbackEngine.acquireSlot(0) else null
-            val posMs = slot0?.currentPositionMs()?.takeIf { it >= 0L } ?: 0L
-            val durMs = slot0?.durationMs()?.takeIf { it > 0L } ?: 0L
-            mediaAndTaskbarBridge.updateFromUiState(
-                window = win,
-                state = latestUiStateForTaskbar,
-                playbackPositionMs = posMs,
-                playbackDurationMs = durMs,
-            )
-            if (!hasPeriodicWork) break
-            delay(1_000L)
-        }
-    }
+    DesktopWindowBoundsAndTaskbarEffects(
+        prefs = prefs,
+        windowState = windowState,
+        playbackEngine = playbackEngine,
+        mediaAndTaskbarBridge = mediaAndTaskbarBridge,
+        primaryWindow = primaryWindow,
+        isVisible = isVisible,
+        uiState = uiState,
+        playbackSlots = playbackSlots,
+    )
 
-    @OptIn(FlowPreview::class)
-    LaunchedEffect(windowState) {
-        snapshotFlow {
-            WindowBoundsSnapshot(
-                placement = windowState.placement,
-                x = (windowState.position as? WindowPosition.Absolute)?.x?.value?.toInt(),
-                y = (windowState.position as? WindowPosition.Absolute)?.y?.value?.toInt(),
-                w = windowState.size.width.value.toInt(),
-                h = windowState.size.height.value.toInt(),
-            )
-        }
-            .debounce(400L)
-            .collect { snap ->
-                if (snap.placement == WindowPlacement.Fullscreen) return@collect
-                withContext(Dispatchers.IO) {
-                    prefs.edit {
-                        putBoolean(PREF_WIN_MAX, snap.placement == WindowPlacement.Maximized)
-                        if (snap.placement == WindowPlacement.Floating && snap.w >= 480 && snap.h >= 320) {
-                            putInt(PREF_WIN_W, snap.w)
-                            putInt(PREF_WIN_H, snap.h)
-                            if (snap.x != null && snap.y != null) {
-                                putInt(PREF_WIN_X, snap.x)
-                                putInt(PREF_WIN_Y, snap.y)
-                            }
-                        }
-                    }
-                }
-            }
-    }
+    val osPrefs = rememberDesktopOsPreferences(
+        services = services,
+        uiState = uiState,
+        isVisible = isVisible,
+        windowMinimized = windowState.isMinimized,
+        primaryFocused = primaryFocused,
+    )
+    val activePalette = osPrefs.activePalette
+    val activeLocale = osPrefs.activeLocale
+    val motionEnabled = osPrefs.motionEnabled
+    val minuteClockEpochMs = osPrefs.minuteClockEpochMs
 
-    val activeTimeZone = remember(uiState.useDeviceLocalTimezone, uiState.manualTimezoneId, SystemTimeZoneRevision.current) {
-        resolveDisplayTimeZone(uiState.useDeviceLocalTimezone, uiState.manualTimezoneId)
-    }
-    LaunchedEffect(store) {
-        reconcileDvrOnTimeZoneChange(snapshotFlow { SystemTimeZoneRevision.current }) {
-            store.storePlatform.reconcileAlarmsAndRecordings()
-        }
-    }
-    var systemDark by remember { mutableStateOf(true) }
-    var motionEnabled by remember { mutableStateOf(true) }
-    var minuteClockEpochMs by remember { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        var lastTickMs = System.currentTimeMillis()
-        while (true) {
-            val now = System.currentTimeMillis()
-            if (now - lastTickMs > 3L * 60_000L || now < lastTickMs) {
-                withContext(Dispatchers.IO) { DesktopTimeZoneRefresher.refresh() }
-                periodicSyncScheduler.nudge()
-            }
-            lastTickMs = now
-            minuteClockEpochMs = now
-            val toNextMinute = (60_000L - (now % 60_000L)).coerceIn(1_000L, 60_000L)
-            delay(toNextMinute)
-        }
-    }
-    // VP1-DSK-12: Track OS dark mode across Windows, Linux (XDG Portal), and macOS.
-    // Pause polling while hidden to tray or minimized, and re-probe immediately on restore.
-    LaunchedEffect(uiState.themeMode, isVisible, windowState.isMinimized) {
-        if (uiState.themeMode != AppThemeMode.SYSTEM || !isVisible || windowState.isMinimized) {
-            return@LaunchedEffect
-        }
-        val pollIntervalMs = DesktopOsDarkModeMonitor.pollIntervalMs()
-        while (true) {
-            val latestDark = withContext(Dispatchers.IO) { DesktopOsDarkModeMonitor.isSystemDarkMode() }
-            if (latestDark != systemDark) {
-                systemDark = latestDark
-            }
-            delay(pollIntervalMs)
-        }
-    }
-    LaunchedEffect(isVisible, windowState.isMinimized, primaryFocused) {
-        if (!isVisible || windowState.isMinimized) return@LaunchedEffect
-        val latestMotionEnabled = withContext(Dispatchers.IO) {
-            DesktopReducedMotionProbe.isMotionEnabled()
-        }
-        if (latestMotionEnabled != motionEnabled) {
-            motionEnabled = latestMotionEnabled
-        }
-    }
-    LaunchedEffect(services.languageTagState.value) {
-        withContext(Dispatchers.IO) {
-            runSuspendCatching { services.strings.prewarm(services.languageTagState.value) }
-            runSuspendCatching { DesktopReminderAlarms.prewarm(services.languageTagState.value) }
-        }
-    }
-    val activePalette = remember(
-        uiState.themeMode,
-        systemDark,
-        minuteClockEpochMs,
-        activeTimeZone,
-        uiState.themeLightStartMin,
-        uiState.themeDarkStartMin,
-    ) {
-        resolveDialbirdPalette(
-            mode = uiState.themeMode,
-            systemDark = systemDark,
-            nowMs = if (uiState.themeMode == AppThemeMode.SCHEDULED) minuteClockEpochMs else 0L,
-            timeZone = activeTimeZone,
-            lightStartMin = uiState.themeLightStartMin,
-            darkStartMin = uiState.themeDarkStartMin,
-        )
-    }
-    val activeLocale = remember(services.languageTagState.value) {
-        DesktopAppLocale.resolve(services.languageTagState.value)
-    }
-
-    val activeCount = uiState.recordings.count { it.status == Recording.ACTIVE }
-    val scheduledCount = uiState.recordings.count { it.status == Recording.SCHEDULED }
     val canCopyPairingSecret = DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(uiState, sessionLocked)
     fun pairingAllowedNow() = DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(store.uiState.value, sessionLocked)
-    LaunchedEffect(canCopyPairingSecret, uiState.activeProfile.id) {
-        fingerprintRequest?.cancel()
-        pairingFingerprint = null
-    }
-
-    // VP0-02: Gate tray pairing secret visibility AND action on !isMutationRestricted and use sensitive Win32 clipboard.
-    DisposableEffect(Unit) {
-        val installed = trayManager.install(
-            onOpen = { raiseMainWindowOnEdt() },
-            onTogglePause = { mediaInput.submit(fromTray = true) { store.togglePauseSinglePlayer() } },
-            onPopOutMultiView = {
-                if (mediaInput.acceptsInput(store.uiState.value)) togglePopOutMultiViewWorkspace()
-            },
-            onQuit = { shutdownUiKeepDvrActive() },
-            onToggleNativeHdrSurface = { enabled ->
-                preferNativeHdrSurface = Platform.isWindows() && enabled
-            },
-            onCopyPairingSecret = {
-                val secret = services.companionPairingSecret
-                if (secret != null &&
-                    services.isPairingSecretCopyReady() &&
-                    pairingAllowedNow()
-                ) {
-                    DesktopTrayManager.copySensitiveTextToClipboard(secret)
-                    fingerprintRequest?.cancel()
-                    val profileId = store.uiState.value.activeProfile.id
-                    fingerprintRequest = ioScope.launch {
-                        val fingerprint = withContext(Dispatchers.IO) {
-                            runSuspendCatching {
-                                val (_, chain) = com.dialbird.app.data.config.PairingTls.loadOrCreateCompanionServerIdentity()
-                                com.dialbird.app.data.config.PairingTls.certificateFingerprintCompact(chain.first())
-                            }.getOrNull()
-                        }
-                        if (fingerprint != null && pairingAllowedNow() && store.uiState.value.activeProfile.id == profileId) {
-                            raiseMainWindowOnEdt()
-                            pairingFingerprint = fingerprint
-                        }
-                    }
-                }
-            },
-            initialLanguageTag = activeLocale.toLanguageTag(),
-            copyPairingSecretVisible = canCopyPairingSecret,
-            canCopyPairingSecret = {
-                services.isPairingSecretCopyReady() && pairingAllowedNow()
-            },
-            onResetPairing = {
-                SwingUtilities.invokeLater {
-                    if (pairingAllowedNow()) {
-                        fingerprintRequest?.cancel()
-                        pairingFingerprint = null
-                        showPairingReset = true
-                        raiseMainWindowOnEdt()
-                    }
-                }
-            },
-            canResetPairing = { pairingAllowedNow() },
-        )
-        if (!installed && !isVisible) {
-            isVisible = true
-        }
-        onDispose { trayManager.uninstall() }
-    }
-    LaunchedEffect(activeLocale) {
-        trayManager.updateLocale(activeLocale.toLanguageTag())
-    }
-    LaunchedEffect(activeCount, scheduledCount) {
-        trayManager.updateDvrSummary(activeCount, scheduledCount)
-    }
-    LaunchedEffect(canCopyPairingSecret) {
-        trayManager.setCopyPairingSecretVisible(canCopyPairingSecret)
-    }
-    LaunchedEffect(
-        uiState.singlePlayer.isSinglePlayerOpen,
-        uiState.singlePlayer.isPaused,
-        uiState.activeSection,
-        uiState.multiView.tileChannels.size,
-    ) {
-        trayManager.updatePlaybackAndMultiViewState(
-            isPlayerOpen = uiState.singlePlayer.isSinglePlayerOpen,
-            isPaused = uiState.singlePlayer.isPaused,
-            hasMultiViewTiles = uiState.activeSection == NavSection.MULTI_VIEW && uiState.multiView.tileChannels.isNotEmpty(),
-        )
-    }
+    DesktopTrayEffects(
+        services = services,
+        mediaInput = mediaInput,
+        ioScope = ioScope,
+        uiState = uiState,
+        activeLocale = activeLocale,
+        canCopyPairingSecret = canCopyPairingSecret,
+        pairingAllowedNow = ::pairingAllowedNow,
+        isVisible = isVisible,
+        onSetVisible = { isVisible = it },
+        onRaiseMainWindow = ::raiseMainWindowOnEdt,
+        onTogglePopOutMultiViewWorkspace = ::togglePopOutMultiViewWorkspace,
+        onShutdownUiKeepDvrActive = ::shutdownUiKeepDvrActive,
+        onPreferNativeHdrSurfaceChanged = { preferNativeHdrSurface = it },
+        onPairingFingerprintChanged = { pairingFingerprint = it },
+        onShowPairingReset = { showPairingReset = true },
+        onCancelFingerprintRequest = { fingerprintRequest?.cancel() },
+        onSetFingerprintRequest = { fingerprintRequest = it },
+    )
 
     val activeDesktopStrings = remember(activeLocale) {
         DesktopUiStrings.forLanguageTag(activeLocale.toLanguageTag())
-    }
-    val smtcHandlingActiveProvider = remember {
-        { systemMediaControls.isBackendAttached && latestMediaSessionActive }
     }
 
     val directorySearch = remember { DesktopDirectorySearch() }
@@ -1120,148 +718,30 @@ internal fun ApplicationScope.DesktopApplicationHost(
         onPreviewKeyEvent = desktopKeys,
         onKeyEvent = fullscreenState::handleUnconsumedKey,
     ) {
-        LaunchedEffect(window) {
-            primaryWindow = window
-            trayManager.windowRef = window
-            // LNX-04 / P22-02: Clamp minimum window size and bounds to the window's own monitor work area.
-            val usableBounds = DesktopMainWindowPolicies.usableBoundsForConfig(window.graphicsConfiguration)
-            val minW = usableBounds?.width?.takeIf { it > 0 }
-                ?.let { minOf(840, (it * 0.92).toInt()).coerceAtLeast(360) } ?: 840
-            val minH = usableBounds?.height?.takeIf { it > 0 }
-                ?.let { minOf(540, (it * 0.92).toInt()).coerceAtLeast(320) } ?: 540
-            window.minimumSize = Dimension(minW, minH)
-            usableBounds?.takeIf {
-                windowState.placement == WindowPlacement.Floating && !(startFullscreen && !services.startMinimized)
-            }?.let { ub ->
-                val targetW = window.width.coerceAtMost((ub.width - 24).coerceAtLeast(minW))
-                val targetH = window.height.coerceAtMost((ub.height - 48).coerceAtLeast(minH))
-                if (targetW != window.width || targetH != window.height) {
-                    window.setSize(targetW, targetH)
-                }
-                val clampedX = window.x.coerceIn(ub.x, (ub.x + ub.width - targetW).coerceAtLeast(ub.x))
-                val clampedY = window.y.coerceIn(ub.y, (ub.y + ub.height - targetH).coerceAtLeast(ub.y))
-                if (clampedX != window.x || clampedY != window.y) {
-                    window.setLocation(clampedX, clampedY)
-                }
-            }
-            // A hidden launch has no foreground owner until the first actual show.
-            snapshotFlow { isVisible && !windowState.isMinimized }.first { it }
-            val renderer = window.renderApi
-            java.util.logging.Logger.getLogger("com.dialbird.app.desktop").info("Desktop Skiko renderer: $renderer")
-            store.onForegroundStart()
-        }
-
-        // VP2-DSK-06, VP2-DSK-09 & H42: refresh OS timezone off-EDT, clear stale tray click action,
-        // and periodically trigger stale Plex route re-race on focus after laptop roaming/sleep.
-        val lastFocusRouteCheckMs = remember { AtomicLong(monotonicNowMs()) }
-        DisposableEffect(window) {
-            window.iconImages = desktopWindowIcons
-            primaryFocused = window.isFocused
-            val focusListener = object : WindowAdapter() {
-                override fun windowLostFocus(e: WindowEvent?) {
-                    fullscreenState.cancelPendingEscape()
-                    primaryFocused = e?.oppositeWindow?.owner === window
-                }
-
-                override fun windowGainedFocus(e: WindowEvent?) {
-                    primaryFocused = true
-                    trayManager.clearPendingNotificationAction()
-                    ioScope.launch(Dispatchers.IO) { DesktopTimeZoneRefresher.refresh() }
-                    val nowMs = monotonicNowMs()
-                    val prevMs = lastFocusRouteCheckMs.get()
-                    if (nowMs - prevMs >= 60_000L && lastFocusRouteCheckMs.compareAndSet(prevMs, nowMs)) {
-                        store.onHostWindowRefocused()
-                    }
-                }
-            }
-            window.addWindowFocusListener(focusListener)
-            onDispose { window.removeWindowFocusListener(focusListener) }
-        }
-
-        DisposableEffect(window) {
-            val stateListener = WindowStateListener { e ->
-                val iconified = (e.newState and Frame.ICONIFIED) != 0 && (e.oldState and Frame.ICONIFIED) == 0
-                if (iconified) {
-                    DesktopMainWindowPolicies.handleWindowIconified(
-                        trayInstalled = trayManager.isInstalled,
-                        minimizeToTrayEnabled = trayManager.isMinimizeToTrayEnabled(),
-                        onHideToTray = { SwingUtilities.invokeLater { isVisible = false } },
-                        onRelockImmediately = { store.relockOnHostDeactivated() },
-                    )
-                }
-            }
-            window.addWindowStateListener(stateListener)
-            onDispose { window.removeWindowStateListener(stateListener) }
-        }
-
         val savedRecordingPlaying by store.savedRecordingPlaying.collectAsState()
         val isPlaybackActiveForCursor = savedRecordingPlaying || uiState.singlePlayer.isSinglePlayerOpen ||
             (uiState.activeSection == NavSection.MULTI_VIEW && uiState.multiView.tileChannels.isNotEmpty())
         var fullscreenIdle by remember(fullscreenState.isFullscreen) { mutableStateOf(false) }
-        DesktopIdleCursorEffect(
+        DesktopWindowLifecycleAndInputEffects(
             window = window,
-            isFullscreen = fullscreenState.isFullscreen,
-            isPlaybackActive = isPlaybackActiveForCursor && isVisible && !windowState.isMinimized,
-            onIdleChanged = { fullscreenIdle = it },
+            services = services,
+            windowState = windowState,
+            fullscreenState = fullscreenState,
+            ioScope = ioScope,
+            desktopWindowIcons = desktopWindowIcons,
+            uiState = uiState,
+            savedRecordingPlaying = savedRecordingPlaying,
+            isPlaybackActiveForCursor = isPlaybackActiveForCursor,
+            isVisible = isVisible,
+            startFullscreen = startFullscreen,
+            activePaletteIsDark = activePalette.isDark,
+            smtcHandlingActiveProvider = smtcHandlingActiveProvider,
+            dispatchMediaKey = dispatchMediaKey,
+            onPrimaryWindowChanged = { primaryWindow = it },
+            onPrimaryFocusedChanged = { primaryFocused = it },
+            onSetVisible = { isVisible = it },
+            onFullscreenIdleChanged = { fullscreenIdle = it },
         )
-
-        // D-20: inactivity parental / Kids-settings auto-relock using monotonic clock and app-wide AWT input events.
-        val lastUserActivityMs = remember { AtomicLong(monotonicNowMs()) }
-        DisposableEffect(Unit) {
-            if (GraphicsEnvironment.isHeadless()) {
-                onDispose { }
-            } else {
-                val toolkit = Toolkit.getDefaultToolkit()
-                val activityListener = AWTEventListener { lastUserActivityMs.set(monotonicNowMs()) }
-                toolkit.addAWTEventListener(
-                    activityListener,
-                    AWTEvent.MOUSE_EVENT_MASK or
-                        AWTEvent.MOUSE_MOTION_EVENT_MASK or
-                        AWTEvent.MOUSE_WHEEL_EVENT_MASK or
-                        AWTEvent.KEY_EVENT_MASK,
-                )
-                onDispose { toolkit.removeAWTEventListener(activityListener) }
-            }
-        }
-        val idleRelockUnlocked = ParentalIdleRelockPolicy.hasUnlockedState(
-            parentUnlocked = uiState.parent.unlocked,
-            kidsSettingsUnlocked = uiState.kidsSettingsUnlocked,
-            activeProfileIsKids = uiState.activeProfile.isKidsProfile,
-        )
-        val idleRelockVideoPlaying = ParentalIdleRelockPolicy.isVideoPlaying(uiState)
-        val idleRelockPlaybackActive = idleRelockVideoPlaying || savedRecordingPlaying
-        LaunchedEffect(uiState.parentalIdleRelockMinutes, idleRelockUnlocked, idleRelockPlaybackActive) {
-            lastUserActivityMs.set(monotonicNowMs())
-            ParentalIdleRelockPolicy.runTimer(
-                minutes = uiState.parentalIdleRelockMinutes,
-                hasUnlockedState = idleRelockUnlocked,
-                playbackActive = idleRelockPlaybackActive,
-                nowMs = ::monotonicNowMs,
-                lastActivityMs = lastUserActivityMs::get,
-                relock = store::relockOnHostDeactivated,
-            )
-        }
-
-        DisposableEffect(window, store, isVisible) {
-            val mediaHook = if (Platform.isWindows() && isVisible) {
-                Win32MediaKeyHook.install(
-                    window = window,
-                    isSmtcHandlingActive = smtcHandlingActiveProvider,
-                    onMediaKey = dispatchMediaKey,
-                )
-            } else {
-                null
-            }
-            onDispose { mediaHook?.close() }
-        }
-
-        if (Platform.isWindows()) {
-            LaunchedEffect(window, activePalette.isDark, isVisible) {
-                if (isVisible) {
-                    Win32WindowStyle.applyTitlebarTheme(window, activePalette.isDark)
-                }
-            }
-        }
 
         val isMultiViewGridVisible by remember {
             derivedStateOf {

@@ -701,10 +701,6 @@ object WindowsRecordingStorage {
         return dir.isDirectory && dir.canWrite()
     }
 
-    /** The configured recording folder (or the default one), whether or not its volume is currently available. */
-    fun resolveConfiguredRootDir(paths: WindowsPlatformPaths, prefs: PreferencesStore): File =
-        configuredSafTreeDir(prefs) ?: paths.recordingsDir
-
     /** Folder the recording-folder picker opens in: the configured one, else its nearest existing ancestor. */
     fun resolvePickerInitialDir(paths: WindowsPlatformPaths, prefs: PreferencesStore): File =
         generateSequence(configuredSafTreeDir(prefs)) { it.parentFile }.firstOrNull { it.isDirectory }
@@ -1056,28 +1052,16 @@ object WindowsRecordingStorage {
         val ordered = ArrayList<File>()
         // Chronological order (Android `mediaParts` parity): the first capture writes into the recording
         // directory itself, failover rotations and resumed captures follow in session-1, session-2, ...
-        val topPlaylist = findPlayableHlsPlaylist(dir)
-        if (topPlaylist != null) {
-            ordered.add(topPlaylist)
-        } else {
-            ordered.addAll(
-                dir.listFiles { f -> f.isFile && isUnlinkedEntry(f) && isPlayableTsPart(f) }
-                    .orEmpty()
-                    .sortedWith(naturalFileComparator),
-            )
-        }
-        if (sessions.isNotEmpty()) {
-            for (session in sessions) {
-                val playlist = findPlayableHlsPlaylist(session)
-                if (playlist != null) {
-                    ordered.add(playlist)
-                } else {
-                    ordered.addAll(
-                        session.listFiles { f -> f.isFile && isUnlinkedEntry(f) && isPlayableTsPart(f) }
-                            .orEmpty()
-                            .sortedWith(naturalFileComparator),
-                    )
-                }
+        for (folder in listOf(dir) + sessions) {
+            val playlist = findPlayableHlsPlaylist(folder)
+            if (playlist != null) {
+                ordered.add(playlist)
+            } else {
+                ordered.addAll(
+                    folder.listFiles { f -> f.isFile && isUnlinkedEntry(f) && isPlayableTsPart(f) }
+                        .orEmpty()
+                        .sortedWith(naturalFileComparator),
+                )
             }
         }
         return ordered.distinctBy { it.canonicalPath }
@@ -1368,40 +1352,6 @@ object WindowsRecordingStorage {
             }
             SmbSizeResult.NotFound -> LeadingNasPartResult.Absent
             SmbSizeResult.Unreachable -> LeadingNasPartResult.Unreachable(rel)
-        }
-    }
-
-    /**
-     * D-24 / D04 (Android `resolvePlaybackUris` parity): a capture that started on the NAS and continued into local
-     * parts plays its NAS part first, then the local parts. Returns the NAS relative path that leads playback when
-     * [localFiles] exist and the NAS part is present OR temporarily unreachable (`sizeProbe` returns `null`), so
-     * local continuations NEVER shift into slot 0 during transient NAS outages. Returns `null` only when the NAS
-     * path is blank, target-mismatched, or confirmed absent/empty (`< MIN_VALID_TS_BYTES`, e.g. `0L`).
-     */
-    fun leadingNasPartRelativePath(
-        recording: Recording,
-        localFiles: List<File>,
-        smbConfig: SmbDvrConfig,
-        sizeProbe: (SmbDvrConfig, String) -> Long? = { cfg, rel ->
-            when (val res = SmbRecordingStorage.recordingSizeResult(cfg, rel)) {
-                is SmbSizeResult.Found -> res.bytes
-                SmbSizeResult.NotFound -> 0L
-                SmbSizeResult.Unreachable -> null
-            }
-        },
-    ): String? {
-        if (localFiles.isEmpty()) return null
-        val rel = recording.smbRelativePath?.takeIf { it.isNotBlank() } ?: return null
-        if (!smbConfig.isConfigured || !recording.matchesSmbConfig(smbConfig)) return null
-        val bytes = try {
-            sizeProbe(smbConfig, rel)
-        } catch (_: Throwable) {
-            null
-        }
-        return when {
-            bytes == null -> rel
-            bytes >= Recording.MIN_VALID_TS_BYTES -> rel
-            else -> null
         }
     }
 

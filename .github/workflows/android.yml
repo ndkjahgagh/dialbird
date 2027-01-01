@@ -152,28 +152,7 @@ jobs:
       - name: Check and upload JVM crash logs
         if: failure()
         working-directory: .
-        run: |
-          python3 -B - <<'PY'
-          import pathlib, re, shutil
-          out = pathlib.Path("android/build/crash-logs")
-          secret_re = re.compile(
-              r"(?:(?:X-Plex-Token|X-Emby-Token|X-MediaBrowser-Token|api_key|Authorization|Cookie|Set-Cookie|password|pass|token)\s*[=:]\s*[^\s,\"']{4,}"
-              r"|\bBearer\s+[A-Za-z0-9._~+/=-]{6,}"
-              r"|https?://[^/\s:@]+:[^/\s@]+@)",
-              re.I,
-          )
-          copied = 0
-          for p in pathlib.Path(".").rglob("hs_err_pid*.log"):
-              text = p.read_text(encoding="utf-8", errors="replace")
-              if secret_re.search(text):
-                  print(f"::warning::Skipping crash log {p} (potential credential pattern matched)")
-                  continue
-              out.mkdir(parents=True, exist_ok=True)
-              rel_name = "__".join(p.relative_to(".").parts)
-              shutil.copy2(p, out / rel_name)
-              copied += 1
-          print(f"Crash logs cleared for upload: {copied}")
-          PY
+        run: python3 -B android/scripts/ci_guards.py crash-logs
 
       - name: Upload cleared crash logs
         if: failure()
@@ -236,38 +215,16 @@ jobs:
 
       - name: Run Windows KMP, Desktop & DVR Agent JVM tests
         run: |
-          $repoRoot = (Resolve-Path "..").Path
-          $substDrive = $null
-          $workDir = (Get-Location).Path
-          try {
-            if ($workDir.Contains(",")) {
-              $used = [System.IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1).ToUpperInvariant() }
-              $free = @('Z', 'Y', 'X', 'W', 'V', 'U', 'T', 'S') | Where-Object { $_ -notin $used } | Select-Object -First 1
-              if (-not $free) { throw "No free drive letter for subst" }
-              $substDrive = "${free}:"
-              cmd.exe /c "subst $substDrive `"$repoRoot`"" | Out-Null
-              $workDir = "$substDrive\android"
-            }
-            Push-Location $workDir
-            try {
-              .\gradlew.bat --no-daemon --max-workers=2 --stacktrace --continue `
-                :core-data:jvmTest `
-                :core-vm:jvmTest `
-                :dvr-agent:test `
-                :app-desktop:test
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            } finally {
-              Pop-Location
-            }
-          } finally {
-            if ($substDrive) { cmd.exe /c "subst $substDrive /D" 2>$null | Out-Null }
-          }
+          .\gradlew.bat --no-daemon --max-workers=2 --stacktrace --continue `
+            :core-data:jvmTest `
+            :core-vm:jvmTest `
+            :dvr-agent:test `
+            :app-desktop:test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Require native libmpv tests to execute
         run: |
-          python -B scripts/require_executed_tests.py app-desktop/build/test-results/test `
-            --require LibMpvPlaybackEngineIntegrationTest LibMpvLifecycleAndHttpStatusTest V340RemediationDesktopTest Wave6ADesktopEngineAndWasapiTest WindowsSavedRecordingPlayerTest `
-            --warn-skipped V343DesktopGlReadbackOrientationTest
+          python -B scripts/require_executed_tests.py app-desktop/build/test-results/test --preset windows-mpv
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows test reports
@@ -284,28 +241,7 @@ jobs:
       - name: Check and upload Windows JVM crash logs
         if: failure()
         working-directory: .
-        run: |
-          @'
-          import pathlib, re, shutil
-          out = pathlib.Path("android/build/crash-logs")
-          secret_re = re.compile(
-              r"(?:(?:X-Plex-Token|X-Emby-Token|X-MediaBrowser-Token|api_key|Authorization|Cookie|Set-Cookie|password|pass|token)\s*[=:]\s*[^\s,\"']{4,}"
-              r"|\bBearer\s+[A-Za-z0-9._~+/=-]{6,}"
-              r"|https?://[^/\s:@]+:[^/\s@]+@)",
-              re.I,
-          )
-          copied = 0
-          for p in pathlib.Path(".").rglob("hs_err_pid*.log"):
-              text = p.read_text(encoding="utf-8", errors="replace")
-              if secret_re.search(text):
-                  print(f"::warning::Skipping crash log {p} (potential credential pattern matched)")
-                  continue
-              out.mkdir(parents=True, exist_ok=True)
-              rel_name = "__".join(p.relative_to(".").parts)
-              shutil.copy2(p, out / rel_name)
-              copied += 1
-          print(f"Crash logs cleared for upload: {copied}")
-          '@ | python -B -
+        run: python -B android/scripts/ci_guards.py crash-logs
 
       - name: Upload cleared Windows crash logs
         if: failure()
@@ -347,20 +283,7 @@ jobs:
             :dvr-agent:jar :dvr-agent:test :app-desktop:jar :app-desktop:check
 
       - name: Require desktop and DVR tests to have run
-        run: |
-          python3 -B - <<'PY'
-          from pathlib import Path
-          import xml.etree.ElementTree as ET
-
-          for module in ("app-desktop", "dvr-agent"):
-              reports = Path(module, "build/test-results/test").glob("TEST-*.xml")
-              suites = [ET.parse(report).getroot() for report in reports]
-              skipped = sum(int(s.get("skipped", 0)) for s in suites)
-              executed = sum(int(s.get("tests")) for s in suites) - skipped
-              print(f"{module}: {executed} executed, {skipped} skipped")
-              if executed < 1:
-                  raise SystemExit(f"No tests executed for {module}")
-          PY
+        run: python3 -B scripts/require_executed_tests.py --any-executed app-desktop/build/test-results/test dvr-agent/build/test-results/test
 
       - name: Build unsigned macOS DMG packaging smoke check
         run: |

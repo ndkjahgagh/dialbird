@@ -688,22 +688,18 @@ open class SmbLoopbackHttpProxy(
             val right = spec.substring(dashIdx + 1).trim()
             if (left.isEmpty()) {
                 val suffix = right.toLongOrNull() ?: return null
-                if (suffix <= 0L || fileSize <= 0L) return null
+                if (suffix <= 0L) return null
                 val start = (fileSize - suffix).coerceAtLeast(0L)
                 return ByteRangeSpec(start = start, endInclusive = fileSize - 1L)
             }
             val start = left.toLongOrNull() ?: return null
-            if (start < 0L) return null
+            if (start < 0L || start >= fileSize) return null
             if (right.isEmpty()) {
-                if (fileSize > 0L && start >= fileSize) return null
-                val end = if (fileSize > 0L) fileSize - 1L else start
-                return ByteRangeSpec(start = start, endInclusive = end)
+                return ByteRangeSpec(start = start, endInclusive = fileSize - 1L)
             }
             val reqEnd = right.toLongOrNull() ?: return null
             if (reqEnd < start) return null
-            if (fileSize > 0L && start >= fileSize) return null
-            val clampedEnd = if (fileSize > 0L) minOf(reqEnd, fileSize - 1L) else reqEnd
-            return ByteRangeSpec(start = start, endInclusive = clampedEnd)
+            return ByteRangeSpec(start = start, endInclusive = minOf(reqEnd, fileSize - 1L))
         }
 
         fun contentTypeForPath(path: String): String = when (path.substringAfterLast('.', "").lowercase(Locale.US)) {

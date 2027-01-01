@@ -42,14 +42,12 @@ import androidx.compose.ui.unit.dp
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.i18n.ComposeResourceStrings
-import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.ui.onboarding.ModulesStep
 import com.dialbird.app.ui.settings.cards.AppearanceSettingsCard
 import com.dialbird.app.ui.theme.AppThemeMode
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.CinemaGlassLightPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.common_auto
@@ -238,26 +236,22 @@ class HomeNavSettingsRemediationTest {
         val errorText = runBlocking {
             getString(ComposeResourceStrings.environmentForTag("en"), Res.string.modules_at_least_one_required)
         }
-        setContent {
-            ProvideAppResourceLocale(Locale.ENGLISH) {
-                DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
-                    Box(Modifier.size(480.dp, 640.dp)) {
-                        ModulesStep(
-                            firstFocus = remember { FocusRequester() },
-                            modules = EnabledAppModules(
-                                iptvLive = false,
-                                sportsHub = false,
-                                dvrRecordings = false,
-                                iptvVod = false,
-                                plex = false,
-                                jellyfin = false,
-                            ),
-                            showValidationError = true,
-                            validationErrorSeq = 1,
-                            onUpdateModules = {},
-                        )
-                    }
-                }
+        setDialbirdContent(palette = CinemaGlassLightPalette, withResourceLocale = true) {
+            Box(Modifier.size(480.dp, 640.dp)) {
+                ModulesStep(
+                    firstFocus = remember { FocusRequester() },
+                    modules = EnabledAppModules(
+                        iptvLive = false,
+                        sportsHub = false,
+                        dvrRecordings = false,
+                        iptvVod = false,
+                        plex = false,
+                        jellyfin = false,
+                    ),
+                    showValidationError = true,
+                    validationErrorSeq = 1,
+                    onUpdateModules = {},
+                )
             }
         }
         waitForIdle()
@@ -282,27 +276,23 @@ class HomeNavSettingsRemediationTest {
                     getString(DialbirdNavPolicy.navLabelRes(NavSection.HOME, state.enabledModules, compact = false))
                 }
                 val settings = runBlocking { getString(Res.string.nav_settings) }
-                setContent {
-                    ProvideAppResourceLocale(Locale.ENGLISH) {
-                        DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
-                            // A D-pad starts in keyboard mode. Touch-mode selectable tabs reject focus.
-                            val remote = remember {
-                                object : InputModeManager {
-                                    override val inputMode = InputMode.Keyboard
-                                    override fun requestInputMode(inputMode: InputMode) = inputMode == InputMode.Keyboard
-                                }
-                            }
-                            CompositionLocalProvider(LocalIsTvDevice provides true, LocalInputModeManager provides remote) {
-                                Column(Modifier.size(960.dp, 540.dp)) {
-                                    ReimaginedHeader(
-                                        state = state, store = store, sections = listOf(NavSection.HOME, NavSection.SETTINGS),
-                                        selected = selected.value, requesters = tabs, entry = entry,
-                                        activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                        hasSyncError = false, hasSources = false, compact = false,
-                                    )
-                                    Box(Modifier.size(60.dp).testTag("settings-entry").focusRequester(entry).focusable())
-                                }
-                            }
+                setDialbirdContent(palette = CinemaGlassLightPalette, withResourceLocale = true) {
+                    // A D-pad starts in keyboard mode. Touch-mode selectable tabs reject focus.
+                    val remote = remember {
+                        object : InputModeManager {
+                            override val inputMode = InputMode.Keyboard
+                            override fun requestInputMode(inputMode: InputMode) = inputMode == InputMode.Keyboard
+                        }
+                    }
+                    CompositionLocalProvider(LocalIsTvDevice provides true, LocalInputModeManager provides remote) {
+                        Column(Modifier.size(960.dp, 540.dp)) {
+                            ReimaginedHeader(
+                                state = state, store = store, sections = listOf(NavSection.HOME, NavSection.SETTINGS),
+                                selected = selected.value, requesters = tabs, entry = entry,
+                                activeTimeZone = TimeZone.getTimeZone("UTC"),
+                                hasSyncError = false, hasSources = false, compact = false,
+                            )
+                            Box(Modifier.size(60.dp).testTag("settings-entry").focusRequester(entry).focusable())
                         }
                     }
                 }
@@ -345,26 +335,20 @@ class HomeNavSettingsRemediationTest {
                 enabledModules = EnabledAppModules(iptvLive = true, plex = true),
             )
             runComposeUiTest {
-                setContent {
-                    ProvideAppResourceLocale(Locale.ENGLISH) {
-                        DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
-                            CompositionLocalProvider(LocalIsTvDevice provides false) {
-                                Box(Modifier.size(1440.dp, 720.dp)) {
-                                    ReimaginedHeader(
-                                        state = guideState,
-                                        store = store,
-                                        sections = sections,
-                                        selected = NavSection.TV_GUIDE,
-                                        requesters = requesters,
-                                        entry = remember { FocusRequester() },
-                                        activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                        hasSyncError = false,
-                                        hasSources = false,
-                                        compact = false,
-                                    )
-                                }
-                            }
-                        }
+                setDialbirdContent(palette = CinemaGlassLightPalette, withResourceLocale = true) {
+                    Box(Modifier.size(1440.dp, 720.dp)) {
+                        ReimaginedHeader(
+                            state = guideState,
+                            store = store,
+                            sections = sections,
+                            selected = NavSection.TV_GUIDE,
+                            requesters = requesters,
+                            entry = remember { FocusRequester() },
+                            activeTimeZone = TimeZone.getTimeZone("UTC"),
+                            hasSyncError = false,
+                            hasSources = false,
+                            compact = false,
+                        )
                     }
                 }
                 waitForIdle()
@@ -404,17 +388,13 @@ class HomeNavSettingsRemediationTest {
                 themeDarkStartMin = 7 * 60 + 30,
             )
             runComposeUiTest {
-                setContent {
-                    ProvideAppResourceLocale(Locale.ENGLISH) {
-                        DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
-                            Box(Modifier.size(800.dp, 900.dp)) {
-                                AppearanceSettingsCard(
-                                    state = cardState,
-                                    viewModel = store,
-                                    activeLocale = Locale.ENGLISH,
-                                )
-                            }
-                        }
+                setDialbirdContent(palette = CinemaGlassLightPalette, withResourceLocale = true) {
+                    Box(Modifier.size(800.dp, 900.dp)) {
+                        AppearanceSettingsCard(
+                            state = cardState,
+                            viewModel = store,
+                            activeLocale = Locale.ENGLISH,
+                        )
                     }
                 }
                 waitForIdle()

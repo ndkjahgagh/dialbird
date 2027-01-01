@@ -1,6 +1,5 @@
 package com.dialbird.app.ui.settings
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
@@ -20,47 +19,14 @@ import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.runComposeUiTest
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.data.config.InMemoryPreferencesStore
-import com.dialbird.app.data.config.InMemorySecretStore
-import com.dialbird.app.data.config.ParentalControls
-import com.dialbird.app.data.config.ResolvedPlaybackRequest
-import com.dialbird.app.data.db.DialbirdDatabase
-import com.dialbird.app.player.BroadcastLoudnessMode
-import com.dialbird.app.player.StreamDiagnosticsSnapshot
-import com.dialbird.app.player.TrackType
-import com.dialbird.app.player.VideoDecoderMode
-import com.dialbird.app.player.api.PlaybackEngine
-import com.dialbird.app.player.api.PlaybackEngineListener
-import com.dialbird.app.player.api.PlayerSlotHandle
-import com.dialbird.app.player.api.PlayerSlotState
-import com.dialbird.app.player.api.SlotPlaybackConfig
-import com.dialbird.app.sports.EspnFetchSnapshot
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformUiBridge
-import com.dialbird.app.ui.ProvidePlatformBackHost
 import com.dialbird.app.ui.dialbirdRepeatCount
 import com.dialbird.app.ui.resetJvmKeyRepeatState
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
-import com.dialbird.app.vm.core.EspnFetcher
-import com.dialbird.app.vm.core.JvmStorePlatformHost
+import com.dialbird.app.ui.withTestDialbirdStore
 import com.dialbird.shared.ui.generated.resources.*
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
-import kotlinx.coroutines.test.setMain
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.jetbrains.compose.resources.getString
 import org.junit.After
@@ -69,12 +35,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
-import java.io.File
-import java.nio.file.Files
 import java.util.Locale
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import com.dialbird.app.ui.setDialbirdContent
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class, ExperimentalCoroutinesApi::class)
 class ParentPinDialogTest {
@@ -94,17 +57,8 @@ class ParentPinDialogTest {
             val confirmHeader = runBlocking { getString(Res.string.parental_confirm_pin_label) }
             var dismissals = 0
 
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            ParentPinDialog(store = store, create = true) { dismissals++ }
-                        }
-                    }
-                }
+            setDialbirdContent(isTv = true) {
+                ParentPinDialog(store = store, create = true) { dismissals++ }
             }
             waitForIdle()
 
@@ -142,17 +96,8 @@ class ParentPinDialogTest {
             val cancelLbl = runBlocking { getString(Res.string.common_cancel) }
             val closeLbl = runBlocking { getString(Res.string.common_close) }
 
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            ParentPinDialog(store = store, create = true) {}
-                        }
-                    }
-                }
+            setDialbirdContent(isTv = true) {
+                ParentPinDialog(store = store, create = true) {}
             }
             waitForIdle()
 
@@ -227,15 +172,8 @@ class ParentPinDialogTest {
             }
 
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides fakeBridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            ParentPinDialog(store = store, create = false) { dismissals++ }
-                        }
-                    }
+                DialbirdUiTestHost(platformUi = fakeBridge) {
+                    ParentPinDialog(store = store, create = false) { dismissals++ }
                 }
             }
 
@@ -287,101 +225,24 @@ class ParentPinDialogTest {
         seedPin: String? = null,
         block: (DialbirdStore) -> Unit,
     ) {
-        val prevLocale = Locale.getDefault()
-        val mainExecutor: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-parent-pin-test") }
-        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
-        var mainSet = false
-        var tempDir: File? = null
-        var db: DialbirdDatabase? = null
-        var parentScope: CoroutineScope? = null
-        var store: DialbirdStore? = null
-        try {
-            Locale.setDefault(Locale.ENGLISH)
-            Dispatchers.setMain(mainDispatcher)
-            mainSet = true
-            val createdDir = Files.createTempDirectory("dialbird-parent-pin-").toFile().also { tempDir = it }
-            val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
-            val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
-            val prefs = InMemoryPreferencesStore().apply {
-                edit(commit = true) {
-                    putBoolean("onboarding_completed", true)
+        withTestDialbirdStore(
+            seedDefaultSource = false,
+            threadName = "dialbird-parent-pin-test",
+            tempDirPrefix = "dialbird-parent-pin-",
+            configurePrefs = { prefs ->
+                prefs.edit(commit = true) {
                     putBoolean("sync_on_launch", false)
                     putBoolean("bg_sync_enabled", false)
                 }
-                configurePrefs(this)
-            }
-            val parental = ParentalControls(prefs)
-            if (seedPin != null) {
-                parental.setPin(seedPin)
-            }
-            val createdStore = DialbirdStore(
-                parentScope = activeScope,
-                prefs = prefs,
-                parental = parental,
-                secretStore = InMemorySecretStore(),
-                dbProvider = { openedDb },
-                playbackEngine = noOpPlaybackEngine(),
-                storePlatform = JvmStorePlatformHost(),
-                espnFetcher = noOpEspnFetcher(),
-                mainImmediate = mainDispatcher,
-            ).also { store = it }
-            runBlocking {
-                withTimeout(10_000) {
-                    createdStore.uiState.first { it.hasLoadedCatalog }
+                configurePrefs(prefs)
+            },
+            configureParental = { parental ->
+                if (seedPin != null) {
+                    parental.setPin(seedPin)
                 }
-            }
-            block(createdStore)
-        } finally {
-            runCatching { store?.onCleared() }
-            runCatching {
-                runBlocking {
-                    withContext(NonCancellable) {
-                        parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
-                    }
-                }
-            }
-            runCatching { db?.close() }
-            if (mainSet) {
-                runCatching { Dispatchers.resetMain() }
-            }
-            runCatching { mainExecutor.shutdownNow() }
-            runCatching { tempDir?.deleteRecursively() }
-            Locale.setDefault(prevLocale)
+            },
+        ) { store, _ ->
+            block(store)
         }
-    }
-
-    private fun noOpEspnFetcher(): EspnFetcher = EspnFetcher { _, _, _, _, _ ->
-        EspnFetchSnapshot(
-            scoreboardEventsByLeague = emptyMap(),
-            teamSchedules = emptyMap(),
-            allEvents = emptyList(),
-            scoresStale = false,
-            lastSuccessEpochSec = 0.0,
-        )
-    }
-
-    private fun noOpPlaybackEngine(): PlaybackEngine = object : PlaybackEngine {
-        private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
-        private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
-        override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
-        override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
-            override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) = Unit
-            override fun play() = Unit
-            override fun pause() = Unit
-            override fun seekTo(positionMs: Long) = Unit
-            override fun stop() = Unit
-            override fun setVolume(volume: Float) = Unit
-            override fun setPlaybackSpeed(speed: Float) = Unit
-            override fun setAudioDelayMs(delayMs: Long) = Unit
-            override fun setLoudnessMode(mode: BroadcastLoudnessMode) = Unit
-            override fun selectTrack(type: TrackType, trackId: String?) = Unit
-            override fun setVideoDecoderOverride(mode: VideoDecoderMode?) = Unit
-            override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
-        }
-        override fun releaseSlot(slotId: Int) = Unit
-        override fun supportsSoftwareVideoDecoder(): Boolean = false
-        override fun recommendedMaxMultiViewSlots(): Int = 2
-        override fun addListener(listener: PlaybackEngineListener) { listeners.addIfAbsent(listener) }
-        override fun removeListener(listener: PlaybackEngineListener) { listeners.remove(listener) }
     }
 }

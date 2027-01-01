@@ -19,7 +19,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -54,8 +56,10 @@ import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.shortLabelRes
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.PrimaryActionKind
+import com.dialbird.app.sports.selectHealthyFeedIndex
 import com.dialbird.app.ui.ReminderAlarmNotice
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.SnapshotKey
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.DialbirdAccentText
@@ -70,7 +74,6 @@ import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
-import java.util.Locale
 import java.util.TimeZone
 
 internal val SportsSubTabShape = RoundedCornerShape(8.dp)
@@ -139,6 +142,79 @@ internal fun GameEventItem.canAddLiveGame(state: MainUiState): Boolean =
 internal fun GameEventItem.hasTvMultiViewAction(state: MainUiState): Boolean =
     state.isTvDevice && canAddLiveGame(state)
 
+internal fun GameEventItem.canOpenBoxScore(allowBoxScore: Boolean): Boolean =
+    allowBoxScore && (isLive || isCompleted) && league.isNotBlank() &&
+        (espnEventId.isNotBlank() || gameId.isNotBlank())
+
+internal fun GameEventItem.canOpenBoxScore(state: MainUiState): Boolean =
+    canOpenBoxScore(allowBoxScore = !state.effectiveParentRules.restricted)
+
+internal fun GameEventItem.liveMultiViewAction(
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    onPickBroadcast: (GameEventItem) -> Unit,
+): (() -> Unit)? = if (canAddLiveGame(state)) {
+    {
+        if (feeds.size == 1) viewModel.addGameToMultiView(this, 0)
+        else onPickBroadcast(this)
+    }
+} else null
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun SportsPullToRefreshContainer(
+    isTvDevice: Boolean,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    if (!isTvDevice) {
+        PullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = onRefresh,
+            modifier = modifier,
+        ) { content() }
+    } else {
+        Box(modifier) { content() }
+    }
+}
+
+@Composable
+internal fun SportsBroadcastPickerHost(
+    game: GameEventItem?,
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    feedOfflineToast: String,
+    onOpenGame: (GameEventItem, Int) -> Unit,
+    onOpenBoxScore: (GameEventItem) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val g = game ?: return
+    val recIdx = selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds)
+    BroadcastPickerDialog(
+        title = g.title.ifBlank { g.shortTitle },
+        feeds = g.feeds,
+        recommendedIndex = recIdx,
+        activeIndex = recIdx,
+        isInPlayer = false,
+        unhealthyIds = state.unhealthyChannelIds,
+        onSelectFeed = { idx ->
+            onDismiss()
+            onOpenGame(g, idx)
+        },
+        onOfflineSelected = { viewModel.showToast(feedOfflineToast) },
+        onAddToMultiView = if (g.canAddLiveGame(state)) ({ idx ->
+            if (viewModel.playback.addLiveChannelToMultiView(g.feeds[idx].channelId)) onDismiss()
+        }) else null,
+        onOpenBoxScore = if (g.canOpenBoxScore(state)) ({
+            onDismiss()
+            onOpenBoxScore(g)
+        }) else null,
+        onDismiss = onDismiss,
+    )
+}
+
 @Composable
 internal fun restoredSportsFocus(restore: Boolean, viewModel: DialbirdStore): Modifier {
     val requester = remember { FocusRequester() }
@@ -165,9 +241,9 @@ fun SportsScreen(
     val projection by androidx.compose.runtime.key(state.effectiveParentRules, state.activeProfile.id) {
         produceState<Pair<Map<String, ChannelEntity>, List<GameEventItem>>?>(
             initialValue = null,
-            state.visibleChannels,
-            state.sources,
-            state.providerEvents,
+            SnapshotKey(state.visibleChannels),
+            SnapshotKey(state.sources),
+            SnapshotKey(state.providerEvents),
         ) {
             value = withContext(Dispatchers.Default) {
                 val enabledSourceIds = state.sources.filter { it.enabled }.mapTo(HashSet()) { it.id }

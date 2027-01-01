@@ -1,6 +1,7 @@
 package com.dialbird.app.ui.sports
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -63,7 +64,6 @@ fun BroadcastPickerDialog(
     val listState = rememberLazyListState()
     val safeActive = activeIndex.coerceIn(0, (feeds.size - 1).coerceAtLeast(0))
     val targetIdx = if (isInPlayer) safeActive else recommendedIndex.coerceIn(0, (feeds.size - 1).coerceAtLeast(0))
-    val hasFooterActions = onOpenBoxScore != null
     val stableFeedKeys = remember(feeds) {
         val seen = HashMap<String, Int>(feeds.size)
         feeds.map { feed ->
@@ -81,21 +81,17 @@ fun BroadcastPickerDialog(
         closeFocusRequester = activeFocusRequester.takeIf { feeds.isEmpty() },
         initialFocusRequester = activeFocusRequester.takeIf { feeds.isEmpty() },
         autoFocusCloseOnTv = feeds.isEmpty(),
-        footer = if (hasFooterActions) ({
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (onOpenBoxScore != null) {
+        footer = onOpenBoxScore?.let { openBoxScore ->
+            {
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
                     DialbirdActionPill(
                         label = stringResource(Res.string.sports_box_score_button),
                         accentTint = DialbirdAccentText,
-                        onClick = onOpenBoxScore,
+                        onClick = openBoxScore,
                     )
                 }
             }
-        }) else null,
+        },
     ) {
         Text(title, color = DialbirdTextMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
 

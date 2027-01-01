@@ -26,6 +26,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,6 +52,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -61,6 +63,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.DialbirdStore
@@ -70,6 +73,7 @@ import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.ui.DialbirdPlayGlyph
+import com.dialbird.app.ui.SnapshotKey
 import com.dialbird.app.ui.dialbirdIsCanceled
 import com.dialbird.app.ui.isEscapeKey
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
@@ -196,24 +200,101 @@ internal fun computeMiniGuideBaseChannels(
     )
 }
 
-internal fun computeMiniGuideGroupChannels(
+internal fun computeMiniGuideFastFilteredState(
     base: MiniGuideBaseChannels,
     favoritesOnly: Boolean,
     selectedGroup: String?,
+): MiniGuideFilteredState? {
+    if (!base.isReady || (!favoritesOnly && selectedGroup != null)) return null
+    return MiniGuideFilteredState(
+        groupChannels = if (favoritesOnly) base.favorites else base.allChannels,
+        activeIdx = if (favoritesOnly) base.favoriteIndex else base.activeIndex,
+        isReady = true,
+        filterKey = favoritesOnly to selectedGroup,
+    )
+}
+
+internal fun computeMiniGuideGroupChannels(
+    base: MiniGuideBaseChannels,
+    selectedGroup: String,
     activeChannelId: String,
 ): MiniGuideFilteredState {
-    val groupChannels = when {
-        favoritesOnly -> base.favorites
-        selectedGroup == null -> base.allChannels
-        else -> base.allChannels.filter { it.bucket == selectedGroup }
-    }
+    val groupChannels = base.allChannels.filter { it.bucket == selectedGroup }
     val activeIdx = groupChannels.indexOfFirst { it.channelId == activeChannelId }.coerceAtLeast(0)
     return MiniGuideFilteredState(
         groupChannels = groupChannels,
         activeIdx = activeIdx,
         isReady = base.isReady,
-        filterKey = favoritesOnly to selectedGroup,
+        filterKey = false to selectedGroup,
     )
+}
+
+private fun Modifier.playerSheetChrome(shape: Shape, onDismiss: () -> Unit): Modifier = this
+    .clip(shape)
+    .background(PlayerSheetBackdrop)
+    .pointerInput(Unit) { detectTapGestures(onTap = { }, onDoubleTap = { }) }
+    .border(1.dp, PlayerBorderSubtle, shape)
+    .onPreviewKeyEvent { ev ->
+        if (ev.isEscapeKey()) {
+            if (ev.type == KeyEventType.KeyUp && !ev.dialbirdIsCanceled) onDismiss()
+            true
+        } else {
+            false
+        }
+    }
+
+@Composable
+private fun PlayerSheetHeader(
+    title: String,
+    titleColor: Color,
+    titleFontSize: TextUnit,
+    closeFocus: FocusRequester,
+    onDismiss: () -> Unit,
+    titleModifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            title,
+            modifier = titleModifier.weight(1f).semantics { heading() },
+            color = titleColor,
+            fontSize = titleFontSize,
+            fontWeight = FontWeight.Bold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        DialbirdActionPill(label = stringResource(Res.string.common_close), focusRequester = closeFocus, onClick = onDismiss)
+    }
+    Box(Modifier.fillMaxWidth().height(1.dp).background(PlayerDividerHairline))
+}
+
+@Composable
+private fun PlayerEpgProgressBar(
+    program: EpgProgramEntity,
+    nowSecState: State<Long>,
+    isActive: Boolean,
+) {
+    val barFill = if (isActive) PlayerLiveGreen else PlayerAccent
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.5.dp)
+                .drawBehind {
+                    val frac = ((nowSecState.value - program.startEpochSec).toFloat() /
+                        (program.endEpochSec - program.startEpochSec).toFloat()).coerceIn(0f, 1f)
+                    val r = size.height / 2f
+                    drawRoundRect(Color(0x33FFFFFF), cornerRadius = CornerRadius(r, r))
+                    val w = (size.width * frac).coerceAtLeast(0f)
+                    if (w > 0f) {
+                        drawRoundRect(barFill, size = Size(w, size.height), cornerRadius = CornerRadius(r, r))
+                    }
+                },
+        )
+    }
 }
 
 internal fun resolveRecentChannels(
@@ -260,14 +341,14 @@ internal fun PlayerMiniGuide(
         else -> (maxWidth * 0.64f).coerceIn(400.dp, 620.dp)
     }
 
-    val visiblePositions = remember(viewModel, visibleChannels) { viewModel.visiblePositions(visibleChannels) }
+    val visiblePositions = remember(viewModel, SnapshotKey(visibleChannels)) { viewModel.visiblePositions(visibleChannels) }
     val fastBaseChannels = remember(
-        visibleChannels,
-        unhealthyChannelIds,
+        SnapshotKey(visibleChannels),
+        SnapshotKey(unhealthyChannelIds),
         showUnhealthyFeeds,
-        favoriteIds,
+        SnapshotKey(favoriteIds),
         activeChannelId,
-        visiblePositions,
+        SnapshotKey(visiblePositions),
     ) {
         computeMiniGuideUnfilteredBaseOrNull(
             visibleChannels = visibleChannels,
@@ -281,10 +362,10 @@ internal fun PlayerMiniGuide(
     // UI-PB-P2-1 / AND-PERF-1: Synchronous fast-path when unfiltered; offload O(20k) unhealthy filtering otherwise.
     val asyncBaseChannels by produceState(
         initialValue = fastBaseChannels ?: MiniGuideBaseChannels(isReady = visibleChannels.isEmpty()),
-        visibleChannels,
-        unhealthyChannelIds,
+        SnapshotKey(visibleChannels),
+        SnapshotKey(unhealthyChannelIds),
         showUnhealthyFeeds,
-        favoriteIds,
+        SnapshotKey(favoriteIds),
         activeChannelId,
         fastBaseChannels,
     ) {
@@ -314,13 +395,7 @@ internal fun PlayerMiniGuide(
     }
 
     val fastFilteredState = remember(baseChannels, favoritesOnly, effectiveSelectedGroup) {
-        if (!baseChannels.isReady || (!favoritesOnly && effectiveSelectedGroup != null)) null
-        else MiniGuideFilteredState(
-            groupChannels = if (favoritesOnly) baseChannels.favorites else baseChannels.allChannels,
-            activeIdx = if (favoritesOnly) baseChannels.favoriteIndex else baseChannels.activeIndex,
-            isReady = true,
-            filterKey = favoritesOnly to effectiveSelectedGroup,
-        )
+        computeMiniGuideFastFilteredState(baseChannels, favoritesOnly, effectiveSelectedGroup)
     }
     val asyncFilteredState by produceState(
         initialValue = fastFilteredState ?: MiniGuideFilteredState(isReady = false),
@@ -334,14 +409,14 @@ internal fun PlayerMiniGuide(
             value = fastFilteredState
             return@produceState
         }
-        if (!baseChannels.isReady) {
+        val group = effectiveSelectedGroup
+        if (!baseChannels.isReady || group == null) {
             value = MiniGuideFilteredState(isReady = false)
         } else {
             value = withContext(Dispatchers.Default) {
                 computeMiniGuideGroupChannels(
                     base = baseChannels,
-                    favoritesOnly = favoritesOnly,
-                    selectedGroup = effectiveSelectedGroup,
+                    selectedGroup = group,
                     activeChannelId = activeChannelId,
                 )
             }
@@ -448,41 +523,19 @@ internal fun PlayerMiniGuide(
             .align(if (useSideDrawer) Alignment.CenterEnd else Alignment.CenterStart)
             .padding(horizontal = if (useSideDrawer) 14.dp else 0.dp, vertical = if (useSideDrawer) 12.dp else 0.dp)
             .width(drawerWidth).fillMaxHeight()
-            .clip(drawerShape)
-            .background(PlayerSheetBackdrop)
-            .pointerInput(Unit) { detectTapGestures(onTap = { }, onDoubleTap = { }) }
-            .border(1.dp, PlayerBorderSubtle, drawerShape)
+            .playerSheetChrome(drawerShape, onDismiss)
             .focusGroup()
-            .onPreviewKeyEvent { ev ->
-                if (ev.isEscapeKey()) {
-                    if (ev.type == KeyEventType.KeyUp && !ev.dialbirdIsCanceled) {
-                        onDismiss()
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                stringResource(Res.string.player_mini_guide),
-                Modifier.weight(1f).padding(end = 8.dp).semantics { heading() },
-                color = PlayerWhite,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            DialbirdActionPill(label = stringResource(Res.string.common_close), focusRequester = closeFocus, onClick = onDismiss)
-        }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(PlayerDividerHairline))
+        PlayerSheetHeader(
+            title = stringResource(Res.string.player_mini_guide),
+            titleColor = PlayerWhite,
+            titleFontSize = 18.sp,
+            closeFocus = closeFocus,
+            onDismiss = onDismiss,
+            titleModifier = Modifier.padding(end = 8.dp),
+        )
         if (filtersAbove) {
             LazyRow(
                 modifier = Modifier.selectableGroup(),
@@ -570,28 +623,7 @@ internal fun PlayerMiniGuide(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 currentProg?.takeIf { it.endEpochSec > it.startEpochSec }?.let { prog ->
-                                    val barFill = if (isCurrent) PlayerLiveGreen else PlayerAccent
-                                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(2.5.dp)
-                                                .drawBehind {
-                                                    val frac = ((nowSecState.value - prog.startEpochSec).toFloat() /
-                                                        (prog.endEpochSec - prog.startEpochSec).toFloat()).coerceIn(0f, 1f)
-                                                    val r = size.height / 2f
-                                                    drawRoundRect(Color(0x33FFFFFF), cornerRadius = CornerRadius(r, r))
-                                                    val w = (size.width * frac).coerceAtLeast(0f)
-                                                    if (w > 0f) {
-                                                        drawRoundRect(
-                                                            barFill,
-                                                            size = Size(w, size.height),
-                                                            cornerRadius = CornerRadius(r, r),
-                                                        )
-                                                    }
-                                                },
-                                        )
-                                    }
+                                    PlayerEpgProgressBar(program = prog, nowSecState = nowSecState, isActive = isCurrent)
                                 }
                                 // Keep row height independent of transient TV focus.
                                 if (chProgs.isNotEmpty() || !useSideDrawer) {
@@ -643,7 +675,7 @@ internal fun PlayerRecentChannelsStrip(
     val recState by produceState(
         initialValue = RecentStripState(channels = emptyList(), isReady = recentChannelIds.isEmpty()),
         recentChannelIds,
-        visibleChannels,
+        SnapshotKey(visibleChannels),
     ) {
         value = if (recentChannelIds.isEmpty()) {
             RecentStripState(channels = emptyList(), isReady = true)
@@ -668,37 +700,17 @@ internal fun PlayerRecentChannelsStrip(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(PlayerRecentSheetShape)
-            .background(PlayerSheetBackdrop)
-            .pointerInput(Unit) { detectTapGestures(onTap = { }, onDoubleTap = { }) }
-            .border(1.dp, PlayerBorderSubtle, PlayerRecentSheetShape)
-            .onPreviewKeyEvent { ev ->
-                if (ev.isEscapeKey()) {
-                    if (ev.type == KeyEventType.KeyUp && !ev.dialbirdIsCanceled) {
-                        onDismiss()
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
+            .playerSheetChrome(PlayerRecentSheetShape, onDismiss)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                stringResource(Res.string.player_recent_channels),
-                modifier = Modifier.weight(1f).semantics { heading() },
-                color = PlayerAccent, fontSize = 15.sp, fontWeight = FontWeight.Bold,
-                maxLines = 2, overflow = TextOverflow.Ellipsis,
-            )
-            DialbirdActionPill(stringResource(Res.string.common_close), focusRequester = recentCloseFocus, onClick = onDismiss)
-        }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(PlayerDividerHairline))
+        PlayerSheetHeader(
+            title = stringResource(Res.string.player_recent_channels),
+            titleColor = PlayerAccent,
+            titleFontSize = 15.sp,
+            closeFocus = recentCloseFocus,
+            onDismiss = onDismiss,
+        )
         if (recState.isReady && recChannels.isEmpty()) {
             Text(stringResource(Res.string.player_recent_empty), color = PlayerTextMuted, fontSize = 13.sp)
         } else if (recChannels.isNotEmpty()) {
@@ -753,24 +765,7 @@ internal fun PlayerRecentChannelsStrip(
                                 }
                             }
                             currentRecProg?.takeIf { it.endEpochSec > it.startEpochSec }?.let { prog ->
-                                val barFill = if (isActiveRec) PlayerLiveGreen else PlayerAccent
-                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(2.5.dp)
-                                            .drawBehind {
-                                                val frac = ((recNowSecState.value - prog.startEpochSec).toFloat() /
-                                                    (prog.endEpochSec - prog.startEpochSec).toFloat()).coerceIn(0f, 1f)
-                                                val r = size.height / 2f
-                                                drawRoundRect(Color(0x33FFFFFF), cornerRadius = CornerRadius(r, r))
-                                                val w = (size.width * frac).coerceAtLeast(0f)
-                                                if (w > 0f) {
-                                                    drawRoundRect(barFill, size = Size(w, size.height), cornerRadius = CornerRadius(r, r))
-                                                }
-                                            },
-                                    )
-                                }
+                                PlayerEpgProgressBar(program = prog, nowSecState = recNowSecState, isActive = isActiveRec)
                             }
                         }
                     }

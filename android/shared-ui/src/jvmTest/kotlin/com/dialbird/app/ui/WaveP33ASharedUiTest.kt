@@ -7,6 +7,7 @@ import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.ui.guide.guideProgramOverlapsWindow
 import com.dialbird.app.ui.player.computeMiniGuideBaseChannels
+import com.dialbird.app.ui.player.computeMiniGuideFastFilteredState
 import com.dialbird.app.ui.player.computeMiniGuideGroupChannels
 import com.dialbird.app.ui.vod.plexItemArtworkUrl
 import org.junit.Assert.assertEquals
@@ -76,15 +77,15 @@ class WaveP33ASharedUiTest {
             favoriteIds = setOf("c2"),
             activeChannelId = "c2",
         )
-        val allState = computeMiniGuideGroupChannels(base, favoritesOnly = false, selectedGroup = null, activeChannelId = "c2")
+        val allState = checkNotNull(computeMiniGuideFastFilteredState(base, favoritesOnly = false, selectedGroup = null))
         assertEquals(false to null, allState.filterKey)
         assertEquals(1, allState.activeIdx)
 
-        val favState = computeMiniGuideGroupChannels(base, favoritesOnly = true, selectedGroup = null, activeChannelId = "c2")
+        val favState = checkNotNull(computeMiniGuideFastFilteredState(base, favoritesOnly = true, selectedGroup = null))
         assertEquals(true to null, favState.filterKey)
         assertEquals(0, favState.activeIdx)
 
-        val newsState = computeMiniGuideGroupChannels(base, favoritesOnly = false, selectedGroup = "News", activeChannelId = "c2")
+        val newsState = computeMiniGuideGroupChannels(base, selectedGroup = "News", activeChannelId = "c2")
         assertEquals(false to "News", newsState.filterKey)
         assertEquals(0, newsState.activeIdx)
     }

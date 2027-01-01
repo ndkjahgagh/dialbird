@@ -35,7 +35,7 @@ import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.PreferencesSyncPrefs
 import com.dialbird.app.vm.core.SourceSyncPlatform
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -340,10 +340,7 @@ class WaveV359CoreVmPerfTest {
         try {
             val counting = CountingPreferencesStore()
             val uiFlow = MutableStateFlow(MainUiState())
-            val ui = object : UiStateAccess {
-                override val value: MainUiState get() = uiFlow.value
-                override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-            }
+            val ui = TestUiStateAccess(uiFlow)
             val profiles = ProfileController(
                 parent = scope,
                 ui = ui,
@@ -434,10 +431,7 @@ class WaveV359CoreVmPerfTest {
             runTest(dispatcher) {
                 val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[Job]) + dispatcher)
                 val uiFlow = MutableStateFlow(MainUiState(syncOnLaunch = true))
-                val ui = object : UiStateAccess {
-                    override val value: MainUiState get() = uiFlow.value
-                    override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-                }
+                val ui = TestUiStateAccess(uiFlow)
                 val internetChecks = AtomicInteger(0)
                 val platform = object : SourceSyncPlatform {
                     var playbackActive = false

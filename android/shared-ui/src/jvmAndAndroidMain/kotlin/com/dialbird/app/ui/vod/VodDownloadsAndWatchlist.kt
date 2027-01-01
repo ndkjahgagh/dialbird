@@ -88,15 +88,12 @@ import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.ui.SnapshotKey
+import com.dialbird.app.vm.CatchupRef
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.shared.ui.generated.resources.*
-import com.dialbird.app.ui.guide.SnapshotKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 
@@ -115,9 +112,18 @@ internal fun vodDownloadStatusLabel(status: String): String = when (status) {
 internal fun formatLocalizedDownloadBytes(
     bytes: Long,
     locale: Locale = rememberActiveDialbirdLocale(),
+    approximateEstimate: Boolean = false,
 ): String {
     val numberLocale = LocaleFormatters.westernDigitLocale(locale)
     val b = bytes.coerceAtLeast(0L)
+    if (approximateEstimate) {
+        val mb = b / 1_048_576.0
+        return if (mb >= 1024.0) {
+            stringResource(Res.string.settings_unit_gb_fmt, String.format(numberLocale, "%.1f", mb / 1024.0))
+        } else {
+            stringResource(Res.string.settings_unit_mb_fmt, String.format(numberLocale, "%.0f", mb.coerceAtLeast(1.0)))
+        }
+    }
     return when {
         b >= 1_073_741_824L -> stringResource(
             Res.string.settings_unit_gb_fmt,
@@ -138,13 +144,6 @@ internal fun formatLocalizedDownloadBytes(
     }
 }
 
-private fun parseCatchupChannelId(itemId: String): String? = runCatching {
-    (Json.parseToJsonElement(itemId) as? JsonObject)
-        ?.get("channelId")
-        ?.let { (it as? JsonPrimitive)?.contentOrNull }
-        ?.takeIf(String::isNotEmpty)
-}.getOrNull()
-
 /** Null while resolving a new catalog. Byte progress cannot invalidate the channel lookup. */
 @Composable
 internal fun rememberCatchupDownloadChannels(
@@ -164,7 +163,7 @@ internal fun rememberCatchupDownloadChannels(
         resolved = withContext(Dispatchers.Default) {
             val wanted = HashMap<String, String>()
             for ((item, source) in references) {
-                parseCatchupChannelId(item)?.let { wanted.putIfAbsent(it, source) }
+                CatchupRef.decode(item)?.channelId?.takeIf(String::isNotEmpty)?.let { wanted.putIfAbsent(it, source) }
             }
             buildMap<String, ChannelEntity> {
                 if (wanted.isNotEmpty()) for (ch in channels) {
@@ -242,7 +241,7 @@ internal fun VodDownloadsBody(
     downloads: List<VodDownloadEntity>,
     imageLoader: ImageLoader,
     directoryUsage: (suspend () -> Long?)? = null,
-    subtitleWarning: (VodDownloadEntity) -> String? = { com.dialbird.app.vod.VodDownloadManager.missingMandatorySubtitleWarning(it) },
+    subtitleWarning: (VodDownloadEntity) -> String? = { null },
     state: MainUiState? = null,
     catchupChannelById: Map<String, ChannelEntity>? = null,
     jfImageLoader: ImageLoader? = null,

@@ -61,10 +61,7 @@ extension SettingsView {
                 .pickerStyle(.segmented)
 
                 if st.themeMode == .scheduled {
-                    let activeTz = DialbirdTimeFormatter.resolvedTimeZone(
-                        useDeviceLocal: st.useDeviceLocalTimezone,
-                        manualId: st.manualTimezoneId
-                    )
+                    let activeTz = DialbirdTimeFormatter.resolvedTimeZone(for: st)
                     Text(
                         st.useDeviceLocalTimezone
                             ? model.loc("settings_using_device_tz", activeTz.identifier)

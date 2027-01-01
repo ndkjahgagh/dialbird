@@ -49,6 +49,7 @@ import com.dialbird.app.ui.LocalDesktopDirectorySearch
 import com.dialbird.app.ui.PlatformBackHandler
 import com.dialbird.app.ui.PlatformVideoSurface
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.SnapshotKey
 import com.dialbird.app.ui.browse.BrowseChannelContextMenuHost
 import com.dialbird.app.ui.browse.BrowseGroupsAndOrderDialog
 import com.dialbird.app.ui.browse.rememberIsCompactKeyboardOpen
@@ -65,6 +66,7 @@ import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.ui.theme.rememberEpgNowBucketSecState
+import com.dialbird.app.vm.CatchupRef
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -827,14 +829,11 @@ private fun TvGuideProgramDetailModalHost(
     val allowCatchup = !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays)
     val canMutate = !state.isMutationRestricted
     val archiveCandidate = canDirectArchive && allowCatchup && canMutate && program.endEpochSec <= nowSec
-    val hasMatchingDownload = remember(state.vodDownloads, state.activeProfile.id, channel.sourceId, channel.channelId, program.startEpochSec) {
-        state.vodDownloads.any {
-            it.profileId == state.activeProfile.id &&
-                it.sourceId == channel.sourceId &&
-                it.itemKind == com.dialbird.app.vod.VodDownloadManager.CATCHUP &&
-                it.itemId.startsWith("${channel.channelId}:") &&
-                it.itemId.endsWith(":${program.startEpochSec}")
-        }
+    val catchupDownloadId = remember(state.activeProfile.id, channel.sourceId, channel.channelId, program) {
+        CatchupRef.from(channel, program).downloadId(state.activeProfile.id, channel.sourceId)
+    }
+    val hasMatchingDownload = remember(SnapshotKey(state.vodDownloads), catchupDownloadId) {
+        state.vodDownloads.any { it.downloadId == catchupDownloadId }
     }
     var canSaveArchive by remember(channel, program, state.activeProfile.id, archiveCandidate) { mutableStateOf(false) }
     LaunchedEffect(channel, program, state.activeProfile.id, archiveCandidate, state.isMutationRestricted, hasMatchingDownload) {
@@ -890,12 +889,8 @@ private fun TvGuideSearchModalHost(
                 hit.open(viewModel)
             }
         },
-        initialQuery = state.guideSearchQuery,
         nowSec = searchNowSec,
         activeTimeZone = activeTimeZone,
-        use24Hour = state.use24HourTime,
-        channelPrefs = state.channelPrefs,
-        epgByChannelId = state.epgByChannelId,
         onSearchChannels = { q -> viewModel.browseGuideChannels(q) },
         onSelectChannel = { ch ->
             onClearReturnFocus()

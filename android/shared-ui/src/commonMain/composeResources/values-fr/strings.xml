@@ -342,7 +342,6 @@
     <string name="guide_ctx_per_channel_audio_sync_ms">Synchro audio par chaîne (%1$dms)</string>
     <string name="guide_ctx_epg_offset_min">Décalage EPG de la chaîne (%1$d min)</string>
     <string name="guide_ctx_epg_picker_active">Sélecteur de chaîne EPG (Actif : %1$s)</string>
-    <string name="guide_ctx_manual_tvgid_default">Remplacement manuel TVG-ID EPG (Fournisseur : %1$s)</string>
     <string name="guide_ctx_search_epg_channels">Rechercher dans les chaînes EPG indexées</string>
     <string name="guide_ctx_find_seed">Rechercher "%1$s"</string>
     <string name="guide_ctx_clear_search">Effacer la recherche</string>
@@ -1363,9 +1362,6 @@
 
     <!-- Dialbird 2.5.0 -->
     <string name="common_hide">Masquer</string>
-    <string name="guide_ctx_backup_active">Flux de secours : %1$s</string>
-    <string name="guide_ctx_backup_auto">Flux de secours : Auto (équivalents)</string>
-    <string name="guide_ctx_backup_choose">Choisir un flux de secours</string>
     <string name="guide_ctx_backup_cleared">Flux de secours réinitialisé en automatique.</string>
     <string name="guide_ctx_backup_saved">Flux de secours défini sur %1$s.</string>
     <string name="guide_ctx_backup_search">Rechercher par chaîne ou fournisseur</string>

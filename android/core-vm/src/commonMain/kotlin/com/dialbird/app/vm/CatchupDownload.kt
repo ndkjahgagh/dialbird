@@ -19,7 +19,7 @@ import kotlinx.serialization.json.Json
 
 /** Local lookup only. Neither the signed playback URL nor the provider's catch-up ID is persisted. */
 @Serializable
-internal data class CatchupRef(
+data class CatchupRef(
     val channelId: String,
     val feedKey: Long,
     val tvgId: String,

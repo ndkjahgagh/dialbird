@@ -390,8 +390,6 @@ object UxPreferenceKeys {
     const val KEY_SPEED_TEST_HISTORY_JSON = "pref_speed_test_history_json"
     /** Monotonic revision incremented atomically on every personalization write (S02). */
     const val KEY_PERSONALIZATION_REVISION = "personalization_revision"
-    /** Separate monotonic revision incremented atomically on tombstone metadata writes (S02). */
-    const val KEY_TOMBSTONE_REVISION = "sync_tombstone_revision"
 }
 
 /** Explicit health state of a persisted household personalization store (S01). */
@@ -404,9 +402,6 @@ enum class PersonalizationStoreHealthState {
 
 /** Returns the monotonic personalization revision for this [PreferencesStore] (S02). */
 fun PreferencesStore.personalizationRevision(): Long = UxPreferencesStore.personalizationRevision(this)
-
-/** Returns the monotonic sync tombstone revision for this [PreferencesStore] (S02). */
-fun PreferencesStore.tombstoneRevision(): Long = UxPreferencesStore.tombstoneRevision(this)
 
 /**
  * Explicit four-state read outcome for persisted household personalization stores
@@ -492,16 +487,6 @@ object UxPreferencesStore {
     internal fun bumpPersonalizationRevisionLocked(prefs: PreferencesStore, editor: PreferencesEditor): Long {
         val next = prefs.getLong(UxPreferenceKeys.KEY_PERSONALIZATION_REVISION, 0L) + 1L
         editor.putLong(UxPreferenceKeys.KEY_PERSONALIZATION_REVISION, next)
-        return next
-    }
-
-    fun tombstoneRevision(prefs: PreferencesStore): Long = synchronized(lock) {
-        prefs.getLong(UxPreferenceKeys.KEY_TOMBSTONE_REVISION, 0L)
-    }
-
-    internal fun bumpTombstoneRevisionLocked(prefs: PreferencesStore, editor: PreferencesEditor): Long {
-        val next = prefs.getLong(UxPreferenceKeys.KEY_TOMBSTONE_REVISION, 0L) + 1L
-        editor.putLong(UxPreferenceKeys.KEY_TOMBSTONE_REVISION, next)
         return next
     }
 

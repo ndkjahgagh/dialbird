@@ -173,22 +173,6 @@ class AndroidPlatformUiBridge(
         }.getOrDefault(false)
     }
 
-    override fun openExternalUrl(url: String): Boolean {
-        val validated = validateExternalHttpUrl(url) ?: return false
-        val parsed = runCatching { validated.toUri() }.getOrNull() ?: return false
-        val scheme = parsed.scheme?.lowercase(Locale.ROOT)
-        if ((scheme != "http" && scheme != "https") || parsed.host.isNullOrBlank()) {
-            return false
-        }
-        val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
-            if (hostActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        return runCatching {
-            (hostActivity ?: appContext).startActivity(intent)
-            true
-        }.getOrDefault(false)
-    }
-
     companion object {
         /**
          * Only SAF `content://` documents can carry a (persisted) read grant that Android sync can use; typed `file:`
@@ -215,23 +199,6 @@ class AndroidPlatformUiBridge(
                 // The grant may disappear between selection and display.
                 null
             }
-        }
-
-        internal fun validateExternalHttpUrl(url: String): String? {
-            val trimmed = url.trim()
-            if (trimmed.isEmpty()) return null
-            if (!trimmed.startsWith("http://", ignoreCase = true) &&
-                !trimmed.startsWith("https://", ignoreCase = true)
-            ) {
-                return null
-            }
-            val javaUri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return null
-            if (javaUri.isOpaque || javaUri.host.isNullOrBlank()) return null
-            val httpUrl = trimmed.toHttpUrlOrNull() ?: return null
-            val scheme = httpUrl.scheme.lowercase(Locale.ROOT)
-            if (scheme != "http" && scheme != "https") return null
-            if (httpUrl.host.isBlank()) return null
-            return httpUrl.toString()
         }
     }
 

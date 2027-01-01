@@ -106,16 +106,14 @@ class LinuxNativeClosureTest(unittest.TestCase):
                     closure.verify_stage(self.stage)
                     self.assertTrue(all(not call.kwargs for call in loader.call_args_list))
 
-    def test_packaged_host_dependency_must_be_declared_in_deb_metadata(self):
+    def test_packaged_host_dependency_is_covered_by_deb_and_rpm_metadata(self):
         hostlib = self.hostlib.parent / "libvulkan.so.1"
         hostlib.touch()
         with patch.object(closure, "dependencies", return_value={"libvulkan.so.1": hostlib}):
             with patch.object(closure, "direct_needed", return_value=["libvulkan.so.1"]):
-                with self.assertRaisesRegex(ValueError, "Debian Depends omits libvulkan1"):
-                    closure.verify_stage(self.stage, {"libc6"})
-                with patch.object(closure.subprocess, "check_output", return_value="libc6 (>= 2.35), libvulkan1"):
-                    declared = closure.deb_package_dependencies(self.stage / "dialbird.deb")
-                closure.verify_stage(self.stage, declared)
+                closure.verify_stage(self.stage)
+        self.assertIn("libvulkan1", closure.deb_depends_value().split(","))
+        self.assertIn("libvulkan.so.1()(64bit)", closure.rpm_requires_value("x86_64").split(","))
 
     def test_collect_bundled_only_stops_at_host_abi_edges_while_traversing_bundled_children(self):
         self.companion.unlink()
@@ -199,15 +197,13 @@ class LinuxNativeClosureTest(unittest.TestCase):
 
         with patch.object(closure, "dependencies", side_effect=lambda lib: ldd_by_lib[lib]):
             with patch.object(closure, "direct_needed", side_effect=lambda lib: needed_by_lib[lib]):
-                closure.verify_stage(self.stage, {"libc6", "libfreetype6"})
-                with self.assertRaisesRegex(ValueError, "Debian Depends omits libfreetype6"):
-                    closure.verify_stage(self.stage, {"libc6"})
+                closure.verify_stage(self.stage)
 
             # Direct non-host DT_NEEDED on libmpv.so.2 must still fail closed.
             direct_png_needed = {**needed_by_lib, self.library: [*needed_by_lib[self.library], "libpng16.so.16"]}
             with patch.object(closure, "direct_needed", side_effect=lambda lib: direct_png_needed[lib]):
                 with self.assertRaisesRegex(ValueError, "libmpv.so.2 requires unbundled libpng16.so.16"):
-                    closure.verify_stage(self.stage, {"libc6", "libfreetype6"})
+                    closure.verify_stage(self.stage)
 
         # Direct non-host DT_NEEDED on bundled child libavcodec.so.61 resolving outside stage must fail closed.
         staged_dav1d.unlink()
@@ -227,7 +223,7 @@ class LinuxNativeClosureTest(unittest.TestCase):
         with patch.object(closure, "dependencies", side_effect=lambda lib: unbundled_ldd[lib]):
             with patch.object(closure, "direct_needed", side_effect=lambda lib: needed_by_lib[lib]):
                 with self.assertRaisesRegex(ValueError, "libavcodec.so.61 requires unbundled libdav1d.so.7"):
-                    closure.verify_stage(self.stage, {"libc6", "libfreetype6"})
+                    closure.verify_stage(self.stage)
 
     def test_runtime_abi_versions_come_from_elf_needs_and_compare_numerically(self):
         (self.stage / "launcher").write_bytes(b"\x7fELF")
@@ -324,14 +320,6 @@ Version needs section '.gnu.version_r':
         self.assertFalse(any(name in entries for name in ("libc6", "libflac8", "libpcre3")))
         self.assertEqual(closure.rpm_capability("libc.so.6", "armv7hl"), "libc.so.6")
         self.assertTrue(set(closure.HOST_ABI_PACKAGES) <= set(closure.RPM_SONAME_BY_PACKAGE))
-
-    def test_verify_stage_checks_rpm_requires_capabilities(self):
-        ldd = {self.library: {"libc.so.6": self.hostlib}, self.companion: {"libc.so.6": self.hostlib}}
-        with patch.object(closure, "dependencies", side_effect=lambda lib: ldd[lib]):
-            with patch.object(closure, "direct_needed", side_effect=lambda lib: ["libc.so.6"]):
-                closure.verify_stage(self.stage, None, {"libc.so.6()(64bit)"}, "x86_64")
-                with self.assertRaisesRegex(ValueError, r"RPM Requires omits libc.so.6\(\)\(64bit\)"):
-                    closure.verify_stage(self.stage, None, {"glibc"}, "x86_64")
 
     def test_build_rpm_spec_keeps_metadata_files_and_scriptlets_with_portable_requires(self):
         spec = closure.build_rpm_spec(

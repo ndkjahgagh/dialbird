@@ -25,10 +25,6 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
-import com.dialbird.app.player.api.PlaybackEngine
-import com.dialbird.app.player.api.PlaybackEngineListener
-import com.dialbird.app.player.api.PlayerSlotHandle
-import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.CatchupRef
@@ -44,9 +40,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -71,18 +64,6 @@ class Wave2DRemediationTest {
     fun tearDown() {
         trackedOkClients.forEach { it.shutdownForTest() }
         trackedOkClients.clear()
-    }
-
-    private class NoOpPlaybackEngine : PlaybackEngine {
-        override val slots: StateFlow<Map<Int, PlayerSlotState>> = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap()).asStateFlow()
-        override fun acquireSlot(slotId: Int): PlayerSlotHandle = error("unused in Wave2DRemediationTest")
-        override fun releaseSlot(slotId: Int) = Unit
-        override fun setFocusedAudioSlot(slotId: Int) = Unit
-        override fun supportsSoftwareVideoDecoder(): Boolean = false
-        override fun recommendedMaxMultiViewSlots(): Int = 2
-        override fun addListener(listener: PlaybackEngineListener) = Unit
-        override fun removeListener(listener: PlaybackEngineListener) = Unit
-        override fun releaseAll() = Unit
     }
 
     private class RecordingAlarms : ReminderAlarms {
@@ -126,7 +107,7 @@ class Wave2DRemediationTest {
                 .also { trackedOkClients.add(it) },
         ),
         dbProvider = { db },
-        playbackEngine = NoOpPlaybackEngine(),
+        playbackEngine = NoOpPlaybackEngine(maxMultiViewSlots = 2, failOnAcquire = true),
         ioDispatcher = Dispatchers.IO,
         defaultDispatcher = Dispatchers.Default,
         mainImmediate = mainDisp,
@@ -261,7 +242,7 @@ class Wave2DRemediationTest {
         val store = DialbirdStore(
             parentScope = backgroundScope,
             dbProvider = { error("No database needed for an in-memory projection") },
-            playbackEngine = NoOpPlaybackEngine(),
+            playbackEngine = NoOpPlaybackEngine(maxMultiViewSlots = 2, failOnAcquire = true),
             defaultDispatcher = worker,
             mainImmediate = worker,
             autoStartStartupLoads = false,
@@ -680,7 +661,7 @@ class Wave2DRemediationTest {
         val store = DialbirdStore(
             parentScope = backgroundScope,
             dbProvider = { error("No database needed for an in-memory projection") },
-            playbackEngine = NoOpPlaybackEngine(),
+            playbackEngine = NoOpPlaybackEngine(maxMultiViewSlots = 2, failOnAcquire = true),
             defaultDispatcher = worker,
             mainImmediate = worker,
             autoStartStartupLoads = false,

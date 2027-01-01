@@ -2,7 +2,6 @@ package com.dialbird.app.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,7 +45,6 @@ import com.dialbird.app.data.ingest.GuideHealthStatus
 import com.dialbird.app.data.ingest.GuideHealthSummary
 import com.dialbird.app.i18n.ComposeTemplateFormatter
 import com.dialbird.app.i18n.LocaleFormatters
-import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.ui.browse.AllChannelsScreen
 import com.dialbird.app.ui.guide.TimelineChannelRowVirtualized
@@ -56,9 +54,6 @@ import com.dialbird.app.ui.settings.SourceValidationOutcome
 import com.dialbird.app.ui.settings.validateHdHomeRunSourceInputs
 import com.dialbird.app.ui.settings.validateXtreamSourceInputs
 import com.dialbird.app.ui.sports.GameReplaysTab
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.formatEpochClock
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.err_provider_requires_https
@@ -88,26 +83,22 @@ class Review391SharedUiRegressionsTest {
     fun wrappedGuideHealthActionsStayReachableWithTheRemote() = runComposeUiTest {
         var exits = 0
         setContent {
-            ProvideAppResourceLocale(Locale.ENGLISH) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides true,
-                        LocalDensity provides Density(1f, 2f),
-                        LocalInputModeManager provides keyboardInputMode,
-                    ) {
-                        Box(Modifier.size(320.dp, 500.dp)) {
-                            GuideHealthBanner(
-                                health = GuideHealthSummary(
-                                    status = GuideHealthStatus.GUIDE_STALE,
-                                    hasPlaylistSyncError = true, errorSummary = "Sync failed",
-                                ),
-                                isSyncing = false, isTvDevice = true, activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                use24HourTime = true, primaryActionFocusRequester = null,
-                                onNavigateUp = { exits++; true }, onNavigateDown = { exits++; true },
-                                onSyncAll = {}, onRetryGuide = {}, onOpenSettings = {},
-                            )
-                        }
-                    }
+            DialbirdUiTestHost(
+                isTv = true,
+                withResourceLocale = true,
+                extraLocals = listOf(LocalDensity provides Density(1f, 2f), LocalInputModeManager provides keyboardInputMode),
+            ) {
+                Box(Modifier.size(320.dp, 500.dp)) {
+                    GuideHealthBanner(
+                        health = GuideHealthSummary(
+                            status = GuideHealthStatus.GUIDE_STALE,
+                            hasPlaylistSyncError = true, errorSummary = "Sync failed",
+                        ),
+                        isSyncing = false, isTvDevice = true, activeTimeZone = TimeZone.getTimeZone("UTC"),
+                        use24HourTime = true, primaryActionFocusRequester = null,
+                        onNavigateUp = { exits++; true }, onNavigateDown = { exits++; true },
+                        onSyncAll = {}, onRetryGuide = {}, onOpenSettings = {},
+                    )
                 }
             }
         }
@@ -277,45 +268,40 @@ class Review391SharedUiRegressionsTest {
         for (direction in listOf(LayoutDirection.Ltr, LayoutDirection.Rtl)) {
             runComposeUiTest {
                 setContent {
-                    ProvideAppResourceLocale(Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides true,
-                            LocalDensity provides Density(1f, 1f),
-                        ) {
-                            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                                CompositionLocalProvider(LocalLayoutDirection provides direction) {
-                                    Box(Modifier.size(width = 960.dp, height = 120.dp)) {
-                                        TimelineChannelRowVirtualized(
-                                            channel = channel,
-                                            compactGuide = false,
-                                            rowIndex = 0,
-                                            totalRows = 1,
-                                            programs = listOf(continued),
-                                            windowStartSec = 7_200L,
-                                            windowEndSec = 18_000L,
-                                            nowSecState = remember { mutableStateOf(7_500L) },
-                                            activeTimeZone = utc,
-                                            use24HourTime = true,
-                                            activeLocale = Locale.ENGLISH,
-                                            anchorTimeEpoch = 7_200L,
-                                            channelColWidth = 180.dp,
-                                            pan = null,
-                                            gridWidth = 600.dp,
-                                            showOptions = false,
-                                            isFavorite = false,
-                                            isOffline = false,
-                                            isPreviewing = false,
-                                            focusRequester = null,
-                                            restoreStart = null,
-                                            longPressScope = rememberCoroutineScope(),
-                                            onFocusItem = { _, _, _, _, _ -> },
-                                            onOpenLive = {},
-                                            onOpenProgramDetail = { _, _ -> },
-                                            onLongClickChannel = { _, _, _ -> },
-                                        )
-                                    }
-                                }
-                            }
+                    DialbirdUiTestHost(
+                        isTv = true,
+                        withResourceLocale = true,
+                        extraLocals = listOf(LocalDensity provides Density(1f, 1f), LocalLayoutDirection provides direction),
+                    ) {
+                        Box(Modifier.size(width = 960.dp, height = 120.dp)) {
+                            TimelineChannelRowVirtualized(
+                                channel = channel,
+                                compactGuide = false,
+                                rowIndex = 0,
+                                totalRows = 1,
+                                programs = listOf(continued),
+                                windowStartSec = 7_200L,
+                                windowEndSec = 18_000L,
+                                nowSecState = remember { mutableStateOf(7_500L) },
+                                activeTimeZone = utc,
+                                use24HourTime = true,
+                                activeLocale = Locale.ENGLISH,
+                                anchorTimeEpoch = 7_200L,
+                                channelColWidth = 180.dp,
+                                pan = null,
+                                gridWidth = 600.dp,
+                                showOptions = false,
+                                isFavorite = false,
+                                isOffline = false,
+                                isPreviewing = false,
+                                focusRequester = null,
+                                restoreStart = null,
+                                longPressScope = rememberCoroutineScope(),
+                                onFocusItem = { _, _, _, _, _ -> },
+                                onOpenLive = {},
+                                onOpenProgramDetail = { _, _ -> },
+                                onLongClickChannel = { _, _, _ -> },
+                            )
                         }
                     }
                 }
@@ -388,24 +374,18 @@ class Review391SharedUiRegressionsTest {
                     ),
                 )
                 setContent {
-                    ProvideAppResourceLocale(Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides true,
-                            LocalInputModeManager provides keyboardInputMode,
-                            LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                        ) {
-                            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                                ProvidePlatformBackHost {
-                                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                                        AllChannelsScreen(
-                                            state = screenState,
-                                            viewModel = store,
-                                            activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                            isPhoneCompact = false,
-                                        )
-                                    }
-                                }
-                            }
+                    DialbirdUiTestHost(
+                        isTv = true,
+                        withResourceLocale = true,
+                        extraLocals = listOf(LocalInputModeManager provides keyboardInputMode),
+                    ) {
+                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                            AllChannelsScreen(
+                                state = screenState,
+                                viewModel = store,
+                                activeTimeZone = TimeZone.getTimeZone("UTC"),
+                                isPhoneCompact = false,
+                            )
                         }
                     }
                 }
@@ -485,24 +465,18 @@ class Review391SharedUiRegressionsTest {
                     ),
                 )
                 setContent {
-                    ProvideAppResourceLocale(Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides true,
-                            LocalInputModeManager provides keyboardInputMode,
-                            LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                        ) {
-                            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                                ProvidePlatformBackHost {
-                                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                                        GameReplaysTab(
-                                            catchup = catchup,
-                                            state = screenState,
-                                            viewModel = store,
-                                            eventsReady = true,
-                                        )
-                                    }
-                                }
-                            }
+                    DialbirdUiTestHost(
+                        isTv = true,
+                        withResourceLocale = true,
+                        extraLocals = listOf(LocalInputModeManager provides keyboardInputMode),
+                    ) {
+                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                            GameReplaysTab(
+                                catchup = catchup,
+                                state = screenState,
+                                viewModel = store,
+                                eventsReady = true,
+                            )
                         }
                     }
                 }

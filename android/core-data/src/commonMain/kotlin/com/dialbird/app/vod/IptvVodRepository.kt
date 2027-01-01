@@ -2,7 +2,6 @@ package com.dialbird.app.vod
 
 import com.dialbird.app.data.BoundedLruCache
 import com.dialbird.app.data.config.LocalPlaylistReference
-import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StoredStreamHeaders
@@ -20,6 +19,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okio.BufferedSource
+import okio.ByteString.Companion.encodeUtf8
 import okio.IOException
 import okio.use
 
@@ -563,18 +563,8 @@ class IptvVodRepository(
         private const val MAX_ITEMS_CACHE_ENTRIES = 4
         private const val MAX_DETAIL_CACHE_ENTRIES = 64
         private const val MAX_M3U_CATALOG_CACHE_ENTRIES = 3
-        private val HEX_CHARS = "0123456789abcdef".toCharArray()
 
-        private fun sha256Hex(raw: String): String {
-            val digest = PlatformCrypto.sha256(raw.encodeToByteArray())
-            return buildString(digest.size * 2) {
-                for (b in digest) {
-                    val v = b.toInt() and 0xFF
-                    append(HEX_CHARS[v ushr 4])
-                    append(HEX_CHARS[v and 0x0F])
-                }
-            }
-        }
+        private fun sha256Hex(raw: String): String = raw.encodeUtf8().sha256().hex()
 
         private fun sealM3uVodCatalog(catalog: M3uVodCatalog, storageKey: String): M3uVodCatalog {
             if (storageKey.isEmpty()) return catalog

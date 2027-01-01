@@ -702,46 +702,18 @@ internal fun AddAutoDvrRuleDialog(
                     )
                 }
 
-                val prePaddingLabel = stringResource(Res.string.recordings_pre_padding_label)
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(prePaddingLabel, color = DialbirdTextMuted, fontSize = 12.sp)
-                    FlowRow(
-                        modifier = Modifier.selectableGroup(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        DvrPaddingPolicy.preChoices(initialRule?.prePaddingMinutes ?: defaultPrePad).forEach { mins ->
-                            val lbl = stringResource(Res.string.common_minutes_label, mins)
-                            DialbirdActionPill(
-                                label = lbl,
-                                selected = prePad == mins,
-                                selectable = true,
-                                accentTint = DialbirdGold,
-                                contentDescription = "$prePaddingLabel: $lbl",
-                            ) { prePad = mins }
-                        }
-                    }
-                }
-                val postPaddingLabel = stringResource(Res.string.recordings_post_padding_label)
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(postPaddingLabel, color = DialbirdTextMuted, fontSize = 12.sp)
-                    FlowRow(
-                        modifier = Modifier.selectableGroup(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        DvrPaddingPolicy.postChoices(initialRule?.postPaddingMinutes ?: defaultPostPad).forEach { mins ->
-                            val lbl = stringResource(Res.string.common_minutes_plus_label, mins)
-                            DialbirdActionPill(
-                                label = lbl,
-                                selected = postPad == mins,
-                                selectable = true,
-                                accentTint = DialbirdGold,
-                                contentDescription = "$postPaddingLabel: $lbl",
-                            ) { postPad = mins }
-                        }
-                    }
-                }
+                DvrPaddingChoiceGroup(
+                    label = stringResource(Res.string.recordings_pre_padding_label),
+                    choices = DvrPaddingPolicy.preChoices(initialRule?.prePaddingMinutes ?: defaultPrePad),
+                    selected = prePad,
+                    optionLabelRes = Res.string.common_minutes_label,
+                ) { prePad = it }
+                DvrPaddingChoiceGroup(
+                    label = stringResource(Res.string.recordings_post_padding_label),
+                    choices = DvrPaddingPolicy.postChoices(initialRule?.postPaddingMinutes ?: defaultPostPad),
+                    selected = postPad,
+                    optionLabelRes = Res.string.common_minutes_plus_label,
+                ) { postPad = it }
                 if (inlineActions) controls()
             }
         }

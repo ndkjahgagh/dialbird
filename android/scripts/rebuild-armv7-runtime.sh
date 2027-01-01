@@ -96,40 +96,17 @@ cp "$build/libass.so" result/
     -o result/libasskt.so
 
 expected_libs=(libass.so libasskt.so libc++_shared.so libdovi_android.so libplayer.so)
-forbidden_re="$(
-    python3 -B -c '
-import json, pathlib, re, sys
-cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-markers = cfg["forbidden_gpl_markers"]
-if not markers:
-    raise SystemExit("Empty forbidden_gpl_markers")
-print("(" + "|".join(re.escape(m) for m in markers) + ")")
-' "$android/scripts/gpl-prohibited-markers.json"
-)"
-
 for name in "${expected_libs[@]}"; do
     file="result/$name"
     if [[ ! -f "$file" ]]; then
         echo "ERROR: Expected built library missing: $file" >&2
         exit 1
     fi
-    # Capture llvm-strings output instead of piping into grep -q under pipefail (early grep exit sends SIGPIPE=141).
-    strings_out="$work/staged/$name.strings"
-    llvm-strings "$file" > "$strings_out"
-    set +e
-    grep -Eiq -- "$forbidden_re" "$strings_out"
-    grep_rc=$?
-    set -e
-    if [[ "$grep_rc" -eq 0 ]]; then
-        echo "ERROR: Prohibited GPL/nonfree marker found in $file:" >&2
-        grep -Ein -- "$forbidden_re" "$strings_out" >&2 || true
-        exit 1
-    elif [[ "$grep_rc" -ne 1 ]]; then
-        echo "ERROR: Marker scan failed (grep rc=$grep_rc) for $file" >&2
-        exit 1
-    fi
-    rm -f -- "$strings_out"
+done
+python3 -B "$android/scripts/release_media.py" --scan-files "${expected_libs[@]/#/result/}"
 
+for name in "${expected_libs[@]}"; do
+    file="result/$name"
     staged="$work/staged/$name"
     cp -- "$file" "$staged"
     # AGP extracts SYMBOL_TABLE metadata from .symtab before stripping the installed runtime.

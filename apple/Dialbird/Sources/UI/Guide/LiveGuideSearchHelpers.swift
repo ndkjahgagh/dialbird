@@ -173,19 +173,6 @@ extension LiveGuideView {
         return visibleById
     }
 
-    static func eligibleLiveNowResults(_ rawResults: [LiveNowSearchHit], state st: MainUiState) -> [LiveNowSearchHit] {
-        guard !rawResults.isEmpty else { return [] }
-        let wantedIds = Set(rawResults.map { $0.channel.channelId })
-        let visibleById = resolveVisibleChannelsById(
-            wantedIds: wantedIds,
-            state: st,
-            cachedChannels: [],
-            cachedChannelIndex: [:],
-            cacheCoversAllVisible: false
-        )
-        return eligibleLiveNowResults(rawResults, state: st, visibleById: visibleById)
-    }
-
     static func eligibleLiveNowResults(
         _ rawResults: [LiveNowSearchHit],
         state st: MainUiState,
@@ -217,19 +204,6 @@ extension LiveGuideView {
         }
     }
 
-    static func eligibleProgramResults(_ rawResults: [EpgSearchResult], state st: MainUiState) -> [EpgSearchResult] {
-        guard !rawResults.isEmpty else { return [] }
-        let wantedIds = Set(rawResults.map { $0.channel.channelId })
-        let visibleById = resolveVisibleChannelsById(
-            wantedIds: wantedIds,
-            state: st,
-            cachedChannels: [],
-            cachedChannelIndex: [:],
-            cacheCoversAllVisible: false
-        )
-        return eligibleProgramResults(rawResults, state: st, visibleById: visibleById)
-    }
-
     static func eligibleProgramResults(
         _ rawResults: [EpgSearchResult],
         state st: MainUiState,
@@ -254,66 +228,7 @@ extension LiveGuideView {
         }
     }
 
-    static func eligibleProgramResults(
-        _ rawResults: [EpgSearchResult],
-        visibleChannels: [ChannelEntity],
-        activeSection: NavSection,
-        favoriteChannelIds: Set<String>,
-        tvGuideFavoritesOnly: Bool,
-        tvGuideReplaysOnly: Bool,
-        selectedBucket: String?,
-        channelPrefs: [String: ChannelPrefEntity]
-    ) -> [EpgSearchResult] {
-        guard !rawResults.isEmpty else { return [] }
-        let wantedIds = Set(rawResults.map { $0.channel.channelId })
-        var visibleById: [String: ChannelEntity] = [:]
-        visibleById.reserveCapacity(wantedIds.count)
-        for ch in visibleChannels {
-            if wantedIds.contains(ch.channelId), visibleById[ch.channelId] == nil {
-                visibleById[ch.channelId] = ch
-                if visibleById.count == wantedIds.count { break }
-            }
-        }
-        let favs: Set<String> = (activeSection == .favorites || tvGuideFavoritesOnly) ? favoriteChannelIds : []
-        let prefs: [String: ChannelPrefEntity] = selectedBucket != nil ? channelPrefs : [:]
-        return rawResults.compactMap { hit in
-            guard let ch = visibleById[hit.channel.channelId],
-                  ch.sourceId == hit.channel.sourceId,
-                  ch.tvgIdLower == hit.channel.tvgIdLower,
-                  isChannelEligibleForGuideFilters(
-                      ch,
-                      activeSection: activeSection,
-                      favoriteChannelIds: favs,
-                      tvGuideFavoritesOnly: tvGuideFavoritesOnly,
-                      tvGuideReplaysOnly: tvGuideReplaysOnly,
-                      selectedBucket: selectedBucket,
-                      channelPrefs: prefs
-                  ) else { return nil }
-            return EpgSearchResult(channel: ch, program: hit.program)
-        }
-    }
-
     static func isChannelEligibleForGuideFilters(
-        _ ch: ChannelEntity,
-        activeSection: NavSection,
-        favoriteChannelIds: Set<String>,
-        tvGuideFavoritesOnly: Bool,
-        tvGuideReplaysOnly: Bool,
-        selectedBucket: String?,
-        channelPrefs: [String: ChannelPrefEntity]
-    ) -> Bool {
-        isChannelEligibleForGuideFilters(
-            ch,
-            activeSection: activeSection,
-            favoriteChannelIds: favoriteChannelIds,
-            tvGuideFavoritesOnly: tvGuideFavoritesOnly,
-            tvGuideReplaysOnly: tvGuideReplaysOnly,
-            selectedBucket: selectedBucket,
-            customGroup: selectedBucket != nil ? channelPrefs[ch.channelId]?.customGroup : nil
-        )
-    }
-
-    private static func isChannelEligibleForGuideFilters(
         _ ch: ChannelEntity,
         activeSection: NavSection,
         favoriteChannelIds: Set<String>,
@@ -400,11 +315,7 @@ extension LiveGuideView {
         query: String
     ) -> ChannelEntity? {
         if let inspectedSearchKey,
-           (inspectedSearchKey.query != query ||
-               inspectedSearchKey.queryRevision != queryRevision ||
-               inspectedSearchKey.profileId != state.activeProfile.id ||
-               inspectedSearchKey.rules != state.effectiveParentRules ||
-               inspectedSearchKey.epgRevision != state.epgRevision) {
+           !inspectedSearchKey.matchesSearchContext(query: query, queryRevision: queryRevision, state: state) {
             return nil
         }
         // Selecting a different airing inside a search result's inspector does

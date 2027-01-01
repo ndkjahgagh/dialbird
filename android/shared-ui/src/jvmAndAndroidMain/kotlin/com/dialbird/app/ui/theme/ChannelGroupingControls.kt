@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.sp
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.mapping.ChannelGrouping
+import com.dialbird.app.ui.SnapshotKey
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -32,18 +33,19 @@ internal fun ChannelGroupingControls(
     channels: List<ChannelEntity>,
     sources: List<PlaylistSourceEntity>,
     providers: Map<String, String>,
+    lookupBackup: (String) -> ChannelEntity?,
     isRtl: Boolean,
     onEdit: (ChannelGrouping.Edit) -> Unit,
 ) {
     val id = channel.channelId
-    val enabled = remember(sources) { ChannelGrouping.eligibleSources(sources) }
+    val enabled = remember(SnapshotKey(sources)) { ChannelGrouping.eligibleSources(sources) }
     val managed = grouping.isManaged(id)
     if (!managed && !ChannelGrouping.eligible(channel, enabled)) return
     var expanded by remember(id, grouping) { mutableStateOf(false) }
     var query by remember(id) { mutableStateOf("") }
-    var pending by remember(id, channels, grouping, query, expanded) { mutableStateOf<ChannelGrouping.Edit?>(null) }
+    var pending by remember(id, SnapshotKey(channels), grouping, query, expanded) { mutableStateOf<ChannelGrouping.Edit?>(null) }
     val options by produceState<List<Pair<ChannelEntity, ChannelGrouping.Edit>>?>(
-        null, expanded, id, channels, enabled, providers, grouping, query,
+        null, expanded, id, SnapshotKey(channels), enabled, providers, grouping, query, lookupBackup,
     ) {
         value = null
         if (!expanded) return@produceState
@@ -51,7 +53,7 @@ internal fun ChannelGroupingControls(
         value = withContext(Dispatchers.Default) {
             // A dialog can outlive a catalog refresh. Never derive a new pairing
             // from its stale title, visibility or former canonical key.
-            val primary = channels.firstOrNull { it.channelId == id } ?: return@withContext emptyList()
+            val primary = lookupBackup(id) ?: return@withContext emptyList()
             rankedBackupChannels(primary, channels, providers, query) {
                 grouping.choice(primary, it, enabled) != null
             }.mapNotNull { peer -> grouping.choice(primary, peer, enabled)?.let { peer to it } }

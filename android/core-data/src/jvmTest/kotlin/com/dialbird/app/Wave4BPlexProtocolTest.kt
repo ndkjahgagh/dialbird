@@ -21,7 +21,6 @@ import com.dialbird.app.plex.PlexTranscodeDecision
 import com.dialbird.app.plex.PlexTranscodeDownloader
 import java.io.File
 import java.io.IOException
-import java.net.InetAddress
 import java.net.URLDecoder
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
@@ -31,7 +30,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
-import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Response
@@ -56,14 +54,6 @@ class Wave4BPlexProtocolTest {
         val dir = Files.createTempDirectory("dialbird-wave4b-data-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(dir, "test.db"))
         return db to dir
-    }
-
-    private fun fakePublicDns(): Dns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> = when {
-            hostname.startsWith("192-168-0-50.") -> listOf(InetAddress.getByName("192.168.0.50"))
-            hostname == "evil.example.com" -> listOf(InetAddress.getByName("203.0.113.99"))
-            else -> listOf(InetAddress.getByName("203.0.113.20"))
-        }
     }
 
     @Test
@@ -242,7 +232,7 @@ class Wave4BPlexProtocolTest {
         val injectEvilOnPoll = AtomicInteger(0)
         val malformedSegment = AtomicInteger(0)
 
-        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
+        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(publicIp = "203.0.113.20", overrides = mapOf("evil.example.com" to "203.0.113.99")), defaultAllowPrivateLan = false)
             .newBuilder()
             .addInterceptor { chain ->
                 val req = chain.request()
@@ -446,7 +436,7 @@ class Wave4BPlexProtocolTest {
         val serverViewOffsets = HashMap<String, Long>()
         val serverViewCounts = HashMap<String, Int>()
 
-        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
+        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(publicIp = "203.0.113.20", overrides = mapOf("evil.example.com" to "203.0.113.99")), defaultAllowPrivateLan = false)
             .newBuilder()
             .addInterceptor { chain ->
                 val req = chain.request()

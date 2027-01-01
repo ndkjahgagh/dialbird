@@ -35,7 +35,7 @@ import com.dialbird.app.runIsolatedStoreTest
 import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.PlexPlatform
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import java.io.File
 import java.net.InetAddress
 import java.nio.file.Files
@@ -51,7 +51,6 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -75,12 +74,6 @@ import org.junit.Test
 /** Replacing the Plex account or the profile must not carry sessions, library rows or launcher cards across. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlexAccountChangeTest {
-
-    private class FakeUi(initial: MainUiState) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
 
     private class FakePlayback : PlaybackHost {
         override var activeTarget: ActivePlaybackTarget? = null
@@ -142,7 +135,7 @@ class PlexAccountChangeTest {
 
     private class Fixture(
         val controller: PlexController,
-        val ui: FakeUi,
+        val ui: TestUiStateAccess,
         val host: FakeHost,
         val playback: FakePlayback,
         val platform: RecordingPlatform,
@@ -274,7 +267,7 @@ class PlexAccountChangeTest {
             val timelines = CopyOnWriteArrayList<Timeline>()
             val client = httpClient(timelines, accountUser, timelineCode, delayTimeline).also { okClient = it }
             val secrets = InMemorySecretStore().apply { setPlexConfig(config) }
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     enabledModules = EnabledAppModules(iptvLive = false, plex = true),
                     modulesConfigured = true,

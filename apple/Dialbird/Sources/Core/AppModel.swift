@@ -25,31 +25,6 @@ enum AppleVideoOutput {
     }
 }
 
-/// Shared App Group Top Shelf snapshot model consumed by `DialbirdTopShelf`.
-struct TopShelfChannelEntry: Codable, Equatable, Sendable {
-    var channelId: String
-    var title: String
-    var programTitle: String
-    var badge: String
-    var logoUrl: String? = nil
-}
-
-struct TopShelfResumeEntry: Codable, Equatable, Sendable {
-    var itemKey: String
-    var title: String
-    var progressFraction: Double
-    var artworkUrl: String? = nil
-}
-
-struct TopShelfSnapshot: Codable, Equatable, Sendable {
-    var parentalRestricted: Bool
-    var favoriteChannels: [TopShelfChannelEntry]
-    var continueWatching: [TopShelfResumeEntry]
-    var updatedAtEpochSec: Int64
-    var hasFavorites: Bool? = nil
-    var sportsEnabled: Bool? = nil
-}
-
 /// Swift-friendly channel-grouping choice avoiding direct SKIE nested-protocol type spellings in UI code.
 enum AppleChannelGroupingChoice: Equatable, Sendable {
     case merge(primaryId: String, peerId: String)
@@ -92,12 +67,13 @@ struct CompanionLibrary {
 @MainActor
 @Observable
 final class AppModel {
-    static let appGroupId = "group.com.dialbird.app"
+    static let appGroupId = TopShelfSportsStore.appGroupId
+    static let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.11.0"
     #if os(tvOS)
     private static let catalogInitializedKey = "dialbird.catalog.initialized"
     var showCatalogRecovery = false
     #endif
-    static let topShelfDefaultsKey = "dialbird_top_shelf_snapshot_v1"
+    static let topShelfDefaultsKey = TopShelfSnapshot.defaultsKey
 
     let keychain: AppleKeychainStore
     let stringsBridge: AppleStringsBridge
@@ -109,7 +85,6 @@ final class AppModel {
     let container: DialbirdAppleContainer
     private(set) var dvrBridge: AppleDvrBridge?
 
-    private(set) var uiState: MainUiState
     /// Non-tracked snapshot for views that subscribe exclusively to a domain slice (`A-PERF-1`).
     @ObservationIgnored private var _latestUiState: MainUiState
     @ObservationIgnored private var cachedSideGuide: [ChannelEntity]?
@@ -158,7 +133,6 @@ final class AppModel {
     private(set) var subtitleCues: [TextCue] = []
     private(set) var providerHealthBySource: [String: ProviderHealth] = [:]
     private(set) var upNextCountdownSec = 0
-    private(set) var offlineStorageCapGb: Int = 0
     /// The guide's chosen time window, kept while the player replaces the guide. Nil follows the current time.
     var guideWindowStartSec: Int64?
     private var companionLibrary = CompanionLibrary()
@@ -224,38 +198,7 @@ final class AppModel {
 
     func canAccessCompanionRecording(_ item: CompanionRecordingItem) -> Bool {
         guard !isCompanionReplayLocked else { return false }
-        return store.canAccessRecording(item: Self.toRecording(from: item))
-    }
-
-    static func toRecording(from item: CompanionRecordingItem) -> Recording {
-        Recording(
-            id: item.id,
-            channelId: item.channelId,
-            sourceId: item.sourceId,
-            channelTitle: item.channelTitle,
-            groupKey: item.groupKey ?? "",
-            feedKey: item.feedKey ?? "",
-            title: item.title,
-            startMs: item.startMs,
-            endMs: item.endMs,
-            status: item.status,
-            detail: item.detail,
-            safDocumentUri: nil,
-            prePaddingMinutes: Int32(clamping: item.prePaddingMinutes ?? 0),
-            postPaddingMinutes: Int32(clamping: item.postPaddingMinutes ?? 0),
-            detailCode: item.detailCode,
-            smbRelativePath: item.smbRelativePath,
-            adMarkersJson: item.adMarkersJson,
-            failoverCount: Int32(clamping: item.failoverCount ?? 0),
-            originDevice: nil,
-            smbTargetId: nil,
-            contentRating: item.contentRating ?? "",
-            autoRuleId: nil,
-            userOverridden: false,
-            programUid: "",
-            alarmRevision: 0,
-            appliedAlarmRevision: 0
-        )
+        return store.canAccessRecording(item: AppleDvrBridge.makeRecordingFromCompanion(item))
     }
 
     @ObservationIgnored nonisolated(unsafe) private var stateTask: Task<Void, Never>?
@@ -316,7 +259,7 @@ final class AppModel {
         let localMedia = AppleLocalMediaPlatform()
         self.localMediaPlatform = localMedia
 
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.11.0"
+        let appVersion = Self.appVersion
         #if os(tvOS)
         let dbBaseDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -440,7 +383,6 @@ final class AppModel {
         syncBridge.attach(container: builtContainer)
         let initialState = builtContainer.uiState.value
         engine.setCaptionStyle(initialState.captionStyle)
-        self.uiState = initialState
         self._latestUiState = initialState
         self.downloadsByItem = Dictionary(grouping: initialState.vodDownloads, by: \.itemId)
         self.appLanguageTag = initialState.appLanguageTag
@@ -457,7 +399,6 @@ final class AppModel {
         self.toastState = builtContainer.toastState.value
         self.syncStatusText = builtContainer.syncStatusText.value
         self.providerHealthBySource = builtContainer.providerHealth.value
-        self.offlineStorageCapGb = Int(builtContainer.offlineStorageCapGb)
         self.lastCompanionProfileId = initialState.activeProfile.id
         let initialTag = initialState.appLanguageTag
         self.lastAppliedLanguageTag = initialTag
@@ -607,7 +548,7 @@ final class AppModel {
             // background time and before parental relock can remove rows from the visible list.
             pauseForegroundDownloads()
             #endif
-            let keepLiveAudio = uiState.bgAudioEnabled && uiState.singlePlayer.isSinglePlayerOpen && uiState.singlePlayer.isLiveStream && !uiState.singlePlayer.isPaused
+            let keepLiveAudio = currentState.bgAudioEnabled && currentState.singlePlayer.isSinglePlayerOpen && currentState.singlePlayer.isLiveStream && !currentState.singlePlayer.isPaused
             let keepPipAlive = playbackEngine.isPictureInPictureActive(slotId: 0)
             UIApplication.shared.isIdleTimerDisabled = false
             container.onBackground(keepLiveAudioAlive: keepLiveAudio, keepPictureInPicture: keepPipAlive)
@@ -797,7 +738,7 @@ final class AppModel {
                   ) else { return }
 
             // H11: Reconcile local Apple-scheduled rows in Room against the authoritative Companion list.
-            let mapped: [Recording] = recs.map(Self.toRecording(from:))
+            let mapped: [Recording] = recs.map { AppleDvrBridge.makeRecordingFromCompanion($0) }
             try? await self.container.reconcileCompanionRecordings(items: mapped)
             guard !Task.isCancelled, self.currentCompanionOwner == request else { return }
             let activeIds = Set(recs.map(\.id)).union(self._latestUiState.recordings.map(\.id))
@@ -875,12 +816,6 @@ final class AppModel {
         container.onChannelLogoLoadFailed(channelId: channelId, sourceId: sourceId)
     }
 
-    func onPictureInPictureStoppedWhileBackgrounded(generation: Int64? = nil) {
-        container.onPictureInPictureStoppedWhileBackgrounded(
-            generation: generation.map { KotlinLong(value: $0) }
-        )
-    }
-
     @discardableResult
     func openUnifiedContinueWatchingCopy(_ copy: WorkCopyOption, startOver: Bool = false) -> Bool {
         container.openUnifiedContinueWatchingCopy(copy: copy, startOver: startOver)
@@ -894,26 +829,9 @@ final class AppModel {
         try? await container.ungroupWorkCopy(copyKey: copyKey)
     }
 
-    func resetWorkCopyGroupingOverride(_ copyKey: String) async {
-        try? await container.resetWorkCopyGroupingOverride(copyKey: copyKey)
-    }
-
     @discardableResult
     func refreshUnifiedWorkCopyGroups() async -> [UnifiedWorkCopyGroup] {
         (try? await container.refreshUnifiedWorkCopyGroups()) ?? []
-    }
-
-    @discardableResult
-    func repairPersonalizationStore(
-        watchlist: Bool,
-        followed: Bool,
-        keepRecoverableBase: Bool
-    ) -> PersonalizationHealthState {
-        container.repairPersonalizationStore(
-            watchlist: watchlist,
-            followed: followed,
-            keepRecoverableBase: keepRecoverableBase
-        )
     }
 
     @discardableResult
@@ -929,11 +847,6 @@ final class AppModel {
             repairFollowed: repairFollowed,
             keepFollowedBase: keepFollowedBase
         )
-    }
-
-    @discardableResult
-    func refreshOutboxSyncStatus() async -> OutboxSyncStatus {
-        (try? await container.refreshOutboxSyncStatus()) ?? currentState.outboxSyncStatus
     }
 
     @discardableResult
@@ -1221,7 +1134,9 @@ final class AppModel {
         mode: PlexDownloadMode = .original,
         onSettled: @escaping @MainActor () -> Void
     ) {
-        vodDownloadManager.enqueuePlexDownload(container: container, item: item, mode: mode, onSettled: onSettled)
+        container.store.enqueuePlexDownload(item: item, mode: mode, onSettled: {
+            Task { @MainActor in onSettled() }
+        })
     }
 
     // MARK: - Modular App Features & Plex Media Server
@@ -1387,7 +1302,7 @@ final class AppModel {
 
     func deletePlexSmartRule(serverMachineId: String, seriesRatingKey: String) async {
         try? await store.deletePlexSmartRule(
-            profileId: uiState.activeProfile.id,
+            profileId: currentState.activeProfile.id,
             serverMachineId: serverMachineId,
             seriesRatingKey: seriesRatingKey
         )
@@ -1411,36 +1326,29 @@ final class AppModel {
         store.refreshGuideHealth()
     }
 
+    private var activeChannelGroupingProfileId: String? {
+        let profileId = currentState.channelGroupingProfileId ?? currentState.activeProfile.id
+        return profileId.isEmpty ? nil : profileId
+    }
+
     func applyChannelGroupingChoice(_ choice: AppleChannelGroupingChoice) {
+        guard let profileId = activeChannelGroupingProfileId else { return }
         switch choice {
         case let .merge(primaryId, peerId):
-            mergeChannelIntoGroup(primaryId: primaryId, peerId: peerId)
+            container.editChannelGrouping(
+                profileId: profileId,
+                edit: AppleModelBuilders.shared.makeChannelGroupingMerge(primaryId: primaryId, peerId: peerId)
+            )
         case let .split(primaryId, peerId):
-            splitChannelFromGroup(primaryId: primaryId, peerId: peerId)
+            container.editChannelGrouping(
+                profileId: profileId,
+                edit: AppleModelBuilders.shared.makeChannelGroupingSplit(primaryId: primaryId, peerId: peerId)
+            )
         }
     }
 
-    func mergeChannelIntoGroup(primaryId: String, peerId: String) {
-        let profileId = uiState.channelGroupingProfileId ?? uiState.activeProfile.id
-        guard !profileId.isEmpty else { return }
-        container.editChannelGrouping(
-            profileId: profileId,
-            edit: AppleModelBuilders.shared.makeChannelGroupingMerge(primaryId: primaryId, peerId: peerId)
-        )
-    }
-
-    func splitChannelFromGroup(primaryId: String, peerId: String) {
-        let profileId = uiState.channelGroupingProfileId ?? uiState.activeProfile.id
-        guard !profileId.isEmpty else { return }
-        container.editChannelGrouping(
-            profileId: profileId,
-            edit: AppleModelBuilders.shared.makeChannelGroupingSplit(primaryId: primaryId, peerId: peerId)
-        )
-    }
-
     func resetChannelGrouping(channelId: String) {
-        let profileId = uiState.channelGroupingProfileId ?? uiState.activeProfile.id
-        guard !profileId.isEmpty else { return }
+        guard let profileId = activeChannelGroupingProfileId else { return }
         container.editChannelGrouping(
             profileId: profileId,
             edit: AppleModelBuilders.shared.makeChannelGroupingReset(primaryId: channelId)
@@ -1568,11 +1476,7 @@ final class AppModel {
 
     @discardableResult
     func setOfflineStorageCapGb(_ gb: Int) -> Bool {
-        let ok = container.setOfflineStorageCapGb(gb: Int32(max(0, gb)))
-        if ok {
-            offlineStorageCapGb = Int(container.offlineStorageCapGb)
-        }
-        return ok
+        container.setOfflineStorageCapGb(gb: Int32(max(0, gb)))
     }
 
     func setThemeMode(_ mode: AppThemeMode) {
@@ -1596,12 +1500,7 @@ final class AppModel {
         let refreshedAt = refreshed.isFinite && refreshed > 0 && refreshed < Double(Int64.max) ? Int64(refreshed) : 0
         let games = st.enabledModules.effectiveSports && !restricted ? st.games : []
         let entries: [TopShelfSportsEntry] = games.lazy.filter { $0.isLive }.prefix(8).map { g in
-            let detail: String
-            if spoilerSafe {
-                detail = g.isLive ? loc("common_live") : (g.isCompleted ? loc("sports_status_final") : "")
-            } else {
-                detail = g.statusDetail
-            }
+            let detail = spoilerSafe ? loc("common_live") : g.statusDetail
             return TopShelfSportsEntry(
                 gameId: g.gameId,
                 title: g.title,
@@ -1702,22 +1601,13 @@ final class AppModel {
                 let changes = AppleScreenChanges(previous: previousState, current: state)
                 if changes.sideGuide { self.cachedSideGuide = nil }
                 self._latestUiState = state
-                self.uiState = state
                 if changes.profilePicker { self.profilePickerRevision &+= 1 }
                 if changes.multiView { self.multiViewRevision &+= 1 }
                 if changes.onboarding { self.onboardingRevision &+= 1 }
                 if changes.sports { self.sportsRevision &+= 1 }
                 if changes.homePlex { self.homePlexRevision &+= 1 }
-                if changes.recordings ||
-                    previousState.pendingDispatcharrBookings != state.pendingDispatcharrBookings ||
-                    previousState.autoDvrRuleExplanations != state.autoDvrRuleExplanations {
-                    self.recordingRevision &+= 1
-                }
-                if changes.sourceSettings ||
-                    previousState.guideHealth != state.guideHealth ||
-                    previousState.guideHealthBySource != state.guideHealthBySource {
-                    self.sourceSettingsRevision &+= 1
-                }
+                if changes.recordings { self.recordingRevision &+= 1 }
+                if changes.sourceSettings { self.sourceSettingsRevision &+= 1 }
                 if state.appLanguageTag != self.appLanguageTag {
                     self.appLanguageTag = state.appLanguageTag
                 }
@@ -1756,10 +1646,6 @@ final class AppModel {
                 if changes.localMediaProjection {
                     let nextLocalMedia = AppleLocalMediaSlice(state: state)
                     if nextLocalMedia != self.localMediaSlice { self.localMediaSlice = nextLocalMedia }
-                }
-                let syncedOfflineCapGb = Int(state.offlineMaxStorageGb)
-                if self.offlineStorageCapGb != syncedOfflineCapGb {
-                    self.offlineStorageCapGb = syncedOfflineCapGb
                 }
                 if self.pendingVodDeepLink != nil {
                     _ = self.tryFulfillPendingVodDeepLink(with: state)

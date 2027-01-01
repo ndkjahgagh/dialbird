@@ -2,6 +2,11 @@ package com.dialbird.app.apple
 
 import com.dialbird.app.ActiveSeriesEpisodeOption
 import com.dialbird.app.MainUiState
+import com.dialbird.app.data.config.StartupCacheStats
+import com.dialbird.app.data.db.DispatcharrPendingBookingEntity
+import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.ingest.GuideHealthSummary
+import com.dialbird.app.vm.dvr.AutoDvrRuleExplanation
 import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -51,11 +56,63 @@ class AppleScreenChangesTest {
         val recording = AppleScreenChanges(state, state.copy(pendingOpenRecordingId = "1"))
         assertTrue(recording.recordings)
         assertFalse(recording.sourceSettings)
+        val booking = AppleScreenChanges(
+            state,
+            state.copy(
+                pendingDispatcharrBookings = listOf(
+                    DispatcharrPendingBookingEntity(
+                        requestId = "req-1",
+                        sourceId = "src-1",
+                        channelId = 1,
+                        programTitle = "Game",
+                        rawStartEpochSec = 100L,
+                        rawEndEpochSec = 200L,
+                        paddedStartEpochSec = 90L,
+                        paddedEndEpochSec = 210L,
+                        submittedAtEpochMs = 1_000L,
+                        status = DispatcharrPendingBookingEntity.STATUS_SUBMITTING,
+                    ),
+                ),
+            ),
+        )
+        assertTrue(booking.recordings)
+        assertTrue(booking.settingsProjection)
+        val explanation = AppleScreenChanges(
+            state,
+            state.copy(
+                autoDvrRuleExplanations = listOf(
+                    AutoDvrRuleExplanation("rule-1", "ch-1", "Game", 100L, 200L, "SKIP", "CAPACITY_CONFLICT"),
+                ),
+            ),
+        )
+        assertTrue(explanation.recordings)
+        assertTrue(explanation.settingsProjection)
+        val guideHealth = AppleScreenChanges(
+            state,
+            state.copy(guideHealth = GuideHealthSummary(totalGuideProgramsKept = 42)),
+        )
+        assertTrue(guideHealth.sourceSettings)
+        assertFalse(guideHealth.recordings)
         val countries = AppleScreenChanges(state, state.copy(countryFilterIncludeUntagged = !state.countryFilterIncludeUntagged))
         assertTrue(countries.sourceSettings)
         assertFalse(countries.recordings)
         val profile = AppleScreenChanges(state, state.copy(activeProfile = state.activeProfile.copy(id = "other")))
         assertTrue(profile.sourceSettings)
         assertTrue(profile.recordings)
+    }
+
+    @Test
+    fun androidOnlySettingsAndProfileCountDoNotTriggerSettingsProjection() {
+        val state = MainUiState()
+        val androidOnly = state.copy(
+            syncOnMetered = !state.syncOnMetered,
+            startupCatalogCacheEnabled = !state.startupCatalogCacheEnabled,
+            startupCacheStats = StartupCacheStats(exists = true, sizeBytes = 1024L),
+            biometricParentalEnabled = !state.biometricParentalEnabled,
+            profiles = listOf(UserProfileEntity(id = "p1", name = "Default"), UserProfileEntity(id = "p2", name = "Kids")),
+        )
+        val diff = AppleScreenChanges(state, androidOnly)
+        assertFalse(diff.settingsProjection)
+        assertTrue(diff.profilePicker)
     }
 }

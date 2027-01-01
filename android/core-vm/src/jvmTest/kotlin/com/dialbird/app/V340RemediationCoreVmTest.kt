@@ -90,7 +90,7 @@ import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.PlexPlatform
 import com.dialbird.app.vm.core.StorePlatformHost
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import java.io.File
 import java.io.IOException
@@ -261,10 +261,7 @@ class V340RemediationCoreVmTest {
             val prefs = InMemoryPreferencesStore()
             val parental = ParentalControls(prefs)
             val uiFlow = MutableStateFlow(MainUiState())
-            val ui = object : UiStateAccess {
-                override val value: MainUiState get() = uiFlow.value
-                override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-            }
+            val ui = TestUiStateAccess(uiFlow)
             var nowWallMs = 1_000_000L
             var elapsedClockMs = 50_000L
             val purgedProfileIds = CopyOnWriteArrayList<String>()
@@ -785,10 +782,7 @@ class V340RemediationCoreVmTest {
                     vodDownloads = listOf(otherProfileDl, restrictedCategoryDl, allowedDl),
                 ),
             )
-            val ui = object : UiStateAccess {
-                override val value: MainUiState get() = uiFlow.value
-                override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-            }
+            val ui = TestUiStateAccess(uiFlow)
             val openedIds = CopyOnWriteArrayList<String>()
             val toasts = ToastController(scope, mainImmediate = testDispatcher)
             val controller = VodDownloadController(
@@ -995,10 +989,7 @@ class V340RemediationCoreVmTest {
                     jellyfin = JellyfinUiState(isConfigured = true, isLoadingItems = false),
                 ),
             )
-            val jfUi = object : UiStateAccess {
-                override val value: MainUiState get() = jfUiFlow.value
-                override fun update(transform: (MainUiState) -> MainUiState) = jfUiFlow.update(transform)
-            }
+            val jfUi = TestUiStateAccess(jfUiFlow)
             val jfSecrets = InMemorySecretStore().apply {
                 setJellyfinConfig(
                     JellyfinConfig(
@@ -1097,10 +1088,7 @@ class V340RemediationCoreVmTest {
                     plex = PlexUiState(isConfigured = true, isLoadingHome = false),
                 ),
             )
-            val plexUi = object : UiStateAccess {
-                override val value: MainUiState get() = plexUiFlow.value
-                override fun update(transform: (MainUiState) -> MainUiState) = plexUiFlow.update(transform)
-            }
+            val plexUi = TestUiStateAccess(plexUiFlow)
             val plexRequestStarted = CountDownLatch(1)
             val plexRequestReleased = CountDownLatch(1)
             val mockPlexClient = IptvHttpClient.createGuardedClient(
@@ -1187,10 +1175,7 @@ class V340RemediationCoreVmTest {
             // C) DvrController.launchDvr surfaces exceptions instead of silently swallowing
             val dvrToasts = ToastController(scope, mainImmediate = testDispatcher)
             val dvrUiFlow = MutableStateFlow(MainUiState())
-            val dvrUi = object : UiStateAccess {
-                override val value: MainUiState get() = dvrUiFlow.value
-                override fun update(transform: (MainUiState) -> MainUiState) = dvrUiFlow.update(transform)
-            }
+            val dvrUi = TestUiStateAccess(dvrUiFlow)
             val dvrController = DvrController(
                 parent = scope,
                 ui = dvrUi,
@@ -2173,10 +2158,7 @@ class V340RemediationCoreVmTest {
                     ),
                 ),
             )
-            val controllerUi = object : UiStateAccess {
-                override val value: MainUiState get() = controllerUiFlow.value
-                override fun update(transform: (MainUiState) -> MainUiState) = controllerUiFlow.update(transform)
-            }
+            val controllerUi = TestUiStateAccess(controllerUiFlow)
             val mockIptvHttp = IptvHttpClient(smartOkClient)
             val vodController = VodDownloadController(
                 parent = parentScope,

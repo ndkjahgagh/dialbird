@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -55,47 +54,27 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.PlexUiState
 import com.dialbird.app.UnifiedContinueWatchingItem
 import com.dialbird.app.data.config.EnabledAppModules
-import com.dialbird.app.data.config.InMemoryPreferencesStore
-import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ParentRules
-import com.dialbird.app.data.config.ParentalControls
-import com.dialbird.app.data.config.ResolvedPlaybackRequest
-import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinLibraryView
-import com.dialbird.app.player.BroadcastLoudnessMode
-import com.dialbird.app.player.StreamDiagnosticsSnapshot
-import com.dialbird.app.player.TrackType
-import com.dialbird.app.player.VideoDecoderMode
-import com.dialbird.app.player.api.PlaybackEngine
-import com.dialbird.app.player.api.PlaybackEngineListener
-import com.dialbird.app.player.api.PlayerSlotHandle
-import com.dialbird.app.player.api.PlayerSlotState
-import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.plex.PlexCollectionRoute
 import com.dialbird.app.plex.PlexLibrarySection
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexMediaStream
 import com.dialbird.app.plex.PlexMediaVersion
-import com.dialbird.app.sports.EspnFetchSnapshot
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.LocalPlatformArtworkHost
 import com.dialbird.app.ui.PlatformArtworkHost
-import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.ProvidePlatformBackHost
 import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.rememberSaveableTvFocusRestoreScope
 import com.dialbird.app.ui.resetJvmKeyRepeatState
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+import com.dialbird.app.ui.withTestDialbirdStore
 import com.dialbird.app.ui.theme.CinemaTokens
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
-import com.dialbird.app.vm.core.EspnFetcher
-import com.dialbird.app.vm.core.JvmStorePlatformHost
+import com.dialbird.app.vm.CatchupRef
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodCategory
 import com.dialbird.app.vod.VodDetailInfo
@@ -104,23 +83,9 @@ import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
-import kotlinx.coroutines.test.setMain
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.HttpUrl
 import org.jetbrains.compose.resources.getString
@@ -131,12 +96,11 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
-import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import com.dialbird.app.ui.setDialbirdContent
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class, ExperimentalComposeUiApi::class)
 class OnDemandAndPlexRemediationTest {
@@ -201,92 +165,20 @@ class OnDemandAndPlexRemediationTest {
         }
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
     private fun withTestStore(block: (DialbirdStore) -> Unit) {
-        val prevLocale = Locale.getDefault()
-        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-vod-remed-test") }
-        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
-        var mainSet = false
-        var tempDir: File? = null
-        var db: DialbirdDatabase? = null
-        var parentScope: CoroutineScope? = null
-        var store: DialbirdStore? = null
-        try {
-            Locale.setDefault(Locale.ENGLISH)
-            Dispatchers.setMain(mainDispatcher)
-            mainSet = true
-            val createdDir = Files.createTempDirectory("dialbird-vod-remed-").toFile().also { tempDir = it }
-            val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
-            val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
-            val prefs = InMemoryPreferencesStore().apply {
-                edit(commit = true) {
-                    putBoolean("onboarding_completed", true)
+        withTestDialbirdStore(
+            seedDefaultSource = false,
+            waitForCatalog = false,
+            threadName = "dialbird-vod-remed-test",
+            tempDirPrefix = "dialbird-vod-remed-",
+            configurePrefs = { prefs ->
+                prefs.edit(commit = true) {
                     putBoolean("sync_on_launch", false)
                     putBoolean("bg_sync_enabled", false)
                 }
-            }
-            val noOpEspn = EspnFetcher { _, _, _, _, _ ->
-                EspnFetchSnapshot(
-                    scoreboardEventsByLeague = emptyMap(),
-                    teamSchedules = emptyMap(),
-                    allEvents = emptyList(),
-                    scoresStale = false,
-                    lastSuccessEpochSec = 0.0,
-                )
-            }
-            val noOpEngine = object : PlaybackEngine {
-                private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
-                private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
-                override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
-                override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
-                    override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) = Unit
-                    override fun play() = Unit
-                    override fun pause() = Unit
-                    override fun seekTo(positionMs: Long) = Unit
-                    override fun stop() = Unit
-                    override fun setVolume(volume: Float) = Unit
-                    override fun setPlaybackSpeed(speed: Float) = Unit
-                    override fun setAudioDelayMs(delayMs: Long) = Unit
-                    override fun setLoudnessMode(mode: BroadcastLoudnessMode) = Unit
-                    override fun selectTrack(type: TrackType, trackId: String?) = Unit
-                    override fun setVideoDecoderOverride(mode: VideoDecoderMode?) = Unit
-                    override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
-                }
-                override fun releaseSlot(slotId: Int) = Unit
-                override fun supportsSoftwareVideoDecoder(): Boolean = false
-                override fun recommendedMaxMultiViewSlots(): Int = 2
-                override fun addListener(listener: PlaybackEngineListener) { listeners.addIfAbsent(listener) }
-                override fun removeListener(listener: PlaybackEngineListener) { listeners.remove(listener) }
-            }
-            val createdStore = DialbirdStore(
-                parentScope = activeScope,
-                prefs = prefs,
-                parental = ParentalControls(prefs),
-                secretStore = InMemorySecretStore(),
-                dbProvider = { openedDb },
-                playbackEngine = noOpEngine,
-                storePlatform = JvmStorePlatformHost(),
-                espnFetcher = noOpEspn,
-                mainImmediate = mainDispatcher,
-            )
-            store = createdStore
-            block(createdStore)
-        } finally {
-            runCatching { store?.onCleared() }
-            runCatching {
-                runBlocking {
-                    withContext(NonCancellable) {
-                        parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
-                    }
-                }
-            }
-            runCatching { db?.close() }
-            if (mainSet) {
-                runCatching { Dispatchers.resetMain() }
-            }
-            runCatching { mainExecutor.shutdownNow() }
-            runCatching { tempDir?.deleteRecursively() }
-            Locale.setDefault(prevLocale)
+            },
+        ) { store, _ ->
+            block(store)
         }
     }
 
@@ -326,7 +218,7 @@ class OnDemandAndPlexRemediationTest {
         val catchup = sampleDownload("catchup", VodDownloadEntity.STATUS_DOWNLOADING).copy(
             sourceId = "src",
             itemKind = com.dialbird.app.vod.VodDownloadManager.CATCHUP,
-            itemId = """{"channelId":"missing"}""",
+            itemId = CatchupRef("missing", 1L, "ch.tv", 100L, 200L).encode(),
         )
         val other = sampleDownload("movie", VodDownloadEntity.STATUS_DOWNLOADING)
         var downloads by mutableStateOf(listOf(catchup, other))
@@ -342,7 +234,7 @@ class OnDemandAndPlexRemediationTest {
         }
         runOnIdle {
             assertEquals(20_000, reads.get())
-            downloads = listOf(catchup.copy(itemId = """{"channelId":"target"}"""))
+            downloads = listOf(catchup.copy(itemId = CatchupRef("target", 1L, "ch.tv", 100L, 200L).encode()))
         }
         waitUntil(timeoutMillis = 5_000L) { resolved.get() == setOf("target") }
         assertEquals(20_001, reads.get())
@@ -386,25 +278,20 @@ class OnDemandAndPlexRemediationTest {
             ),
         )
         setContent {
-            CompositionLocalProvider(
-                LocalPlatformArtworkHost provides host,
-                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-            ) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    val loader = host.getOrCreateJellyfinImageLoader(null)
-                    JellyfinPosterCard(
+            DialbirdUiTestHost(extraLocals = listOf(LocalPlatformArtworkHost provides host)) {
+                val loader = host.getOrCreateJellyfinImageLoader(null)
+                JellyfinPosterCard(
+                    item = episode, serverUrl = server, cacheAccountKey = "test", imageLoader = loader,
+                    retryGeneration = 0, landscape = true, isNextUpShelf = true,
+                    hideUnstartedEpisodeSpoilers = true, modifier = Modifier.size(224.dp, 200.dp), onClick = {},
+                )
+                ProvidePlatformBackHost {
+                    JellyfinDetailDialog(
                         item = episode, serverUrl = server, cacheAccountKey = "test", imageLoader = loader,
-                        retryGeneration = 0, landscape = true, isNextUpShelf = true,
-                        hideUnstartedEpisodeSpoilers = true, modifier = Modifier.size(224.dp, 200.dp), onClick = {},
+                        seasons = emptyList(), selectedSeasonId = null, episodes = emptyList(), isLoading = false,
+                        hideUnstartedEpisodeSpoilers = true, onSelectSeason = {},
+                        onPlayItem = { _, _, _, _ -> }, onDismiss = {},
                     )
-                    ProvidePlatformBackHost {
-                        JellyfinDetailDialog(
-                            item = episode, serverUrl = server, cacheAccountKey = "test", imageLoader = loader,
-                            seasons = emptyList(), selectedSeasonId = null, episodes = emptyList(), isLoading = false,
-                            hideUnstartedEpisodeSpoilers = true, onSelectSeason = {},
-                            onPlayItem = { _, _, _, _ -> }, onDismiss = {},
-                        )
-                    }
                 }
             }
         }
@@ -423,22 +310,15 @@ class OnDemandAndPlexRemediationTest {
             id = "late", name = "Episode", type = "Episode", episodeStillImageTag = "still", played = true,
         )
         setContent {
-            CompositionLocalProvider(
-                LocalPlatformArtworkHost provides host,
-                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-            ) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        JellyfinDetailDialog(
-                            item = JellyfinItem("series", "Series", "Series"),
-                            serverUrl = "https://jellyfin.example", cacheAccountKey = "test", imageLoader = loader,
-                            seasons = listOf(JellyfinItem("season", "Season 1", "Season")),
-                            selectedSeasonId = "season", episodes = listOf(episode), isLoading = false,
-                            hideUnstartedEpisodeSpoilers = true, onSelectSeason = {},
-                            onPlayItem = { _, _, _, _ -> }, onDismiss = {},
-                        )
-                    }
-                }
+            DialbirdUiTestHost(extraLocals = listOf(LocalPlatformArtworkHost provides host)) {
+                JellyfinDetailDialog(
+                    item = JellyfinItem("series", "Series", "Series"),
+                    serverUrl = "https://jellyfin.example", cacheAccountKey = "test", imageLoader = loader,
+                    seasons = listOf(JellyfinItem("season", "Season 1", "Season")),
+                    selectedSeasonId = "season", episodes = listOf(episode), isLoading = false,
+                    hideUnstartedEpisodeSpoilers = true, onSelectSeason = {},
+                    onPlayItem = { _, _, _, _ -> }, onDismiss = {},
+                )
             }
         }
         waitForIdle()
@@ -484,27 +364,22 @@ class OnDemandAndPlexRemediationTest {
         val movies = (1..4).map { PlexMediaItem(it.toString(), "/$it", type = "movie", title = "Feature Film $it") }
         var viewport by mutableStateOf(256.dp) // 512 px at the 320 dpi TV configuration
         setContent {
-            CompositionLocalProvider(
-                LocalIsTvDevice provides true,
-                LocalInputModeManager provides keyboardInputModeManager,
-                LocalPlatformArtworkHost provides host,
-                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                LocalDensity provides Density(1f),
+            DialbirdUiTestHost(
+                isTv = true,
+                extraLocals = listOf(LocalInputModeManager provides keyboardInputModeManager, LocalPlatformArtworkHost provides host, LocalDensity provides Density(1f)),
             ) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    Box(Modifier.size(width = 840.dp, height = viewport)) {
-                        PlexItemsGrid(
-                            items = movies,
-                            plex = PlexUiState(),
-                            imageLoader = host.defaultImageLoader(),
-                            retryGeneration = 0,
-                            focusRestore = rememberSaveableTvFocusRestoreScope(),
-                            hasMore = false,
-                            hideUnstartedEpisodeSpoilers = true,
-                            onLoadMore = {},
-                            onItemClick = {},
-                        )
-                    }
+                Box(Modifier.size(width = 840.dp, height = viewport)) {
+                    PlexItemsGrid(
+                        items = movies,
+                        plex = PlexUiState(),
+                        imageLoader = host.defaultImageLoader(),
+                        retryGeneration = 0,
+                        focusRestore = rememberSaveableTvFocusRestoreScope(),
+                        hasMore = false,
+                        hideUnstartedEpisodeSpoilers = true,
+                        onLoadMore = {},
+                        onItemClick = {},
+                    )
                 }
             }
         }
@@ -530,31 +405,27 @@ class OnDemandAndPlexRemediationTest {
         var restore by mutableStateOf<String?>("75")
         var requests = 0
         setContent {
-            CompositionLocalProvider(
-                LocalIsTvDevice provides true,
-                LocalInputModeManager provides keyboardInputModeManager,
-                LocalPlatformArtworkHost provides host,
-                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+            DialbirdUiTestHost(
+                isTv = true,
+                extraLocals = listOf(LocalInputModeManager provides keyboardInputModeManager, LocalPlatformArtworkHost provides host),
             ) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    Box(Modifier.size(width = 640.dp, height = 480.dp)) {
-                        PlexItemsGrid(
-                            items = all.take(offset),
-                            plex = PlexUiState(selectedSectionKey = index, sectionNextOffset = offset),
-                            imageLoader = host.defaultImageLoader(),
-                            retryGeneration = 0,
-                            focusRestore = rememberSaveableTvFocusRestoreScope(),
-                            hasMore = offset < all.size,
-                            hideUnstartedEpisodeSpoilers = true,
-                            onLoadMore = {
-                                requests++
-                                offset = all.size
-                            },
-                            onItemClick = {},
-                            restoreRatingKey = restore,
-                            onRestored = { restore = null },
-                        )
-                    }
+                Box(Modifier.size(width = 640.dp, height = 480.dp)) {
+                    PlexItemsGrid(
+                        items = all.take(offset),
+                        plex = PlexUiState(selectedSectionKey = index, sectionNextOffset = offset),
+                        imageLoader = host.defaultImageLoader(),
+                        retryGeneration = 0,
+                        focusRestore = rememberSaveableTvFocusRestoreScope(),
+                        hasMore = offset < all.size,
+                        hideUnstartedEpisodeSpoilers = true,
+                        onLoadMore = {
+                            requests++
+                            offset = all.size
+                        },
+                        onItemClick = {},
+                        restoreRatingKey = restore,
+                        onRestored = { restore = null },
+                    )
                 }
             }
         }
@@ -569,14 +440,12 @@ class OnDemandAndPlexRemediationTest {
         val count = "12 épisodes non visionnés"
         var width by mutableStateOf(108.dp)
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                CompositionLocalProvider(LocalDensity provides Density(1f, 2f), LocalIsTvDevice provides false) {
-                    VodPosterCardBase(
-                        title = "Show", subtitle = "Drama", rating = "8.5", posterUrl = "", imageLoader = null,
-                        progressFraction = 0f, isInWatchlist = true, badgeText = count,
-                        modifier = Modifier.width(width), onClick = {},
-                    )
-                }
+            DialbirdUiTestHost(extraLocals = listOf(LocalDensity provides Density(1f, 2f))) {
+                VodPosterCardBase(
+                    title = "Show", subtitle = "Drama", rating = "8.5", posterUrl = "", imageLoader = null,
+                    progressFraction = 0f, isInWatchlist = true, badgeText = count,
+                    modifier = Modifier.width(width), onClick = {},
+                )
             }
         }
         for (size in listOf(108.dp, 132.dp)) {
@@ -592,14 +461,12 @@ class OnDemandAndPlexRemediationTest {
         var text by mutableStateOf("")
         val field = FocusRequester()
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
-                    Row(Modifier.width(300.dp)) {
-                        LibrarySearchControls(
-                            draft = text, query = "", onDraft = { text = it }, onSubmit = {},
-                            fieldFocusRequester = field, up = { FocusRequester.Default }, down = { FocusRequester.Default },
-                        )
-                    }
+            DialbirdUiTestHost(extraLocals = listOf(LocalDensity provides Density(1f, 2f))) {
+                Row(Modifier.width(300.dp)) {
+                    LibrarySearchControls(
+                        draft = text, query = "", onDraft = { text = it }, onSubmit = {},
+                        fieldFocusRequester = field, up = { FocusRequester.Default }, down = { FocusRequester.Default },
+                    )
                 }
             }
         }
@@ -636,27 +503,21 @@ class OnDemandAndPlexRemediationTest {
             val noItemsText = runBlocking { getString(Res.string.vod_no_items_found) }
 
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalInputModeManager provides keyboardInputModeManager,
-                    LocalPlatformArtworkHost provides host,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                DialbirdUiTestHost(
+                    isTv = true,
+                    extraLocals = listOf(LocalInputModeManager provides keyboardInputModeManager, LocalPlatformArtworkHost provides host),
                 ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                                JellyfinLibraryBody(
-                                    state = state,
-                                    viewModel = store,
-                                    defaultImageLoader = host.defaultImageLoader(),
-                                    imageLoader = host.getOrCreateJellyfinImageLoader(null),
-                                    retryGeneration = 0,
-                                    onRetryArtwork = {},
-                                    isPhoneCompact = false,
-                                    focusRestore = rememberSaveableTvFocusRestoreScope(),
-                                )
-                            }
-                        }
+                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                        JellyfinLibraryBody(
+                            state = state,
+                            viewModel = store,
+                            defaultImageLoader = host.defaultImageLoader(),
+                            imageLoader = host.getOrCreateJellyfinImageLoader(null),
+                            retryGeneration = 0,
+                            onRetryArtwork = {},
+                            isPhoneCompact = false,
+                            focusRestore = rememberSaveableTvFocusRestoreScope(),
+                        )
                     }
                 }
             }
@@ -692,27 +553,21 @@ class OnDemandAndPlexRemediationTest {
             val noItemsText = runBlocking { getString(Res.string.vod_no_items_found) }
 
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalInputModeManager provides keyboardInputModeManager,
-                    LocalPlatformArtworkHost provides host,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                DialbirdUiTestHost(
+                    isTv = true,
+                    extraLocals = listOf(LocalInputModeManager provides keyboardInputModeManager, LocalPlatformArtworkHost provides host),
                 ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                                JellyfinLibraryBody(
-                                    state = state,
-                                    viewModel = store,
-                                    defaultImageLoader = host.defaultImageLoader(),
-                                    imageLoader = host.getOrCreateJellyfinImageLoader(null),
-                                    retryGeneration = 0,
-                                    onRetryArtwork = {},
-                                    isPhoneCompact = false,
-                                    focusRestore = rememberSaveableTvFocusRestoreScope(),
-                                )
-                            }
-                        }
+                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                        JellyfinLibraryBody(
+                            state = state,
+                            viewModel = store,
+                            defaultImageLoader = host.defaultImageLoader(),
+                            imageLoader = host.getOrCreateJellyfinImageLoader(null),
+                            retryGeneration = 0,
+                            onRetryArtwork = {},
+                            isPhoneCompact = false,
+                            focusRestore = rememberSaveableTvFocusRestoreScope(),
+                        )
                     }
                 }
             }
@@ -754,27 +609,21 @@ class OnDemandAndPlexRemediationTest {
             )
 
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalInputModeManager provides keyboardInputModeManager,
-                    LocalPlatformArtworkHost provides host,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                DialbirdUiTestHost(
+                    isTv = true,
+                    extraLocals = listOf(LocalInputModeManager provides keyboardInputModeManager, LocalPlatformArtworkHost provides host),
                 ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                                JellyfinLibraryBody(
-                                    state = state,
-                                    viewModel = store,
-                                    defaultImageLoader = host.defaultImageLoader(),
-                                    imageLoader = host.getOrCreateJellyfinImageLoader(null),
-                                    retryGeneration = 0,
-                                    onRetryArtwork = {},
-                                    isPhoneCompact = false,
-                                    focusRestore = rememberSaveableTvFocusRestoreScope(),
-                                )
-                            }
-                        }
+                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                        JellyfinLibraryBody(
+                            state = state,
+                            viewModel = store,
+                            defaultImageLoader = host.defaultImageLoader(),
+                            imageLoader = host.getOrCreateJellyfinImageLoader(null),
+                            retryGeneration = 0,
+                            onRetryArtwork = {},
+                            isPhoneCompact = false,
+                            focusRestore = rememberSaveableTvFocusRestoreScope(),
+                        )
                     }
                 }
             }
@@ -818,24 +667,18 @@ class OnDemandAndPlexRemediationTest {
             val noItemsText = runBlocking { getString(Res.string.vod_no_items_found) }
 
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalInputModeManager provides keyboardInputModeManager,
-                    LocalPlatformArtworkHost provides host,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                DialbirdUiTestHost(
+                    isTv = true,
+                    extraLocals = listOf(LocalInputModeManager provides keyboardInputModeManager, LocalPlatformArtworkHost provides host),
                 ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                                IptvVodLibraryBody(
-                                    state = state,
-                                    viewModel = store,
-                                    defaultImageLoader = host.defaultImageLoader(),
-                                    isPhoneCompact = false,
-                                    focusRestore = rememberSaveableTvFocusRestoreScope(),
-                                )
-                            }
-                        }
+                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                        IptvVodLibraryBody(
+                            state = state,
+                            viewModel = store,
+                            defaultImageLoader = host.defaultImageLoader(),
+                            isPhoneCompact = false,
+                            focusRestore = rememberSaveableTvFocusRestoreScope(),
+                        )
                     }
                 }
             }
@@ -876,27 +719,19 @@ class OnDemandAndPlexRemediationTest {
             val homeLabel = runBlocking { getString(Res.string.plex_tab_home) }
 
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalPlatformArtworkHost provides host,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(width = 480.dp, height = 640.dp)) {
-                                PlexLibraryBody(
-                                    state = state,
-                                    viewModel = store,
-                                    imageLoader = host.defaultImageLoader(),
-                                    retryGeneration = 0,
-                                    isPhoneCompact = false,
-                                    focusRestore = rememberSaveableTvFocusRestoreScope(),
-                                    entryFocusRequester = entryFocus,
-                                    upFocusRequester = null,
-                                    navigationFocusRequester = null,
-                                )
-                            }
-                        }
+                DialbirdUiTestHost(isTv = true, extraLocals = listOf(LocalPlatformArtworkHost provides host)) {
+                    Box(Modifier.size(width = 480.dp, height = 640.dp)) {
+                        PlexLibraryBody(
+                            state = state,
+                            viewModel = store,
+                            imageLoader = host.defaultImageLoader(),
+                            retryGeneration = 0,
+                            isPhoneCompact = false,
+                            focusRestore = rememberSaveableTvFocusRestoreScope(),
+                            entryFocusRequester = entryFocus,
+                            upFocusRequester = null,
+                            navigationFocusRequester = null,
+                        )
                     }
                 }
             }
@@ -948,23 +783,17 @@ class OnDemandAndPlexRemediationTest {
             val resumeLabel = runBlocking { getString(Res.string.vod_download_resume) }
 
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalPlatformArtworkHost provides host,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(width = 800.dp, height = 720.dp)) {
-                            VodDownloadsBody(
-                                downloads = listOf(completed, paused, downloading),
-                                imageLoader = host.defaultImageLoader(),
-                                state = null,
-                                onPause = {},
-                                onResume = {},
-                                onPlayOffline = {},
-                                onDelete = {},
-                            )
-                        }
+                DialbirdUiTestHost(extraLocals = listOf(LocalPlatformArtworkHost provides host)) {
+                    Box(Modifier.size(width = 800.dp, height = 720.dp)) {
+                        VodDownloadsBody(
+                            downloads = listOf(completed, paused, downloading),
+                            imageLoader = host.defaultImageLoader(),
+                            state = null,
+                            onPause = {},
+                            onResume = {},
+                            onPlayOffline = {},
+                            onDelete = {},
+                        )
                     }
                 }
             }
@@ -1018,26 +847,17 @@ class OnDemandAndPlexRemediationTest {
                 hearingImpaired = false,
             )
 
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.FRENCH) {
-                        ProvidePlatformBackHost {
-                            PlexSubtitleDialogCore(
-                                title = "Find subtitles",
-                                onSearch = { lang, _, _ ->
-                                    searchedLanguages += lang
-                                    searchGate.await()
-                                },
-                                onAttach = { attachGate.await() },
-                                onAdded = { _, _ -> },
-                                onDismiss = { dismissCount++ },
-                            )
-                        }
-                    }
-                }
+            setDialbirdContent(isTv = true, locale = Locale.FRENCH) {
+                PlexSubtitleDialogCore(
+                    title = "Find subtitles",
+                    onSearch = { lang, _, _ ->
+                        searchedLanguages += lang
+                        searchGate.await()
+                    },
+                    onAttach = { attachGate.await() },
+                    onAdded = { _, _ -> },
+                    onDismiss = { dismissCount++ },
+                )
             }
             waitForIdle()
 
@@ -1136,29 +956,21 @@ class OnDemandAndPlexRemediationTest {
             val autoLabel = runBlocking { getString(Res.string.common_auto) }
 
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalPlatformArtworkHost provides host,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            PlexDetailDialog(
-                                viewModel = store,
-                                item = movie,
-                                state = MainUiState(plex = adultPlex),
-                                imageLoader = host.defaultImageLoader(),
-                                retryGeneration = 0,
-                                onLoadChildren = {},
-                                onPlay = { _, _, _, _, _, _, subId, autoSubs ->
-                                    playCalls += (subId to autoSubs)
-                                },
-                                onDownload = { _, _ -> },
-                                onToggleSmartRule = { _, _ -> },
-                                onDismiss = {},
-                            )
-                        }
-                    }
+                DialbirdUiTestHost(extraLocals = listOf(LocalPlatformArtworkHost provides host)) {
+                    PlexDetailDialog(
+                        viewModel = store,
+                        item = movie,
+                        state = MainUiState(plex = adultPlex),
+                        imageLoader = host.defaultImageLoader(),
+                        retryGeneration = 0,
+                        onLoadChildren = {},
+                        onPlay = { _, _, _, _, _, _, subId, autoSubs ->
+                            playCalls += (subId to autoSubs)
+                        },
+                        onDownload = { _, _ -> },
+                        onToggleSmartRule = { _, _ -> },
+                        onDismiss = {},
+                    )
                 }
             }
             waitUntil(timeoutMillis = 5_000) {
@@ -1214,58 +1026,53 @@ class OnDemandAndPlexRemediationTest {
         val terminalErrors = AtomicInteger(0)
 
         setContent {
-            CompositionLocalProvider(
-                LocalPlatformArtworkHost provides host,
-                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-            ) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    Row(Modifier.size(width = 240.dp, height = 160.dp)) {
-                        VodPosterArtwork(
-                            title = "Plex Movie",
-                            posterUrl = "https://plex.example.com/poster.jpg",
-                            imageLoader = host.defaultImageLoader(),
-                            decodeWidthPx = 240,
-                            decodeHeightPx = 360,
-                            cacheKey = plexKey,
-                            retryGeneration = 3,
-                            itemKey = "plex-1",
-                            onTerminalLoadResult = { _, success, _, _ ->
-                                if (!success) terminalErrors.incrementAndGet()
-                            },
-                            isJellyfinArtwork = false,
-                            modifier = Modifier.size(width = 100.dp, height = 150.dp),
-                        )
-                        VodPosterArtwork(
-                            title = "Jellyfin Movie",
-                            posterUrl = "https://jf.example.com/poster.jpg",
-                            imageLoader = host.getOrCreateJellyfinImageLoader(null),
-                            decodeWidthPx = 280,
-                            decodeHeightPx = 420,
-                            cacheKey = jfKey,
-                            retryGeneration = 3,
-                            itemKey = "jf-1",
-                            onTerminalLoadResult = { _, success, _, _ ->
-                                if (!success) terminalErrors.incrementAndGet()
-                            },
-                            isJellyfinArtwork = true,
-                            modifier = Modifier.size(width = 100.dp, height = 150.dp),
-                        )
-                        VodPosterArtwork(
-                            title = "Jellyfin Movie",
-                            posterUrl = "https://jf.example.com/network-failure.jpg",
-                            imageLoader = host.getOrCreateJellyfinImageLoader(null),
-                            decodeWidthPx = 280,
-                            decodeHeightPx = 420,
-                            cacheKey = networkFailureKey,
-                            retryGeneration = 3,
-                            itemKey = "jf-2",
-                            onTerminalLoadResult = { _, success, _, _ ->
-                                if (!success) terminalErrors.incrementAndGet()
-                            },
-                            isJellyfinArtwork = true,
-                            modifier = Modifier.size(width = 100.dp, height = 150.dp),
-                        )
-                    }
+            DialbirdUiTestHost(extraLocals = listOf(LocalPlatformArtworkHost provides host)) {
+                Row(Modifier.size(width = 240.dp, height = 160.dp)) {
+                    VodPosterArtwork(
+                        title = "Plex Movie",
+                        posterUrl = "https://plex.example.com/poster.jpg",
+                        imageLoader = host.defaultImageLoader(),
+                        decodeWidthPx = 240,
+                        decodeHeightPx = 360,
+                        cacheKey = plexKey,
+                        retryGeneration = 3,
+                        itemKey = "plex-1",
+                        onTerminalLoadResult = { _, success, _, _ ->
+                            if (!success) terminalErrors.incrementAndGet()
+                        },
+                        isJellyfinArtwork = false,
+                        modifier = Modifier.size(width = 100.dp, height = 150.dp),
+                    )
+                    VodPosterArtwork(
+                        title = "Jellyfin Movie",
+                        posterUrl = "https://jf.example.com/poster.jpg",
+                        imageLoader = host.getOrCreateJellyfinImageLoader(null),
+                        decodeWidthPx = 280,
+                        decodeHeightPx = 420,
+                        cacheKey = jfKey,
+                        retryGeneration = 3,
+                        itemKey = "jf-1",
+                        onTerminalLoadResult = { _, success, _, _ ->
+                            if (!success) terminalErrors.incrementAndGet()
+                        },
+                        isJellyfinArtwork = true,
+                        modifier = Modifier.size(width = 100.dp, height = 150.dp),
+                    )
+                    VodPosterArtwork(
+                        title = "Jellyfin Movie",
+                        posterUrl = "https://jf.example.com/network-failure.jpg",
+                        imageLoader = host.getOrCreateJellyfinImageLoader(null),
+                        decodeWidthPx = 280,
+                        decodeHeightPx = 420,
+                        cacheKey = networkFailureKey,
+                        retryGeneration = 3,
+                        itemKey = "jf-2",
+                        onTerminalLoadResult = { _, success, _, _ ->
+                            if (!success) terminalErrors.incrementAndGet()
+                        },
+                        isJellyfinArtwork = true,
+                        modifier = Modifier.size(width = 100.dp, height = 150.dp),
+                    )
                 }
             }
         }
@@ -1293,25 +1100,17 @@ class OnDemandAndPlexRemediationTest {
             val cancelLabel = runBlocking { getString(Res.string.common_cancel) }
 
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalPlatformArtworkHost provides host,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(width = 800.dp, height = 600.dp)) {
-                                VodDownloadsBody(
-                                    downloads = listOf(dl),
-                                    imageLoader = host.defaultImageLoader(),
-                                    state = MainUiState(parent = ParentRules(enabled = false)),
-                                    onPause = {},
-                                    onResume = {},
-                                    onPlayOffline = {},
-                                    onDelete = { deletedIds += it },
-                                )
-                            }
-                        }
+                DialbirdUiTestHost(extraLocals = listOf(LocalPlatformArtworkHost provides host)) {
+                    Box(Modifier.size(width = 800.dp, height = 600.dp)) {
+                        VodDownloadsBody(
+                            downloads = listOf(dl),
+                            imageLoader = host.defaultImageLoader(),
+                            state = MainUiState(parent = ParentRules(enabled = false)),
+                            onPause = {},
+                            onResume = {},
+                            onPlayOffline = {},
+                            onDelete = { deletedIds += it },
+                        )
                     }
                 }
             }
@@ -1351,31 +1150,25 @@ class OnDemandAndPlexRemediationTest {
         val seasons = (1..18).map { JellyfinItem(id = "season-$it", name = "Season $it", type = "Season") }
         var loading by mutableStateOf(true)
         setContent {
-            CompositionLocalProvider(
-                LocalIsTvDevice provides true,
-                LocalInputModeManager provides keyboardInputModeManager,
-                LocalPlatformArtworkHost provides host,
-                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+            DialbirdUiTestHost(
+                isTv = true,
+                extraLocals = listOf(LocalInputModeManager provides keyboardInputModeManager, LocalPlatformArtworkHost provides host),
             ) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        JellyfinDetailDialog(
-                            item = item,
-                            serverUrl = "https://jf.example.com",
-                            cacheAccountKey = "acct",
-                            imageLoader = null,
-                            seasons = if (loading) emptyList() else seasons,
-                            selectedSeasonId = if (loading) null else "season-17",
-                            episodes = emptyList(),
-                            isLoading = loading,
-                            canToggleWatched = true,
-                            onToggleWatched = { _, _ -> true },
-                            onSelectSeason = {},
-                            onPlayItem = { _, _, _, _ -> },
-                            onDismiss = {},
-                        )
-                    }
-                }
+                JellyfinDetailDialog(
+                    item = item,
+                    serverUrl = "https://jf.example.com",
+                    cacheAccountKey = "acct",
+                    imageLoader = null,
+                    seasons = if (loading) emptyList() else seasons,
+                    selectedSeasonId = if (loading) null else "season-17",
+                    episodes = emptyList(),
+                    isLoading = loading,
+                    canToggleWatched = true,
+                    onToggleWatched = { _, _ -> true },
+                    onSelectSeason = {},
+                    onPlayItem = { _, _, _, _ -> },
+                    onDismiss = {},
+                )
             }
         }
         waitForIdle()
@@ -1408,28 +1201,20 @@ class OnDemandAndPlexRemediationTest {
             val jfStartOverCalls = mutableListOf<Boolean>()
 
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalPlatformArtworkHost provides host,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            JellyfinDetailDialog(
-                                item = jfSeries,
-                                serverUrl = "https://jf.example.com",
-                                cacheAccountKey = "acct",
-                                imageLoader = host.getOrCreateJellyfinImageLoader(null),
-                                seasons = listOf(jfSeason),
-                                selectedSeasonId = "sea-1",
-                                episodes = listOf(jfEpisode),
-                                isLoading = false,
-                                onSelectSeason = {},
-                                onPlayItem = { _, _, _, startOver -> jfStartOverCalls += startOver },
-                                onDismiss = {},
-                            )
-                        }
-                    }
+                DialbirdUiTestHost(extraLocals = listOf(LocalPlatformArtworkHost provides host)) {
+                    JellyfinDetailDialog(
+                        item = jfSeries,
+                        serverUrl = "https://jf.example.com",
+                        cacheAccountKey = "acct",
+                        imageLoader = host.getOrCreateJellyfinImageLoader(null),
+                        seasons = listOf(jfSeason),
+                        selectedSeasonId = "sea-1",
+                        episodes = listOf(jfEpisode),
+                        isLoading = false,
+                        onSelectSeason = {},
+                        onPlayItem = { _, _, _, startOver -> jfStartOverCalls += startOver },
+                        onDismiss = {},
+                    )
                 }
             }
             waitForIdle()
@@ -1484,24 +1269,16 @@ class OnDemandAndPlexRemediationTest {
             val vodStartOverCalls = mutableListOf<Boolean>()
 
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalPlatformArtworkHost provides host,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            IptvVodDetailDialog(
-                                detail = vodDetail,
-                                imageLoader = host.defaultImageLoader(),
-                                isLoading = false,
-                                progressByKey = vodProgress,
-                                onPlayMovie = {},
-                                onPlayEpisode = { _, _, _, startOver -> vodStartOverCalls += startOver },
-                                onDismiss = {},
-                            )
-                        }
-                    }
+                DialbirdUiTestHost(extraLocals = listOf(LocalPlatformArtworkHost provides host)) {
+                    IptvVodDetailDialog(
+                        detail = vodDetail,
+                        imageLoader = host.defaultImageLoader(),
+                        isLoading = false,
+                        progressByKey = vodProgress,
+                        onPlayMovie = {},
+                        onPlayEpisode = { _, _, _, startOver -> vodStartOverCalls += startOver },
+                        onDismiss = {},
+                    )
                 }
             }
             waitForIdle()
@@ -1560,25 +1337,19 @@ class OnDemandAndPlexRemediationTest {
             val expectedLabel = runBlocking { getString(Res.string.vod_season_label, expectedSeason) }
             val otherLabel = runBlocking { getString(Res.string.vod_season_label, otherSeason) }
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalInputModeManager provides keyboardInputModeManager,
-                    LocalPlatformArtworkHost provides host,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                DialbirdUiTestHost(
+                    isTv = true,
+                    extraLocals = listOf(LocalInputModeManager provides keyboardInputModeManager, LocalPlatformArtworkHost provides host),
                 ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            IptvVodDetailDialog(
-                                detail = detail,
-                                imageLoader = host.defaultImageLoader(),
-                                isLoading = false,
-                                progressByKey = progressByKey,
-                                onPlayMovie = {},
-                                onPlayEpisode = { _, _, _, _ -> },
-                                onDismiss = {},
-                            )
-                        }
-                    }
+                    IptvVodDetailDialog(
+                        detail = detail,
+                        imageLoader = host.defaultImageLoader(),
+                        isLoading = false,
+                        progressByKey = progressByKey,
+                        onPlayMovie = {},
+                        onPlayEpisode = { _, _, _, _ -> },
+                        onDismiss = {},
+                    )
                 }
             }
             waitForIdle()
@@ -1615,24 +1386,17 @@ class OnDemandAndPlexRemediationTest {
             val seriesLabel = runBlocking { getString(Res.string.watchlist_kind_series) }
             assertNotEquals("Movie", movieLabel)
             assertNotEquals("Series", seriesLabel)
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.FRENCH) {
-                        Row {
-                            for (type in listOf("Movie", "Series")) {
-                                JellyfinPosterCard(
-                                    item = JellyfinItem(id = "jf-$type", name = "Titre $type", type = type),
-                                    serverUrl = "https://jf.example.com",
-                                    cacheAccountKey = "account",
-                                    imageLoader = null,
-                                    retryGeneration = 0,
-                                    onClick = {},
-                                )
-                            }
-                        }
+            setDialbirdContent(locale = Locale.FRENCH) {
+                Row {
+                    for (type in listOf("Movie", "Series")) {
+                        JellyfinPosterCard(
+                            item = JellyfinItem(id = "jf-$type", name = "Titre $type", type = type),
+                            serverUrl = "https://jf.example.com",
+                            cacheAccountKey = "account",
+                            imageLoader = null,
+                            retryGeneration = 0,
+                            onClick = {},
+                        )
                     }
                 }
             }
@@ -1675,19 +1439,11 @@ class OnDemandAndPlexRemediationTest {
             var onScreen by mutableStateOf(true)
             setContent {
                 val holder = rememberSaveableStateHolder()
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalPlatformArtworkHost provides host,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                                if (onScreen) {
-                                    holder.SaveableStateProvider("on-demand") {
-                                        OnDemandScreen(state = state, viewModel = store, isPhoneCompact = false)
-                                    }
-                                }
+                DialbirdUiTestHost(extraLocals = listOf(LocalPlatformArtworkHost provides host)) {
+                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                        if (onScreen) {
+                            holder.SaveableStateProvider("on-demand") {
+                                OnDemandScreen(state = state, viewModel = store, isPhoneCompact = false)
                             }
                         }
                     }
@@ -1739,23 +1495,17 @@ class OnDemandAndPlexRemediationTest {
             val failedText = runBlocking { getString(Res.string.vod_download_failed) }
 
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalPlatformArtworkHost provides host,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(width = 900.dp, height = 900.dp)) {
-                            VodDownloadsBody(
-                                downloads = listOf(pausedStorage, pausedWifi, pausedUser, failedQuota, failedRaw),
-                                imageLoader = host.defaultImageLoader(),
-                                state = MainUiState(),
-                                onPause = {},
-                                onResume = {},
-                                onPlayOffline = {},
-                                onDelete = {},
-                            )
-                        }
+                DialbirdUiTestHost(extraLocals = listOf(LocalPlatformArtworkHost provides host)) {
+                    Box(Modifier.size(width = 900.dp, height = 900.dp)) {
+                        VodDownloadsBody(
+                            downloads = listOf(pausedStorage, pausedWifi, pausedUser, failedQuota, failedRaw),
+                            imageLoader = host.defaultImageLoader(),
+                            state = MainUiState(),
+                            onPause = {},
+                            onResume = {},
+                            onPlayOffline = {},
+                            onDelete = {},
+                        )
                     }
                 }
             }
@@ -1813,22 +1563,16 @@ class OnDemandAndPlexRemediationTest {
 
             setContent {
                 val st by store.uiState.collectAsStateMultiplatform()
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalInputModeManager provides keyboardInputModeManager,
-                    LocalPlatformArtworkHost provides host,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                DialbirdUiTestHost(
+                    isTv = true,
+                    extraLocals = listOf(LocalInputModeManager provides keyboardInputModeManager, LocalPlatformArtworkHost provides host),
                 ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                                OnDemandScreen(
-                                    state = st,
-                                    viewModel = store,
-                                    isPhoneCompact = false,
-                                )
-                            }
-                        }
+                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                        OnDemandScreen(
+                            state = st,
+                            viewModel = store,
+                            isPhoneCompact = false,
+                        )
                     }
                 }
             }

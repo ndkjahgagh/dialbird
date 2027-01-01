@@ -26,14 +26,12 @@ import com.dialbird.app.plex.PlexTranscodeDownloader
 import com.dialbird.app.vod.VodDownloadManager
 import java.io.File
 import java.io.IOException
-import java.net.InetAddress
 import java.nio.file.Files
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Response
@@ -60,14 +58,6 @@ class Wave3ASecurityTest {
         val dir = Files.createTempDirectory("dialbird-wave3a-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(dir, "test.db"))
         return db to dir
-    }
-
-    private fun fakePublicDns(): Dns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> = when {
-            hostname.startsWith("192-168-0-50.") -> listOf(InetAddress.getByName("192.168.0.50"))
-            hostname == "evil.example.com" -> listOf(InetAddress.getByName("203.0.113.99"))
-            else -> listOf(InetAddress.getByName("203.0.113.20"))
-        }
     }
 
     private fun samplePlexItem(): PlexMediaItem = PlexMediaItem(
@@ -208,7 +198,7 @@ class Wave3ASecurityTest {
         try {
             for ((name, playlistBody) in scenarios) {
                 val evilRequests = CopyOnWriteArrayList<Pair<String, String?>>()
-                val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
+                val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(publicIp = "203.0.113.20", overrides = mapOf("evil.example.com" to "203.0.113.99")), defaultAllowPrivateLan = false)
                     .newBuilder()
                     .addInterceptor { chain ->
                         val req = chain.request()
@@ -275,7 +265,7 @@ class Wave3ASecurityTest {
 
             // 6. Cross-origin 302 redirect from authenticated Plex server must NEVER forward X-Plex-Token and must fail closed
             val redirectTargetRequests = CopyOnWriteArrayList<Pair<String, String?>>()
-            val redirectClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
+            val redirectClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(publicIp = "203.0.113.20", overrides = mapOf("evil.example.com" to "203.0.113.99")), defaultAllowPrivateLan = false)
                 .newBuilder()
                 .addInterceptor { chain ->
                     val req = chain.request()
@@ -369,7 +359,7 @@ class Wave3ASecurityTest {
         )
 
         val seenHeaders = CopyOnWriteArrayList<Pair<String, String?>>()
-        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
+        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(publicIp = "203.0.113.20", overrides = mapOf("evil.example.com" to "203.0.113.99")), defaultAllowPrivateLan = false)
             .newBuilder()
             .addInterceptor { chain ->
                 val req = chain.request()

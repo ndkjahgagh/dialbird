@@ -968,86 +968,55 @@ private final class SmbLoopbackStreamProxy: @unchecked Sendable {
     private static let headerReadTimeoutSeconds: TimeInterval = 5.0
 
     private weak var smbClient: AppleSmbClient?
-    private var listener: NWListener?
-    private let queue = DispatchQueue(label: "com.dialbird.smb.proxy")
-    private var port: UInt16 = 0
+    private var server: AppleLoopbackHttpServer!
     private let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     private var targets: [String: (config: SmbDvrConfig, cleanPath: String)] = [:]
     private var targetOrder: [String] = []
-    private var activeStreams: Int = 0
-    private let readyCondition = NSCondition()
+    private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private let lock = NSLock()
 
     init(smbClient: AppleSmbClient) {
         self.smbClient = smbClient
+        self.server = AppleLoopbackHttpServer(
+            queueLabel: "com.dialbird.smb.proxy",
+            qos: .userInitiated,
+            maxHeaderBytes: Self.maxHeaderBytes,
+            headerReadTimeoutSec: Self.headerReadTimeoutSeconds,
+            maxConcurrentConnections: Self.maxConcurrentStreams,
+            onConnectionClosed: { [weak self] connId in
+                self?.cancelStreamTask(connId)
+            },
+            onRequest: { [weak self] conn, connId, headerData in
+                self?.dispatchParsedRequest(conn: conn, connId: connId, headerData: headerData)
+            }
+        )
+    }
+
+    deinit {
+        lock.lock()
+        let tasks = Array(activeTasks.values)
+        activeTasks.removeAll()
+        lock.unlock()
+        tasks.forEach { $0.cancel() }
     }
 
     func start() {
-        readyCondition.lock()
-        if listener != nil {
-            readyCondition.unlock()
-            return
-        }
-        let params = NWParameters.tcp
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-        guard let nwListener = try? NWListener(using: params) else {
-            readyCondition.unlock()
-            return
-        }
-        listener = nwListener
-        port = 0
-        readyCondition.unlock()
-
-        nwListener.stateUpdateHandler = { [weak self, weak nwListener] state in
-            guard let self, let nwListener else { return }
-            switch state {
-            case .ready:
-                if let actual = nwListener.port?.rawValue {
-                    self.readyCondition.lock()
-                    if self.listener === nwListener {
-                        self.port = actual
-                        self.readyCondition.broadcast()
-                    }
-                    self.readyCondition.unlock()
-                }
-            case .failed, .cancelled:
-                self.readyCondition.lock()
-                if self.listener === nwListener {
-                    self.listener = nil
-                    self.port = 0
-                    self.readyCondition.broadcast()
-                }
-                self.readyCondition.unlock()
-            default:
-                break
-            }
-        }
-        nwListener.newConnectionHandler = { [weak self] conn in
-            self?.handleConnection(conn)
-        }
-        nwListener.start(queue: queue)
+        server.start()
     }
 
     func registerStreamUrl(config: SmbDvrConfig, cleanRelativePath: String) -> String? {
-        start()
-        readyCondition.lock()
-        let deadline = Date().addingTimeInterval(0.75)
-        while port == 0 && listener != nil && Date() < deadline {
-            readyCondition.wait(until: deadline)
-        }
-        let p = port
-        guard p != 0 else {
-            readyCondition.unlock()
-            return nil
-        }
+        let p = server.ensureBoundPort(timeoutSeconds: 0.75)
+        guard p != 0 else { return nil }
         let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         let key = "\(token)/\(id)"
+        lock.lock()
         while targetOrder.count >= Self.maxRegisteredRoutes {
             let eldest = targetOrder.removeFirst()
             targets.removeValue(forKey: eldest)
         }
         targets[key] = (config, cleanRelativePath)
         targetOrder.append(key)
-        readyCondition.unlock()
+        lock.unlock()
         let ext = (cleanRelativePath as NSString).pathExtension.lowercased()
         let safeExt = ext.isEmpty || ext.contains("/") ? "ts" : ext
         return "http://127.0.0.1:\(p)/\(key)/stream.\(safeExt)"
@@ -1058,12 +1027,12 @@ private final class SmbLoopbackStreamProxy: @unchecked Sendable {
         let comps = url.path.split(separator: "/").map(String.init)
         guard comps.count >= 2 else { return false }
         let key = "\(comps[0])/\(comps[1])"
-        readyCondition.lock()
-        let activePort = port
+        let activePort = server.currentPort
+        lock.lock()
         let matches = activePort != 0 && url.port == Int(activePort) &&
             AppleNetworkAddressPolicy.constantTimeEqual(comps[0], token) &&
             targets[key] != nil
-        readyCondition.unlock()
+        lock.unlock()
         return matches
     }
 
@@ -1072,144 +1041,58 @@ private final class SmbLoopbackStreamProxy: @unchecked Sendable {
         let comps = url.path.split(separator: "/").map(String.init)
         guard comps.count >= 2 else { return }
         let key = "\(comps[0])/\(comps[1])"
-        readyCondition.lock()
+        lock.lock()
         targets.removeValue(forKey: key)
         targetOrder.removeAll { $0 == key }
-        readyCondition.unlock()
+        lock.unlock()
     }
 
-    private func tryAcquireStreamSlot() -> Bool {
-        readyCondition.lock()
-        defer { readyCondition.unlock() }
-        guard activeStreams < Self.maxConcurrentStreams else { return false }
-        activeStreams += 1
-        return true
+    private func cancelStreamTask(_ connId: ObjectIdentifier) {
+        lock.lock()
+        let task = activeTasks.removeValue(forKey: connId)
+        lock.unlock()
+        task?.cancel()
     }
 
-    private func releaseStreamSlot() {
-        readyCondition.lock()
-        activeStreams = max(0, activeStreams - 1)
-        readyCondition.unlock()
-    }
-
-    private func handleConnection(_ conn: NWConnection) {
-        let taskBox = LockedBox<Task<Void, Never>>()
-        conn.stateUpdateHandler = { state in
-            switch state {
-            case .cancelled, .failed:
-                taskBox.get()?.cancel()
-            default:
-                break
-            }
-        }
-        conn.start(queue: queue)
-        var headerBuf = Data()
-        let finishedBox = LockedBox<Bool>(false)
-        let headerTimeout = DispatchWorkItem { [weak conn] in
-            guard finishedBox.get() != true else { return }
-            finishedBox.set(true)
-            conn?.cancel()
-        }
-        queue.asyncAfter(deadline: .now() + Self.headerReadTimeoutSeconds, execute: headerTimeout)
-
-        func readMoreHeaders() {
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
-                guard let self else {
-                    headerTimeout.cancel()
-                    conn.cancel()
-                    return
-                }
-                if finishedBox.get() == true { return }
-                if let error {
-                    _ = error
-                    finishedBox.set(true)
-                    headerTimeout.cancel()
-                    conn.cancel()
-                    return
-                }
-                if let data, !data.isEmpty {
-                    headerBuf.append(data)
-                }
-                if headerBuf.count > Self.maxHeaderBytes {
-                    finishedBox.set(true)
-                    headerTimeout.cancel()
-                    let resp = "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n"
-                    conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
-                    return
-                }
-                let headerEndMarker = Data("\r\n\r\n".utf8)
-                if headerBuf.range(of: headerEndMarker) == nil {
-                    if isComplete {
-                        finishedBox.set(true)
-                        headerTimeout.cancel()
-                        conn.cancel()
-                        return
-                    }
-                    readMoreHeaders()
-                    return
-                }
-                finishedBox.set(true)
-                headerTimeout.cancel()
-                self.dispatchParsedRequest(conn: conn, headerData: headerBuf, taskBox: taskBox)
-            }
-        }
-        readMoreHeaders()
+    private func removeStreamTask(_ connId: ObjectIdentifier) {
+        lock.lock()
+        activeTasks.removeValue(forKey: connId)
+        lock.unlock()
     }
 
     private func dispatchParsedRequest(
         conn: NWConnection,
-        headerData: Data,
-        taskBox: LockedBox<Task<Void, Never>>
+        connId: ObjectIdentifier,
+        headerData: Data
     ) {
-        guard let raw = String(data: headerData, encoding: .utf8) else {
+        guard let parsed = AppleLoopbackHttpServer.parseRequest(from: headerData) else {
             conn.cancel()
             return
         }
-        let headerBlock = raw.components(separatedBy: "\r\n\r\n").first ?? raw
-        let lines = headerBlock.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first?.split(separator: " "), requestLine.count >= 2 else {
-            conn.cancel()
-            return
-        }
-        let method = String(requestLine[0]).uppercased()
-        let rawTarget = String(requestLine[1])
-        let pathOnly = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
+        let method = parsed.method
+        let pathOnly = parsed.rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? parsed.rawTarget
         let reqPath = pathOnly.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let comps = reqPath.split(separator: "/").map(String.init)
         guard comps.count >= 2, AppleNetworkAddressPolicy.constantTimeEqual(comps[0], token) else {
-            conn.send(content: Data("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
-                conn.cancel()
-            })
+            AppleLoopbackHttpServer.sendErrorAndClose(conn: conn, status: "404 Not Found")
             return
         }
         let key = "\(token)/\(comps[1])"
-        readyCondition.lock()
+        lock.lock()
         let entry = targets[key]
-        readyCondition.unlock()
+        lock.unlock()
 
         guard let entry, (method == "GET" || method == "HEAD") else {
             let status = entry == nil ? "404 Not Found" : "405 Method Not Allowed"
-            conn.send(content: Data("HTTP/1.1 \(status)\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
-                conn.cancel()
-            })
+            AppleLoopbackHttpServer.sendErrorAndClose(conn: conn, status: status)
             return
         }
-        guard tryAcquireStreamSlot() else {
-            let busy = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\n\r\n"
-            conn.send(content: Data(busy.utf8), completion: .contentProcessed { _ in
-                conn.cancel()
-            })
-            return
-        }
-        let rangeHeader = lines.dropFirst().first(where: { $0.lowercased().hasPrefix("range:") })?
-            .split(separator: ":", maxSplits: 1)
-            .last?
-            .trimmingCharacters(in: .whitespaces)
+        let rangeHeader = parsed.headerValue("range")
         let configBox = UncheckedSendable(value: entry.config)
         let cleanPath = entry.cleanPath
-        let streamTask = Task.detached(priority: .userInitiated) {
-            defer { self.releaseStreamSlot() }
-            await self.streamFromSmb(
+        let streamTask = Task.detached(priority: .userInitiated) { [weak self] in
+            defer { self?.removeStreamTask(connId) }
+            await self?.streamFromSmb(
                 conn: conn,
                 method: method,
                 config: configBox.value,
@@ -1217,9 +1100,11 @@ private final class SmbLoopbackStreamProxy: @unchecked Sendable {
                 rangeHeader: rangeHeader
             )
         }
-        taskBox.set(streamTask)
+        lock.lock()
+        activeTasks[connId] = streamTask
+        lock.unlock()
         if Self.isConnectionClosed(conn) {
-            streamTask.cancel()
+            cancelStreamTask(connId)
         }
     }
 

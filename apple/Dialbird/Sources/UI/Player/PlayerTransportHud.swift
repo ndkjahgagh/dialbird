@@ -327,7 +327,6 @@ struct PlayerStatsOverlayView: View {
             }
             let effectiveTuneTiming: TuneTimingBreakdown? = route?.tuneTiming
                 ?? sp?.tuneTiming
-                ?? model.playerSlice.tuneTiming
                 ?? model.playbackEngine.tuneTimingBreakdown(slotId: 0)
             if let timingText = ApplePlaybackDiagnosticsFormatter.tuneTimingSummary(effectiveTuneTiming) {
                 Text("\(model.loc("player_diag_tune_timing")): \(timingText)")

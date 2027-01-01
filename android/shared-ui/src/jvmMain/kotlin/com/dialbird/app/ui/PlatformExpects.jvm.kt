@@ -634,6 +634,4 @@ actual fun rememberPlatformExactAlarmSettingsLauncher(
     return remember { { latestOnUnavailable() } }
 }
 
-actual fun ImageRequest.Builder.configureSoftwareArgb8888(): ImageRequest.Builder = this
-
 actual fun ImageRequest.Builder.configureVodPosterBitmapPolicy(): ImageRequest.Builder = this

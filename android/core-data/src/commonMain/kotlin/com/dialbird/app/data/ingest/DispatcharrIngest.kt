@@ -1,14 +1,11 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.StreamingSha256
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.UrlRedactionContext
 import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
-import okio.Buffer
 import okio.BufferedSource
-import okio.HashingSink
-import okio.blackholeSink
-import okio.use
 
 /** Pure Dispatcharr playlist ingest helpers (no Android, no network). */
 object DispatcharrIngest {
@@ -179,22 +176,9 @@ object DispatcharrIngest {
     }
 
     /** "dsp1:" + sha256hex(fingerprintScope + '\u0000' + bytes). */
-    fun fingerprint(cfg: DispatcharrConfig, playlistBytes: ByteArray): String {
-        val prefix = DispatcharrUrls.fingerprintScope(cfg).encodeToByteArray()
-        val hashingSink = HashingSink.sha256(blackholeSink())
-        val buf = Buffer()
-        hashingSink.use { sink ->
-            buf.write(prefix)
-            buf.writeByte(0)
-            sink.write(buf, buf.size)
-            var offset = 0
-            while (offset < playlistBytes.size) {
-                val chunk = minOf(65_536, playlistBytes.size - offset)
-                buf.write(playlistBytes, offset, chunk)
-                sink.write(buf, buf.size)
-                offset += chunk
-            }
-        }
-        return "dsp1:${hashingSink.hash.hex()}"
-    }
+    fun fingerprint(cfg: DispatcharrConfig, playlistBytes: ByteArray): String =
+        "dsp1:" + StreamingSha256()
+            .addField(DispatcharrUrls.fingerprintScope(cfg))
+            .addBytes(playlistBytes)
+            .hex()
 }

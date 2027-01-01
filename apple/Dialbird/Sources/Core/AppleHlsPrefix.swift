@@ -13,6 +13,11 @@ struct AppleHlsPrefix {
     static let maximumPlaylistBytes = 4 * 1024 * 1024
     private static let marker = Array("#EXTM3U".utf8)
     private static let byteOrderMark: [UInt8] = [0xEF, 0xBB, 0xBF]
+    /// Matches both quoted (`URI="..."`) and unquoted (`URI=http://...`) attributes case-insensitively.
+    private static let uriAttributeRegex = try? NSRegularExpression(
+        pattern: #"(?i)\bURI\s*=\s*(?:"([^"]*)"|([^,\s]+))"#,
+        options: []
+    )
     private(set) var bytes = Data()
 
     mutating func observe(_ data: Data) -> Kind {
@@ -78,5 +83,95 @@ struct AppleHlsPrefix {
         guard let range = ByteRange(contentRange), range.first == 0, let total = range.total else { return false }
         return total - range.last == 1 && total <= Int64(maximumPlaylistBytes)
             && (expectedLength == -1 || expectedLength == total)
+    }
+
+    private static func isPerEntryHlsTag(_ upperTrimmed: String) -> Bool {
+        upperTrimmed.hasPrefix("#EXTINF:") ||
+            upperTrimmed.hasPrefix("#EXT-X-STREAM-INF:") ||
+            upperTrimmed.hasPrefix("#EXT-X-BYTERANGE:") ||
+            upperTrimmed.hasPrefix("#EXT-X-PROGRAM-DATE-TIME:") ||
+            upperTrimmed.hasPrefix("#EXT-X-BITRATE:") ||
+            upperTrimmed.hasPrefix("#EXT-X-GAP") ||
+            upperTrimmed.hasPrefix("#EXT-X-DISCONTINUITY")
+    }
+
+    /// Neutral HLS playlist line and `URI=` attribute walker shared by origin-bound proxy and
+    /// Companion stream relay. Preserves caller-specific URI resolution semantics (e.g. relative
+    /// pass-through vs origin-validated absolute resolution).
+    static func rewritePlaylistLines(
+        _ playlistText: String,
+        stripBlockedEntries: Bool,
+        rewriteUri: (String) -> String?
+    ) -> String {
+        let lineBreak = playlistText.contains("\r\n") ? "\r\n" : "\n"
+        let lines = playlistText.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var outLines: [String] = []
+        outLines.reserveCapacity(lines.count)
+        var pendingEntryTagIndices: [Int] = []
+
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                outLines.append("")
+                continue
+            }
+            if trimmed.hasPrefix("#") {
+                if let regex = uriAttributeRegex {
+                    let nsLine = rawLine as NSString
+                    let matches = regex.matches(in: rawLine, options: [], range: NSRange(location: 0, length: nsLine.length))
+                    if !matches.isEmpty {
+                        var rewrittenLine = rawLine
+                        var blockedTag = false
+                        for match in matches.reversed() {
+                            guard match.numberOfRanges >= 3 else { continue }
+                            let quotedRange = match.range(at: 1)
+                            let unquotedRange = match.range(at: 2)
+                            let uriRange = quotedRange.location != NSNotFound ? quotedRange : unquotedRange
+                            guard uriRange.location != NSNotFound else { continue }
+                            let rawUri = nsLine.substring(with: uriRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let replacement = rewriteUri(rawUri) {
+                                rewrittenLine = (rewrittenLine as NSString).replacingCharacters(
+                                    in: uriRange,
+                                    with: replacement
+                                )
+                            } else {
+                                blockedTag = true
+                                break
+                            }
+                        }
+                        if blockedTag && stripBlockedEntries {
+                            outLines.append("#EXT-X-COMMENT:blocked-unsafe-uri")
+                        } else {
+                            outLines.append(rewrittenLine)
+                        }
+                        continue
+                    }
+                }
+                if stripBlockedEntries {
+                    let upper = trimmed.uppercased()
+                    if isPerEntryHlsTag(upper) {
+                        pendingEntryTagIndices.append(outLines.count)
+                    } else {
+                        pendingEntryTagIndices.removeAll(keepingCapacity: true)
+                    }
+                }
+                outLines.append(rawLine)
+                continue
+            }
+
+            if let replacement = rewriteUri(trimmed) {
+                outLines.append(replacement)
+            } else if stripBlockedEntries {
+                // Strip orphaned per-entry tags (#EXTINF, #EXT-X-STREAM-INF, etc.) bound to the blocked URI.
+                for idx in pendingEntryTagIndices.reversed() where idx < outLines.count {
+                    outLines.remove(at: idx)
+                }
+                outLines.append("#EXT-X-COMMENT:blocked-unsafe-uri")
+            } else {
+                outLines.append(rawLine)
+            }
+            pendingEntryTagIndices.removeAll(keepingCapacity: true)
+        }
+        return outLines.joined(separator: lineBreak)
     }
 }

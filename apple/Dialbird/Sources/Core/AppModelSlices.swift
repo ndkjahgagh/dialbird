@@ -4,7 +4,7 @@ import DialbirdCore
 /// Domain-scoped `@Observable` Equatable slices published by `AppModel` with equality guards (`A-PERF-1`)
 /// so SwiftUI views subscribe strictly to their own domain instead of all 213+ `MainUiState` emissions.
 
-struct AppleShellSlice: Equatable {
+struct AppleShellSlice: Equatable, TimeZonePreferenceBearing {
     let themeMode: AppThemeMode
     let themeLightStartMin: Int32
     let themeDarkStartMin: Int32
@@ -19,7 +19,6 @@ struct AppleShellSlice: Equatable {
     let showOnDemandTab: Bool
     let isMultiViewSupported: Bool
     let activeProfile: UserProfileEntity
-    let profilesCount: Int
     let showProfilePicker: Bool
     let isProfileSelectionRequired: Bool
     let isKidsModeRestricted: Bool
@@ -29,8 +28,6 @@ struct AppleShellSlice: Equatable {
     let simpleTvMode: Bool
     let isSyncing: Bool
     let pendingPlexOfflineAlternatePrompt: PlexOfflineAlternatePrompt?
-    let backgroundPipEndedRevision: Int32
-    let waitingForPreviousTuner: Bool
 
     init(state st: MainUiState) {
         self.themeMode = st.themeMode
@@ -47,7 +44,6 @@ struct AppleShellSlice: Equatable {
         self.showOnDemandTab = st.showOnDemandTab
         self.isMultiViewSupported = st.multiViewBudget.isMultiViewSupported
         self.activeProfile = st.activeProfile
-        self.profilesCount = st.profiles.count
         self.showProfilePicker = st.showProfilePicker
         self.isProfileSelectionRequired = st.isProfileSelectionRequired
         self.isKidsModeRestricted = st.isKidsModeRestricted
@@ -57,12 +53,10 @@ struct AppleShellSlice: Equatable {
         self.simpleTvMode = st.simpleTvMode
         self.isSyncing = st.isSyncing
         self.pendingPlexOfflineAlternatePrompt = st.pendingPlexOfflineAlternatePrompt
-        self.backgroundPipEndedRevision = st.backgroundPipEndedRevision
-        self.waitingForPreviousTuner = st.waitingForPreviousTuner
     }
 }
 
-struct AppleCatalogSlice: Equatable {
+struct AppleCatalogSlice: Equatable, TimeZonePreferenceBearing {
     let catalogRevision: Int64
     let visibleChannelCount: Int32
     let enabledChannelCount: Int32
@@ -115,8 +109,6 @@ struct AppleCatalogSlice: Equatable {
     let downloadIds: Set<String>
     let unifiedWorkCopyGroups: [UnifiedWorkCopyGroup]
     let heldGuideSourceIds: [String]
-    let guideDepthMetrics: GuideDepthMetrics
-    let logoDiagnostics: LogoDiagnosticsSummary
 
     init(state st: MainUiState) {
         self.catalogRevision = st.catalogRevision
@@ -173,8 +165,6 @@ struct AppleCatalogSlice: Equatable {
             .filter { $0.value.hasHeldGuideFeed }
             .map(\.key)
             .sorted()
-        self.guideDepthMetrics = st.guideHealth.depthMetrics
-        self.logoDiagnostics = st.guideHealth.logoDiagnostics
     }
 }
 
@@ -188,7 +178,7 @@ struct AppleEpgSlice: Equatable {
     }
 }
 
-struct ApplePlayerSlice: Equatable {
+struct ApplePlayerSlice: Equatable, TimeZonePreferenceBearing {
     let singlePlayer: ActivePlaybackState
     let hasEpisodeChoices: Bool
     let showCornerClock: Bool
@@ -205,7 +195,6 @@ struct ApplePlayerSlice: Equatable {
     let use24HourTime: Bool
     let isActiveChannelFavorite: Bool
     let canReturnToMultiView: Bool
-    let isPipAvailable: Bool
     let pictureAdjustments: PictureAdjustments
     let pictureCompareOriginal: Bool
     let subUseMargins: Bool
@@ -224,10 +213,11 @@ struct ApplePlayerSlice: Equatable {
     let commercialJumpSec: Int32
     let backgroundPipEndedRevision: Int32
     let waitingForPreviousTuner: Bool
-    let liveSeekableRangeMs: SeekableRangeMs?
-    let confirmedPositionMs: Int64?
-    let pendingSeekPositionMs: Int64?
-    let tuneTiming: TuneTimingBreakdown?
+
+    var liveSeekableRangeMs: SeekableRangeMs? { singlePlayer.liveSeekableRangeMs }
+    var confirmedPositionMs: Int64? { singlePlayer.confirmedPositionMs?.int64Value }
+    var pendingSeekPositionMs: Int64? { singlePlayer.pendingSeekPositionMs?.int64Value }
+    var tuneTiming: TuneTimingBreakdown? { singlePlayer.tuneTiming }
 
     init(state st: MainUiState) {
         self.singlePlayer = st.singlePlayer
@@ -247,7 +237,6 @@ struct ApplePlayerSlice: Equatable {
         let activeId = st.singlePlayer.activeChannelId
         self.isActiveChannelFavorite = !activeId.isEmpty && st.favoriteChannelIds.contains(activeId)
         self.canReturnToMultiView = st.canReturnToMultiView
-        self.isPipAvailable = st.isPipAvailable
         self.pictureAdjustments = st.pictureAdjustments
         self.pictureCompareOriginal = st.pictureCompareOriginal
         self.subUseMargins = st.subUseMargins
@@ -266,10 +255,6 @@ struct ApplePlayerSlice: Equatable {
         self.commercialJumpSec = st.commercialJumpSec
         self.backgroundPipEndedRevision = st.backgroundPipEndedRevision
         self.waitingForPreviousTuner = st.waitingForPreviousTuner
-        self.liveSeekableRangeMs = st.singlePlayer.liveSeekableRangeMs
-        self.confirmedPositionMs = st.singlePlayer.confirmedPositionMs?.int64Value
-        self.pendingSeekPositionMs = st.singlePlayer.pendingSeekPositionMs?.int64Value
-        self.tuneTiming = st.singlePlayer.tuneTiming
     }
 }
 
@@ -278,8 +263,6 @@ struct AppleSyncSlice: Equatable {
     let sources: [PlaylistSourceEntity]
     let extraEpgSources: [ExtraEpgSourceEntity]
     let guideHealth: GuideHealthSummary
-    let guideDepthMetrics: GuideDepthMetrics
-    let logoDiagnostics: LogoDiagnosticsSummary
     let bgSyncEnabled: Bool
     let syncOnLaunch: Bool
     let epgRefreshIntervalHours: Int32
@@ -289,8 +272,6 @@ struct AppleSyncSlice: Equatable {
         self.sources = st.sources
         self.extraEpgSources = st.extraEpgSources
         self.guideHealth = st.guideHealth
-        self.guideDepthMetrics = st.guideHealth.depthMetrics
-        self.logoDiagnostics = st.guideHealth.logoDiagnostics
         self.bgSyncEnabled = st.bgSyncEnabled
         self.syncOnLaunch = st.syncOnLaunch
         self.epgRefreshIntervalHours = st.epgRefreshIntervalHours
@@ -359,9 +340,8 @@ struct AppleJellyfinSlice: Equatable {
     }
 }
 
-struct AppleSettingsSlice: Equatable {
+struct AppleSettingsSlice: Equatable, TimeZonePreferenceBearing {
     let activeProfile: UserProfileEntity
-    let profilesCount: Int
     let isKidsModeRestricted: Bool
     let isMutationRestricted: Bool
     let isProfileSelectionRequired: Bool
@@ -386,10 +366,7 @@ struct AppleSettingsSlice: Equatable {
     let isSyncing: Bool
     let bgSyncEnabled: Bool
     let syncOnLaunch: Bool
-    let syncOnMetered: Bool
     let epgRefreshIntervalHours: Int32
-    let startupCatalogCacheEnabled: Bool
-    let startupCacheStats: StartupCacheStats
     let themeMode: AppThemeMode
     let themeLightStartMin: Int32
     let themeDarkStartMin: Int32
@@ -456,22 +433,18 @@ struct AppleSettingsSlice: Equatable {
     let vodDownloadsCount: Int
     let jellyfinLiveTvEnabled: Bool
     let parentalIdleRelockMinutes: Int32
-    let biometricParentalEnabled: Bool
     let appLanguageTag: String
     let personalizationHealth: PersonalizationHealthState
-    let canKeepRecoverableBase: Bool
-    let canKeepRecoverableWatchlist: Bool
-    let canKeepRecoverableFollowed: Bool
     let outboxSyncStatus: OutboxSyncStatus
     let heldGuideSourceIds: [String]
-    let guideDepthMetrics: GuideDepthMetrics
-    let logoDiagnostics: LogoDiagnosticsSummary
     let pendingDispatcharrBookings: [DispatcharrPendingBookingEntity]
     let autoDvrRuleExplanations: [AutoDvrRuleExplanation]
 
+    var guideDepthMetrics: GuideDepthMetrics { guideHealth.depthMetrics }
+    var logoDiagnostics: LogoDiagnosticsSummary { guideHealth.logoDiagnostics }
+
     init(state st: MainUiState) {
         self.activeProfile = st.activeProfile
-        self.profilesCount = st.profiles.count
         self.isKidsModeRestricted = st.isKidsModeRestricted
         self.isMutationRestricted = st.isMutationRestricted
         self.isProfileSelectionRequired = st.isProfileSelectionRequired
@@ -496,10 +469,7 @@ struct AppleSettingsSlice: Equatable {
         self.isSyncing = st.isSyncing
         self.bgSyncEnabled = st.bgSyncEnabled
         self.syncOnLaunch = st.syncOnLaunch
-        self.syncOnMetered = st.syncOnMetered
         self.epgRefreshIntervalHours = st.epgRefreshIntervalHours
-        self.startupCatalogCacheEnabled = st.startupCatalogCacheEnabled
-        self.startupCacheStats = st.startupCacheStats
         self.themeMode = st.themeMode
         self.themeLightStartMin = st.themeLightStartMin
         self.themeDarkStartMin = st.themeDarkStartMin
@@ -566,25 +536,19 @@ struct AppleSettingsSlice: Equatable {
         self.vodDownloadsCount = st.vodDownloads.count
         self.jellyfinLiveTvEnabled = st.jellyfinLiveTvEnabled
         self.parentalIdleRelockMinutes = st.parentalIdleRelockMinutes
-        self.biometricParentalEnabled = st.biometricParentalEnabled
         self.appLanguageTag = st.appLanguageTag
         self.personalizationHealth = st.personalizationHealth
-        self.canKeepRecoverableBase = st.personalizationHealth.canKeepRecoverableBase
-        self.canKeepRecoverableWatchlist = st.personalizationHealth.canKeepRecoverableWatchlist
-        self.canKeepRecoverableFollowed = st.personalizationHealth.canKeepRecoverableFollowed
         self.outboxSyncStatus = st.outboxSyncStatus
         self.heldGuideSourceIds = st.guideHealthBySource
             .filter { $0.value.hasHeldGuideFeed }
             .map(\.key)
             .sorted()
-        self.guideDepthMetrics = st.guideHealth.depthMetrics
-        self.logoDiagnostics = st.guideHealth.logoDiagnostics
         self.pendingDispatcharrBookings = st.pendingDispatcharrBookings
         self.autoDvrRuleExplanations = st.autoDvrRuleExplanations
     }
 }
 
-struct AppleLocalMediaSlice: Equatable {
+struct AppleLocalMediaSlice: Equatable, TimeZonePreferenceBearing {
     let localMedia: LocalMediaUiState
     let activeProfileId: String
     let isMutationRestricted: Bool

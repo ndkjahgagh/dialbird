@@ -182,7 +182,7 @@ class CastSessionControllerTest {
         override fun releaseMultiViewPlayers() { events += "releaseMultiView" }
         override fun requestCastForTarget(target: ActivePlaybackTarget, startPositionMs: Long) { requested += target to startPositionMs }
         override fun executeCastTarget(target: ActivePlaybackTarget, startPositionMs: Long) { executed += target to startPositionMs }
-        override fun commitCastSinglePlayerState(target: ActivePlaybackTarget, recordRecents: Boolean) { committed += target }
+        override fun commitCastSinglePlayerState(target: ActivePlaybackTarget) { committed += target }
         override fun persistCastNonLiveProgress(markCompleted: Boolean, overridePosMs: Long?, overrideDurMs: Long?, includeJellyfin: Boolean) {
             progressCalls += "$markCompleted:$overridePosMs:$overrideDurMs:$includeJellyfin"
         }

@@ -12,91 +12,55 @@ import sys
 import tempfile
 
 
-HOST_ABI_PACKAGES = {
-    "libc6": ("ld-linux", "libc.so.", "libm.so.", "libdl.so.", "librt.so.", "libpthread.so.",
-              "libresolv.so.", "libutil.so.", "libanl.so.", "libBrokenLocale.so."),
-    "libgcc-s1": ("libgcc_s.so.",),
-    "libstdc++6": ("libstdc++.so.",),
-    "zlib1g": ("libz.so.",),
-    "libexpat1": ("libexpat.so.",),
-    "libfontconfig1": ("libfontconfig.so.",),
-    "libfreetype6": ("libfreetype.so.",),
-    "libgl1": ("libGL.so.",),
-    "libglx0": ("libGLX.so.",),
-    "libglvnd0": ("libGLdispatch.so.",),
-    "libegl1": ("libEGL.so.",),
-    "libopengl0": ("libOpenGL.so.",),
-    "libgbm1": ("libgbm.so.",),
-    "libdrm2": ("libdrm.so.",),
-    "libvulkan1": ("libvulkan.so.",),
-    "libwayland-client0": ("libwayland-client.so.",),
-    "libwayland-server0": ("libwayland-server.so.",),
-    "libwayland-egl1": ("libwayland-egl.so.",),
-    "libx11-6": ("libX11.so.",),
-    "libx11-xcb1": ("libX11-xcb.so.",),
-    "libxext6": ("libXext.so.",),
-    "libxfixes3": ("libXfixes.so.",),
-    "libxrandr2": ("libXrandr.so.",),
-    "libxrender1": ("libXrender.so.",),
-    "libxcursor1": ("libXcursor.so.",),
-    "libxi6": ("libXi.so.",),
-    "libxinerama1": ("libXinerama.so.",),
-    "libxss1": ("libXss.so.",),
-    "libxxf86vm1": ("libXxf86vm.so.",),
-    "libxau6": ("libXau.so.",),
-    "libxdmcp6": ("libXdmcp.so.",),
-    "libxcb1": ("libxcb.so.",),
-    "libxkbcommon0": ("libxkbcommon.so.",),
-    "libasound2": ("libasound.so.",),
-    "libpulse0": ("libpulse.so.", "libpulsecommon-"),
-    "libpipewire-0.3-0": ("libpipewire-0.3.so.",),
-    "libdbus-1-3": ("libdbus-1.so.",),
-    "libsystemd0": ("libsystemd.so.",),
-    "libudev1": ("libudev.so.",),
-}
+# (deb_package, rpm_soname, host_soname_prefixes)
+_HOST_ABI_SPEC = (
+    ("libc6", "libc.so.6", ("ld-linux", "libc.so.", "libm.so.", "libdl.so.", "librt.so.", "libpthread.so.",
+                            "libresolv.so.", "libutil.so.", "libanl.so.", "libBrokenLocale.so.")),
+    ("libgcc-s1", "libgcc_s.so.1", ("libgcc_s.so.",)),
+    ("libstdc++6", "libstdc++.so.6", ("libstdc++.so.",)),
+    ("zlib1g", "libz.so.1", ("libz.so.",)),
+    ("libexpat1", "libexpat.so.1", ("libexpat.so.",)),
+    ("libfontconfig1", "libfontconfig.so.1", ("libfontconfig.so.",)),
+    ("libfreetype6", "libfreetype.so.6", ("libfreetype.so.",)),
+    ("libgl1", "libGL.so.1", ("libGL.so.",)),
+    ("libglx0", "libGLX.so.0", ("libGLX.so.",)),
+    ("libglvnd0", "libGLdispatch.so.0", ("libGLdispatch.so.",)),
+    ("libegl1", "libEGL.so.1", ("libEGL.so.",)),
+    ("libopengl0", "libOpenGL.so.0", ("libOpenGL.so.",)),
+    ("libgbm1", "libgbm.so.1", ("libgbm.so.",)),
+    ("libdrm2", "libdrm.so.2", ("libdrm.so.",)),
+    ("libvulkan1", "libvulkan.so.1", ("libvulkan.so.",)),
+    ("libwayland-client0", "libwayland-client.so.0", ("libwayland-client.so.",)),
+    ("libwayland-server0", "libwayland-server.so.0", ("libwayland-server.so.",)),
+    ("libwayland-egl1", "libwayland-egl.so.1", ("libwayland-egl.so.",)),
+    ("libx11-6", "libX11.so.6", ("libX11.so.",)),
+    ("libx11-xcb1", "libX11-xcb.so.1", ("libX11-xcb.so.",)),
+    ("libxext6", "libXext.so.6", ("libXext.so.",)),
+    ("libxfixes3", "libXfixes.so.3", ("libXfixes.so.",)),
+    ("libxrandr2", "libXrandr.so.2", ("libXrandr.so.",)),
+    ("libxrender1", "libXrender.so.1", ("libXrender.so.",)),
+    ("libxcursor1", "libXcursor.so.1", ("libXcursor.so.",)),
+    ("libxi6", "libXi.so.6", ("libXi.so.",)),
+    ("libxinerama1", "libXinerama.so.1", ("libXinerama.so.",)),
+    ("libxss1", "libXss.so.1", ("libXss.so.",)),
+    ("libxxf86vm1", "libXxf86vm.so.1", ("libXxf86vm.so.",)),
+    ("libxau6", "libXau.so.6", ("libXau.so.",)),
+    ("libxdmcp6", "libXdmcp.so.6", ("libXdmcp.so.",)),
+    ("libxcb1", "libxcb.so.1", ("libxcb.so.",)),
+    ("libxkbcommon0", "libxkbcommon.so.0", ("libxkbcommon.so.",)),
+    ("libasound2", "libasound.so.2", ("libasound.so.",)),
+    ("libpulse0", "libpulse.so.0", ("libpulse.so.", "libpulsecommon-")),
+    ("libpipewire-0.3-0", "libpipewire-0.3.so.0", ("libpipewire-0.3.so.",)),
+    ("libdbus-1-3", "libdbus-1.so.3", ("libdbus-1.so.",)),
+    ("libsystemd0", "libsystemd.so.0", ("libsystemd.so.",)),
+    ("libudev1", "libudev.so.1", ("libudev.so.",)),
+)
+HOST_ABI_PACKAGES = {pkg: prefixes for pkg, _, prefixes in _HOST_ABI_SPEC}
 ADDITIONAL_DEB_DEPENDENCIES = ("ca-certificates", "libxtst6", "python3", "python3-gi", "xdg-utils")
 # RPM equivalents: RPM distributions name library packages differently (and per distribution), so the portable
-# form is the soname capability each library package provides, one per HOST_ABI_PACKAGES entry.
+# form is the soname capability each library package provides, one per HOST_ABI_PACKAGES entry plus libxtst6.
 RPM_SONAME_BY_PACKAGE = {
-    "libc6": "libc.so.6",
-    "libgcc-s1": "libgcc_s.so.1",
-    "libstdc++6": "libstdc++.so.6",
-    "zlib1g": "libz.so.1",
-    "libexpat1": "libexpat.so.1",
-    "libfontconfig1": "libfontconfig.so.1",
-    "libfreetype6": "libfreetype.so.6",
-    "libgl1": "libGL.so.1",
-    "libglx0": "libGLX.so.0",
-    "libglvnd0": "libGLdispatch.so.0",
-    "libegl1": "libEGL.so.1",
-    "libopengl0": "libOpenGL.so.0",
-    "libgbm1": "libgbm.so.1",
-    "libdrm2": "libdrm.so.2",
-    "libvulkan1": "libvulkan.so.1",
-    "libwayland-client0": "libwayland-client.so.0",
-    "libwayland-server0": "libwayland-server.so.0",
-    "libwayland-egl1": "libwayland-egl.so.1",
-    "libx11-6": "libX11.so.6",
-    "libx11-xcb1": "libX11-xcb.so.1",
-    "libxext6": "libXext.so.6",
-    "libxfixes3": "libXfixes.so.3",
-    "libxrandr2": "libXrandr.so.2",
-    "libxrender1": "libXrender.so.1",
-    "libxcursor1": "libXcursor.so.1",
-    "libxi6": "libXi.so.6",
-    "libxinerama1": "libXinerama.so.1",
-    "libxss1": "libXss.so.1",
-    "libxxf86vm1": "libXxf86vm.so.1",
-    "libxau6": "libXau.so.6",
-    "libxdmcp6": "libXdmcp.so.6",
-    "libxcb1": "libxcb.so.1",
-    "libxkbcommon0": "libxkbcommon.so.0",
-    "libasound2": "libasound.so.2",
-    "libpulse0": "libpulse.so.0",
-    "libpipewire-0.3-0": "libpipewire-0.3.so.0",
-    "libdbus-1-3": "libdbus-1.so.3",
-    "libsystemd0": "libsystemd.so.0",
-    "libudev1": "libudev.so.1",
+    **{pkg: soname for pkg, soname, _ in _HOST_ABI_SPEC},
     "libxtst6": "libXtst.so.6",
 }
 # Same package names on Fedora/RHEL and openSUSE.
@@ -201,7 +165,7 @@ def collect(main, bundled_only=False):
     return sorted(libs)
 
 
-def verify_stage(directory, declared_packages=None, declared_rpm_requires=None, rpm_arch=None):
+def verify_stage(directory):
     directory = directory.resolve(strict=True)
     if not any((directory / name).is_file() for name in ("libmpv.so.2", "libmpv.so")):
         raise ValueError(f"No packaged libmpv in {directory}")
@@ -220,21 +184,8 @@ def verify_stage(directory, declared_packages=None, declared_rpm_requires=None, 
             path = _lookup_needed(soname, resolved, library)
             if path in packaged_set:
                 continue
-            package = host_package(soname, path)
-            if package is None:
+            if host_package(soname, path) is None:
                 raise ValueError(f"Packaged library {library.name} requires unbundled {soname}: {path}")
-            if declared_packages is not None and package not in declared_packages:
-                raise ValueError(f"Debian Depends omits {package} required by {library.name} for {soname}")
-            if declared_rpm_requires is not None:
-                capability = rpm_capability(RPM_SONAME_BY_PACKAGE[package], rpm_arch)
-                if capability not in declared_rpm_requires:
-                    raise ValueError(f"RPM Requires omits {capability} required by {library.name} for {soname}")
-
-
-def deb_package_dependencies(path):
-    dependencies = subprocess.check_output(["dpkg-deb", "-f", str(path), "Depends"], text=True, timeout=15)
-    return {match[1] for entry in dependencies.split(",")
-            if "|" not in entry and (match := re.match(r"\s*([a-z0-9][a-z0-9+.-]+)", entry))}
 
 
 def deb_depends_value() -> str:
@@ -349,14 +300,6 @@ def _rpm_query(rpm_path: Path, query_format: str) -> str:
         ["rpm", "-qp", "--nosignature", "--nodigest", "--qf", query_format, str(rpm_path)],
         check=True, capture_output=True, text=True, timeout=60,
     ).stdout
-
-
-def rpm_package_requires(path) -> set[str]:
-    output = subprocess.run(
-        ["rpm", "-qp", "--nosignature", "--nodigest", "--requires", str(path)],
-        check=True, capture_output=True, text=True, timeout=60,
-    ).stdout
-    return {line.split()[0] for line in output.splitlines() if line.strip() and not line.startswith("rpmlib(")}
 
 
 def _spec_value(value: str) -> str:
@@ -504,23 +447,13 @@ def main():
     options.add_argument("--normalize-deb", type=Path, metavar="DEB")
     options.add_argument("--rpm-requires", action="store_true")
     options.add_argument("--normalize-rpm", type=Path, metavar="RPM")
-    parser.add_argument("--payload", type=Path, help="Include versioned RPM capabilities for this ELF tree")
     parser.add_argument("--bundled-only", action="store_true")
-    parser.add_argument("--deb-package", type=Path, metavar="DEB")
-    parser.add_argument("--rpm-package", type=Path, metavar="RPM")
     args = parser.parse_args()
-    if args.deb_package is not None and args.verify is None:
-        parser.error("--deb-package requires --verify")
-    if args.rpm_package is not None and args.verify is None:
-        parser.error("--rpm-package requires --verify")
     try:
         if args.deb_depends:
             print(deb_depends_value())
         elif args.rpm_requires:
-            if args.payload is not None and not args.payload.is_dir():
-                raise ValueError(f"Payload directory not found: {args.payload}")
-            versions = required_abi_versions(args.payload) if args.payload is not None else {}
-            print(rpm_requires_value(versions=versions))
+            print(rpm_requires_value())
         elif args.normalize_deb is not None:
             normalize_deb_dependencies(args.normalize_deb)
         elif args.normalize_rpm is not None:
@@ -529,10 +462,7 @@ def main():
             for path in collect(args.collect, bundled_only=args.bundled_only):
                 print(path)
         else:
-            declared = deb_package_dependencies(args.deb_package) if args.deb_package is not None else None
-            declared_rpm = rpm_package_requires(args.rpm_package) if args.rpm_package is not None else None
-            rpm_arch = _rpm_query(args.rpm_package, "%{ARCH}").strip() if args.rpm_package is not None else None
-            verify_stage(args.verify, declared, declared_rpm, rpm_arch)
+            verify_stage(args.verify)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         sys.exit(str(exc))
 

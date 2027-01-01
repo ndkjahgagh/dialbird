@@ -78,10 +78,6 @@ class PlexSmartDownloadManager(
         markManualDownload(downloadsDir, downloadId, fileSystem)
     }
 
-    fun markSmartOwnedDownload(downloadId: String, ruleKey: String) {
-        markSmartOwnedDownload(downloadsDir, downloadId, ruleKey, fileSystem)
-    }
-
     suspend fun reconcileInterruptedDownloads() {
         vodDownloadManager.reconcileInterruptedDownloads()
         transcodeDownloader.reconcileInterruptedDownloads()
@@ -780,28 +776,6 @@ class PlexSmartDownloadManager(
                 }
                 val owned = readSmartOwnedMapLocked(normalizedDir, fileSystem)?.toMutableMap()
                 if (owned != null && owned.remove(cleanId) != null) {
-                    writeJsonLocked(normalizedDir / SMART_OWNED_FILE, ownershipJson.encodeToString(owned), fileSystem)
-                }
-            }
-        }
-
-        fun markSmartOwnedDownload(
-            downloadsDir: Path,
-            downloadId: String,
-            ruleKey: String,
-            fileSystem: FileSystem = platformFileSystem(),
-        ) {
-            val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(downloadId) }.getOrNull() ?: return
-            val normalizedDir = downloadsDir.normalized()
-            runCatching { fileSystem.createDirectories(normalizedDir) }
-            withOwnershipLock(normalizedDir) {
-                val manual = readManualDownloadIdsLocked(normalizedDir, fileSystem)?.toMutableSet()
-                if (manual != null && manual.remove(cleanId)) {
-                    writeJsonLocked(normalizedDir / SMART_MANUAL_FILE, ownershipJson.encodeToString(manual.toList()), fileSystem)
-                }
-                val owned = readSmartOwnedMapLocked(normalizedDir, fileSystem)?.toMutableMap()
-                if (owned != null && owned[cleanId] != ruleKey) {
-                    owned[cleanId] = ruleKey
                     writeJsonLocked(normalizedDir / SMART_OWNED_FILE, ownershipJson.encodeToString(owned), fileSystem)
                 }
             }

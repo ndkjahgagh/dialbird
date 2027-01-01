@@ -52,14 +52,14 @@ class Patch390AndroidUiTests {
             plexAudioPassthroughCodecs = allPassthroughCodecs,
             forceTrueHdPassthrough = false,
         )
-        val rawStage = AndroidMpvPlaybackEngine.selectInitialAudioPassthroughStage(
+        val rawStage = MpvOptionsBuilder.selectInitialAudioPassthroughStage(
             config = hdmiCfg,
             bluetoothAudioActive = rawOnly.bluetoothAudioActive,
             supportsIec192k8ch = rawOnly.supportsIec192k8ch,
             supportsRawDirectBitstream = rawOnly.supportsRawDirectBitstream,
         )
         assertEquals(AndroidMpvPlaybackEngine.AudioPassthroughStage.RAW_DIRECT_FORMAT, rawStage)
-        val rawOpts = AndroidMpvPlaybackEngine.buildRuntimeMpvOptions(
+        val rawOpts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = ResolvedPlaybackRequest(url = "https://stream.example.com/movie.mkv", userAgent = "Dialbird/3.9.0"),
             config = SlotPlaybackConfig(channelId = "firetv-api28", engineConfig = hdmiCfg),
             audioAttemptStage = rawStage,
@@ -78,7 +78,7 @@ class Patch390AndroidUiTests {
         assertTrue(iec8ch.supportsRawDirectBitstream)
         assertEquals(
             AndroidMpvPlaybackEngine.AudioPassthroughStage.IEC_CARRIER_8CH_192K,
-            AndroidMpvPlaybackEngine.selectInitialAudioPassthroughStage(
+            MpvOptionsBuilder.selectInitialAudioPassthroughStage(
                 config = hdmiCfg,
                 bluetoothAudioActive = false,
                 supportsIec192k8ch = iec8ch.supportsIec192k8ch,
@@ -97,7 +97,7 @@ class Patch390AndroidUiTests {
         assertFalse(pcmOnly.supportsRawDirectBitstream)
         assertEquals(
             AndroidMpvPlaybackEngine.AudioPassthroughStage.LPCM_7_1_FALLBACK,
-            AndroidMpvPlaybackEngine.selectInitialAudioPassthroughStage(
+            MpvOptionsBuilder.selectInitialAudioPassthroughStage(
                 config = hdmiCfg,
                 bluetoothAudioActive = false,
                 supportsIec192k8ch = pcmOnly.supportsIec192k8ch,
@@ -183,7 +183,7 @@ class Patch390AndroidUiTests {
         assertFalse(PlaybackConstants.PLEX_SMB_FALLBACK_URL_HEADER in subValidation.headers)
         assertEquals("ok", subValidation.headers["X-Custom-Header"])
 
-        val opts = AndroidMpvPlaybackEngine.buildRuntimeMpvOptions(
+        val opts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = resolved,
             config = SlotPlaybackConfig(channelId = "plex-smb", isLive = false),
             pictureControls = PictureAdjustments(

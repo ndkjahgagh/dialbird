@@ -303,7 +303,7 @@ struct UserSyncSheet: View {
                             .font(.caption)
                     }
                     if status.lastSyncEpochMs > 0 {
-                        let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
+                        let tz = DialbirdTimeFormatter.resolvedTimeZone(for: st)
                         Text(DialbirdTimeFormatter.formatDateAndTime(epochMs: status.lastSyncEpochMs, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))
                             .font(.caption)
                             .foregroundStyle(.secondary)

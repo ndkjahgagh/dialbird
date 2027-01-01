@@ -34,7 +34,7 @@ import com.dialbird.app.vm.core.JvmDvrPlatform
 import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.PlexPlatform
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -474,10 +474,7 @@ class Patch390CoreVmSuiteTest {
                     plex = PlexUiState(isConfigured = true, serverMachineId = "srv-pur5"),
                 ),
             )
-            val uiAccess = object : UiStateAccess {
-                override val value: MainUiState get() = uiFlow.value
-                override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-            }
+            val uiAccess = TestUiStateAccess(uiFlow)
             val nowMs = AtomicLong(10_000_000L)
             val smartSyncCalls = CopyOnWriteArrayList<Triple<PlexConfig, String, PlexRouteTier>>()
             val host = object : PlexHost {

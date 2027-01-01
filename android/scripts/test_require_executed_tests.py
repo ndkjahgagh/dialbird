@@ -57,6 +57,37 @@ class RequireExecutedTestsTest(unittest.TestCase):
                     self.assertEqual(code, 1)
                     self.assertIn("::error::", output)
 
+    def test_preset_windows_mpv_enforces_required_and_warn_skipped_suites(self) -> None:
+        required, warn_skipped = require_executed_tests.PRESETS["windows-mpv"]
+        for suite in required:
+            self._report(suite, 2, 0)
+        for suite in warn_skipped:
+            self._report(suite, 1, 1)
+        code, output = self._run("--preset", "windows-mpv")
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::1 test(s) skipped in V343DesktopGlReadbackOrientationTest", output)
+
+    def test_any_executed_checks_multiple_directories(self) -> None:
+        other = self.results / "other"
+        other.mkdir()
+        self._report("AlphaTest", 2, 1)
+        (other / "TEST-com.example.BetaTest.xml").write_text(
+            '<testsuite name="com.example.BetaTest" tests="3" skipped="0" failures="0" errors="0"/>',
+            encoding="utf-8",
+        )
+        with redirect_stdout(StringIO()) as out:
+            code = require_executed_tests.main(["--any-executed", str(self.results), str(other)])
+        self.assertEqual(code, 0)
+        self.assertIn("1 executed, 1 skipped", out.getvalue())
+        self.assertIn("3 executed, 0 skipped", out.getvalue())
+
+        empty = self.results / "empty"
+        empty.mkdir()
+        with redirect_stdout(StringIO()) as out:
+            code = require_executed_tests.main(["--any-executed", str(empty)])
+        self.assertEqual(code, 1)
+        self.assertIn("::error::No tests executed", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

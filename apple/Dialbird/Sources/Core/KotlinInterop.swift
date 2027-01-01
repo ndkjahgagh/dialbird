@@ -158,49 +158,35 @@ func dialbirdFormatString(_ template: String, args: [Any]) -> String {
     return result
 }
 
-private func formatInteger(_ value: Int64, modifier: String) -> String {
-    let showPlus = modifier.contains("+")
+private func padDigits(_ digits: String, sign: String, modifier: String) -> String {
     let zeroPad = modifier.drop(while: { $0 == "+" || $0 == "-" }).hasPrefix("0")
     let leftAlign = modifier.contains("-")
     let widthStr = modifier.split(separator: ".").first.map {
         $0.filter { $0.isNumber }
     } ?? ""
     let width = Int(widthStr) ?? 0
-
-    let negative = value < 0
-    let absStr = value == Int64.min ? "9223372036854775808" : String(abs(value))
-    let sign = negative ? "-" : (showPlus ? "+" : "")
-
-    if width <= sign.count + absStr.count {
-        return sign + absStr
+    if width <= sign.count + digits.count {
+        return sign + digits
     }
-    let padCount = width - (sign.count + absStr.count)
+    let padCount = width - (sign.count + digits.count)
     if leftAlign {
-        return sign + absStr + String(repeating: " ", count: padCount)
+        return sign + digits + String(repeating: " ", count: padCount)
     } else if zeroPad {
-        return sign + String(repeating: "0", count: padCount) + absStr
+        return sign + String(repeating: "0", count: padCount) + digits
     } else {
-        return String(repeating: " ", count: padCount) + sign + absStr
+        return String(repeating: " ", count: padCount) + sign + digits
     }
 }
 
+private func formatInteger(_ value: Int64, modifier: String) -> String {
+    let showPlus = modifier.contains("+")
+    let absStr = value == Int64.min ? "9223372036854775808" : String(abs(value))
+    let sign = value < 0 ? "-" : (showPlus ? "+" : "")
+    return padDigits(absStr, sign: sign, modifier: modifier)
+}
+
 private func formatUnsignedInteger(_ value: UInt64, modifier: String) -> String {
-    let zeroPad = modifier.drop(while: { $0 == "+" || $0 == "-" }).hasPrefix("0")
-    let leftAlign = modifier.contains("-")
-    let widthStr = modifier.split(separator: ".").first.map {
-        $0.filter { $0.isNumber }
-    } ?? ""
-    let width = Int(widthStr) ?? 0
-    let str = String(value)
-    if width <= str.count { return str }
-    let padCount = width - str.count
-    if leftAlign {
-        return str + String(repeating: " ", count: padCount)
-    } else if zeroPad {
-        return String(repeating: "0", count: padCount) + str
-    } else {
-        return String(repeating: " ", count: padCount) + str
-    }
+    padDigits(String(value), sign: "", modifier: modifier)
 }
 
 private func formatFloat(_ value: Double, modifier: String) -> String {
@@ -213,6 +199,13 @@ private func formatFloat(_ value: Double, modifier: String) -> String {
     }
     return String(format: "%.\(precision)f", value)
 }
+
+protocol TimeZonePreferenceBearing {
+    var useDeviceLocalTimezone: Bool { get }
+    var manualTimezoneId: String { get }
+}
+
+extension MainUiState: TimeZonePreferenceBearing {}
 
 enum DialbirdTimeFormatter {
     private final class FormatterCacheStore: @unchecked Sendable {
@@ -250,25 +243,53 @@ enum DialbirdTimeFormatter {
         return .current
     }
 
+    static func resolvedTimeZone<T: TimeZonePreferenceBearing>(for prefs: T) -> TimeZone {
+        resolvedTimeZone(useDeviceLocal: prefs.useDeviceLocalTimezone, manualId: prefs.manualTimezoneId)
+    }
+
+    private static func formatCached(
+        kind: String,
+        date: Date,
+        template24: String,
+        template12: String,
+        fallback24: String,
+        fallback12: String,
+        use24Hour: Bool,
+        timeZone: TimeZone,
+        locale: Locale
+    ) -> String {
+        let calId = Calendar.current.identifier
+        let key = "\(kind)|\(use24Hour)|\(timeZone.identifier)|\(locale.identifier)|\(calId)"
+        return cacheStore.format(forKey: key, date: date) {
+            let f = DateFormatter()
+            f.timeZone = timeZone
+            var components = Locale.Components(identifier: locale.identifier)
+            components.hourCycle = use24Hour ? .zeroToTwentyThree : .oneToTwelve
+            f.locale = Locale(components: components)
+            let template = use24Hour ? template24 : template12
+            f.dateFormat = DateFormatter.dateFormat(fromTemplate: template, options: 0, locale: f.locale)
+                ?? (use24Hour ? fallback24 : fallback12)
+            return f
+        }
+    }
+
     static func formatClockTime(
         epochSec: Int64,
         use24Hour: Bool,
         timeZone: TimeZone = .current,
         locale: Locale = .current
     ) -> String {
-        let calId = Calendar.current.identifier
-        let key = "clock|\(use24Hour)|\(timeZone.identifier)|\(locale.identifier)|\(calId)"
-        return cacheStore.format(forKey: key, date: Date(timeIntervalSince1970: TimeInterval(epochSec))) {
-            let f = DateFormatter()
-            f.timeZone = timeZone
-            var components = Locale.Components(identifier: locale.identifier)
-            components.hourCycle = use24Hour ? .zeroToTwentyThree : .oneToTwelve
-            f.locale = Locale(components: components)
-            let template = use24Hour ? "Hm" : "hm"
-            f.dateFormat = DateFormatter.dateFormat(fromTemplate: template, options: 0, locale: f.locale)
-                ?? (use24Hour ? "HH:mm" : "h:mm a")
-            return f
-        }
+        formatCached(
+            kind: "clock",
+            date: Date(timeIntervalSince1970: TimeInterval(epochSec)),
+            template24: "Hm",
+            template12: "hm",
+            fallback24: "HH:mm",
+            fallback12: "h:mm a",
+            use24Hour: use24Hour,
+            timeZone: timeZone,
+            locale: locale
+        )
     }
 
     static func formatDateAndTime(
@@ -278,19 +299,17 @@ enum DialbirdTimeFormatter {
         locale: Locale = .current
     ) -> String {
         // L02: respect the active app locale with localized date+time template instead of hardcoding en_GB.
-        let calId = Calendar.current.identifier
-        let key = "datetime|\(use24Hour)|\(timeZone.identifier)|\(locale.identifier)|\(calId)"
-        return cacheStore.format(forKey: key, date: Date(timeIntervalSince1970: TimeInterval(epochMs) / 1000.0)) {
-            let f = DateFormatter()
-            f.timeZone = timeZone
-            var components = Locale.Components(identifier: locale.identifier)
-            components.hourCycle = use24Hour ? .zeroToTwentyThree : .oneToTwelve
-            f.locale = Locale(components: components)
-            let template = use24Hour ? "yMMMdHm" : "yMMMdhm"
-            f.dateFormat = DateFormatter.dateFormat(fromTemplate: template, options: 0, locale: f.locale)
-                ?? (use24Hour ? "d MMM yyyy HH:mm" : "MMM d, yyyy h:mm a")
-            return f
-        }
+        formatCached(
+            kind: "datetime",
+            date: Date(timeIntervalSince1970: TimeInterval(epochMs) / 1000.0),
+            template24: "yMMMdHm",
+            template12: "yMMMdhm",
+            fallback24: "d MMM yyyy HH:mm",
+            fallback12: "MMM d, yyyy h:mm a",
+            use24Hour: use24Hour,
+            timeZone: timeZone,
+            locale: locale
+        )
     }
 
     static func programWindow(

@@ -15,14 +15,12 @@ import com.dialbird.app.vm.core.LanPlatform
 import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.resetMain
@@ -45,12 +43,6 @@ class LanOnboardingControllerTest {
 
     @Before fun setUp() { Dispatchers.setMain(dispatcher) }
     @After fun tearDown() { Dispatchers.resetMain() }
-
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
 
     private class FakeHost : LanHost {
         var settingsOpened = 0
@@ -103,7 +95,7 @@ class LanOnboardingControllerTest {
     private class Env(
         val c: LanOnboardingController,
         val parent: CoroutineScope,
-        val ui: FakeUi,
+        val ui: TestUiStateAccess,
         val host: FakeHost,
         val platform: FakePlatform,
         val toasts: ToastController,
@@ -113,7 +105,7 @@ class LanOnboardingControllerTest {
 
     private fun TestScope.env(initial: MainUiState = MainUiState()): Env {
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
-        val ui = FakeUi(initial); val host = FakeHost(); val platform = FakePlatform()
+        val ui = TestUiStateAccess(initial); val host = FakeHost(); val platform = FakePlatform()
         val toasts = ToastController(parent, mainImmediate = dispatcher)
         val c = LanOnboardingController(
             parent, ui, host, platform, toasts, FakeStrings,

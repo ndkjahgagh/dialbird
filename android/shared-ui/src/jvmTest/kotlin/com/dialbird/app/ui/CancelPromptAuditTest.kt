@@ -22,13 +22,8 @@ class CancelPromptAuditTest {
             val item=mutableStateOf(booking)
             val prompt="Cancel scheduled recording?"
             runDesktopComposeUiTest(width=1280,height=900) {
-                setContent {
-                    val bridge = remember {object:PlatformUiBridge {}}
-                    CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides bridge) {
-                        DialbirdAppTheme(palette=CinemaGlassDarkPalette,locale=Locale.ENGLISH) {
-                            RecordingsScreen(store.uiState.value.copy(recordings=listOf(item.value)),store,TimeZone.getDefault())
-                        }
-                    }
+                setDialbirdContent {
+                    RecordingsScreen(store.uiState.value.copy(recordings=listOf(item.value)),store,TimeZone.getDefault())
                 }
                 waitForIdle()
                 onNodeWithText("Cancel schedule").performClick()

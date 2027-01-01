@@ -296,7 +296,6 @@
     <string name="guide_ctx_per_channel_audio_sync_ms">单频道音频同步 (%1$dms)</string>
     <string name="guide_ctx_epg_offset_min">频道 EPG 时间偏移 (%1$d 分钟)</string>
     <string name="guide_ctx_epg_picker_active">EPG 频道选择器（当前：%1$s）</string>
-    <string name="guide_ctx_manual_tvgid_default">手动覆盖 EPG TVG-ID（服务商默认：%1$s）</string>
     <string name="guide_ctx_search_epg_channels">搜索已索引的 EPG 频道</string>
     <string name="guide_ctx_find_seed">查找“%1$s”</string>
     <string name="guide_ctx_clear_search">清除搜索</string>
@@ -1317,9 +1316,6 @@
 
     <!-- Dialbird 2.5.0 -->
     <string name="common_hide">隐藏</string>
-    <string name="guide_ctx_backup_active">备用信号：%1$s</string>
-    <string name="guide_ctx_backup_auto">备用信号：自动（匹配同源频道）</string>
-    <string name="guide_ctx_backup_choose">选择备用信号</string>
     <string name="guide_ctx_backup_cleared">备用信号已重置为自动。</string>
     <string name="guide_ctx_backup_saved">备用信号已设为 %1$s。</string>
     <string name="guide_ctx_backup_search">按频道或服务商搜索</string>

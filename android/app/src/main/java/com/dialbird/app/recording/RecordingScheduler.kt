@@ -120,7 +120,6 @@ object RecordingScheduler {
     const val AFTER_BOOT = RecordingDetailCodes.AFTER_BOOT_LEGACY_MESSAGE
     internal const val RESUME_HINT = 2802
     internal const val RESUME_CHANNEL = "dialbird_recording_resume"
-    internal const val PREF_NEEDS_RECORDING_RECONCILE = "needs_recording_reconcile"
     internal const val PREF_NEEDS_RECORDING_RECONCILE_ACTION = "needs_recording_reconcile_action"
     private const val PREF_PENDING_NAS_REMOVALS = "pending_nas_manifest_removals"
     private val moduleJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
@@ -150,22 +149,14 @@ object RecordingScheduler {
         systemAction == Intent.ACTION_BOOT_COMPLETED
 
     internal fun markNeedsRecordingReconcile(context: Context, systemAction: String? = null) {
+        if (systemAction.isNullOrBlank()) return
         runCatching {
             val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
             prefs.edit(commit = true) {
-                putBoolean(PREF_NEEDS_RECORDING_RECONCILE, true)
-                if (!systemAction.isNullOrBlank()) {
-                    putString(PREF_NEEDS_RECORDING_RECONCILE_ACTION, systemAction)
-                }
+                putString(PREF_NEEDS_RECORDING_RECONCILE_ACTION, systemAction)
             }
         }
     }
-
-    internal fun needsRecordingReconcile(context: Context): Boolean = runCatching {
-        context.applicationContext
-            .getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
-            .getBoolean(PREF_NEEDS_RECORDING_RECONCILE, false)
-    }.getOrDefault(false)
 
     internal fun readPendingReconcileAction(context: Context): String? = runCatching {
         context.applicationContext
@@ -178,7 +169,6 @@ object RecordingScheduler {
         runCatching {
             val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
             prefs.edit(commit = true) {
-                putBoolean(PREF_NEEDS_RECORDING_RECONCILE, false)
                 remove(PREF_NEEDS_RECORDING_RECONCILE_ACTION)
             }
         }
@@ -280,12 +270,6 @@ object RecordingScheduler {
             prefs.edit { putStringSet(PREF_PENDING_NAS_REMOVALS, LinkedHashSet(cur)) }
         }
     }
-
-    internal fun peakConcurrentInWindow(
-        intervals: List<Pair<Long, Long>>,
-        windowStartMs: Long,
-        windowEndMs: Long,
-    ): Int = peakRecordingConcurrency(intervals, windowStartMs, windowEndMs)
 
     fun androidLimitMessage(context: Context): String =
         AppLocaleContext.wrap(context).getString(R.string.recordings_detail_android_limit)
@@ -691,49 +675,57 @@ object RecordingScheduler {
                 for (trim in trims) {
                     val cur = dao.find(trim.recordingId) ?: continue
                     if (cur.status != Recording.SCHEDULED) continue
-                    val effStart = if (trim.trimStart) maxOf(cur.startMs, trim.startMs) else cur.startMs
-                    val effEnd = if (trim.trimEnd) minOf(cur.endMs, trim.endMs) else cur.endMs
-                    val effPre = if (trim.trimStart) DvrPaddingPolicy.clampPre(minOf(cur.prePaddingMinutes, trim.prePaddingMinutes)) else cur.prePaddingMinutes
-                    val effPost = if (trim.trimEnd) DvrPaddingPolicy.clampPost(minOf(cur.postPaddingMinutes, trim.postPaddingMinutes)) else cur.postPaddingMinutes
-                    if (effEnd > effStart && (effStart != cur.startMs || effEnd != cur.endMs || effPre != cur.prePaddingMinutes || effPost != cur.postPaddingMinutes)) {
-                        if (effStart != cur.startMs) {
-                            if (dao.updateScheduledWindow(cur.id, effStart, effEnd, effPre, effPost) == 1) {
+                    val clamped = computeClampedTrimWindow(
+                        target = cur,
+                        trimStart = trim.trimStart,
+                        trimEnd = trim.trimEnd,
+                        requestedStartMs = trim.startMs,
+                        requestedEndMs = trim.endMs,
+                        requestedPrePaddingMinutes = trim.prePaddingMinutes,
+                        requestedPostPaddingMinutes = trim.postPaddingMinutes,
+                    )
+                    if (!clamped.isEmpty && clamped.hasChangeFrom(cur)) {
+                        if (clamped.startMs != cur.startMs) {
+                            if (dao.updateScheduledWindow(cur.id, clamped.startMs, clamped.endMs, clamped.prePaddingMinutes, clamped.postPaddingMinutes) == 1) {
                                 priorTrimSnapshots.add(cur)
                                 trimmedStartChangedIds.add(cur.id)
                                 trimmedToRearm.add(
                                     cur.copy(
-                                        startMs = effStart,
-                                        endMs = effEnd,
-                                        prePaddingMinutes = effPre,
-                                        postPaddingMinutes = effPost,
+                                        startMs = clamped.startMs,
+                                        endMs = clamped.endMs,
+                                        prePaddingMinutes = clamped.prePaddingMinutes,
+                                        postPaddingMinutes = clamped.postPaddingMinutes,
                                         alarmRevision = cur.alarmRevision + 1L,
                                     ),
                                 )
                             }
                         } else {
                             // End-only/padding trim does not move the start alarm; avoid bumping alarmRevision.
-                            if (dao.updateScheduledEndAndPadding(cur.id, cur.startMs, effEnd, effPre, effPost) == 1) {
+                            if (dao.updateScheduledEndAndPadding(cur.id, cur.startMs, clamped.endMs, clamped.prePaddingMinutes, clamped.postPaddingMinutes) == 1) {
                                 priorTrimSnapshots.add(cur)
                             }
                         }
                     }
                 }
-                val allPending = dao.pending()
-                val overlappingAny = allPending.filter {
-                    it.startMs < recordToInsert.endMs && recordToInsert.startMs < it.endMs
-                }
-                require(overlappingAny.none { it.channelId == recordToInsert.channelId }) {
-                    loc.getString(R.string.recordings_err_duplicate_time)
-                }
-                val accountIntervals = overlappingAny
-                    .filter { (groups[it.sourceId] ?: it.sourceId) == quota.account }
-                    .map { it.startMs to it.endMs }
-                require(peakConcurrentInWindow(accountIntervals, recordToInsert.startMs, recordToInsert.endMs) < quota.limit) {
-                    loc.getString(R.string.recordings_err_connection_overlap)
-                }
-                val deviceIntervals = overlappingAny.map { it.startMs to it.endMs }
-                require(peakConcurrentInWindow(deviceIntervals, recordToInsert.startMs, recordToInsert.endMs) < ProviderQuota.DEVICE_LIMIT) {
-                    loc.getString(R.string.recordings_err_device_limit, ProviderQuota.DEVICE_LIMIT)
+                when (
+                    detectRecordingOverlapConflict(
+                        pendingRecordings = dao.pending(),
+                        candidateRecordingId = "",
+                        candidateChannelId = recordToInsert.channelId,
+                        windowStartMs = recordToInsert.startMs,
+                        windowEndMs = recordToInsert.endMs,
+                        accountKey = quota.account,
+                        accountLimit = quota.limit,
+                        accountGroupForSource = { groups[it] ?: it },
+                    )
+                ) {
+                    RecordingOverlapConflict.CHANNEL_OVERLAP ->
+                        throw IllegalArgumentException(loc.getString(R.string.recordings_err_duplicate_time))
+                    RecordingOverlapConflict.PROVIDER_QUOTA_EXCEEDED ->
+                        throw IllegalArgumentException(loc.getString(R.string.recordings_err_connection_overlap))
+                    RecordingOverlapConflict.DEVICE_LIMIT_EXCEEDED ->
+                        throw IllegalArgumentException(loc.getString(R.string.recordings_err_device_limit, ProviderQuota.DEVICE_LIMIT))
+                    null -> Unit
                 }
                 // M241: Clear any hidden Dismissed tombstone on this slot when the user manually schedules it.
                 dao.deleteDismissedAtSlot(recordToInsert.channelId, recordToInsert.startMs)
@@ -776,6 +768,7 @@ object RecordingScheduler {
                         runSuspendCatching { dao.markAlarmRevisionApplied(trimmedRec.id, trimmedRec.alarmRevision) }
                     } else {
                         markNeedsRecordingReconcile(context)
+                        RecordingReconcileWorker.enqueue(context)
                     }
                 } else if (trimmedRec.endMs > postCommitNow) {
                     // Same background FGS restriction as below: a background caller hands the start to the
@@ -1229,21 +1222,23 @@ object RecordingScheduler {
             }
             // D07: Exclude [recordingId] itself when checking overlaps & concurrency so shifting a booking
             // onto an overlapping interval (e.g. 20:00 -> 19:40 or 20:00 -> 20:20) is never rejected.
-            val otherPending = dao.pending().filter { it.id != existing.id }
-            val overlappingOther = otherPending.filter { it.startMs < newEndMs && newStartMs < it.endMs }
-            if (overlappingOther.any { it.channelId == existing.channelId }) {
-                return@runInWriteTx RetimeTxResult.Skipped("channel_overlap")
-            }
             val quota = quotaForSource(existing.sourceId)
-            val accountIntervals = overlappingOther
-                .filter { accountGroup(it.sourceId) == quota.account }
-                .map { it.startMs to it.endMs }
-            if (peakConcurrentInWindow(accountIntervals, newStartMs, newEndMs) >= quota.limit) {
-                return@runInWriteTx RetimeTxResult.Skipped("connection_overlap")
-            }
-            val deviceIntervals = overlappingOther.map { it.startMs to it.endMs }
-            if (peakConcurrentInWindow(deviceIntervals, newStartMs, newEndMs) >= ProviderQuota.DEVICE_LIMIT) {
-                return@runInWriteTx RetimeTxResult.Skipped("device_limit")
+            when (
+                detectRecordingOverlapConflict(
+                    pendingRecordings = dao.pending(),
+                    candidateRecordingId = existing.id,
+                    candidateChannelId = existing.channelId,
+                    windowStartMs = newStartMs,
+                    windowEndMs = newEndMs,
+                    accountKey = quota.account,
+                    accountLimit = quota.limit,
+                    accountGroupForSource = accountGroup,
+                )
+            ) {
+                RecordingOverlapConflict.CHANNEL_OVERLAP -> return@runInWriteTx RetimeTxResult.Skipped("channel_overlap")
+                RecordingOverlapConflict.PROVIDER_QUOTA_EXCEEDED -> return@runInWriteTx RetimeTxResult.Skipped("connection_overlap")
+                RecordingOverlapConflict.DEVICE_LIMIT_EXCEEDED -> return@runInWriteTx RetimeTxResult.Skipped("device_limit")
+                null -> Unit
             }
             if (newStartMs != existing.startMs) {
                 dao.deleteDismissedAtSlot(existing.channelId, newStartMs)

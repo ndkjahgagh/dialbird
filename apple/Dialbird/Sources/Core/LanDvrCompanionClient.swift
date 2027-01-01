@@ -990,24 +990,6 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         return others.contains { $0.isRegisteredLoopbackUrl(url) }
     }
 
-    /// Starts or returns a localhost loopback proxy URL that authenticates with the Windows PC
-    /// using the pinned TLS certificate + Bearer token so AVPlayer/MPVKit can stream seamlessly.
-    func playbackLoopbackUrl(
-        recordingId: String,
-        partIndex: Int = 0,
-        segmentId: String? = nil,
-        manifestRevision: String? = nil,
-        expectedServer: CompanionServerRecord? = nil
-    ) -> String? {
-        guard partIndex >= 0, let safeId = Self.encodedPathId(recordingId) else { return nil }
-        return withPlaybackProxy(expectedServer: expectedServer) { proxy, server in
-            proxy.registerStreamUrl(
-                server: server, recordingId: safeId, partIndex: partIndex,
-                segmentId: segmentId, manifestRevision: manifestRevision
-            )
-        }
-    }
-
     /// One listener bind and one cached route per recording. Each HTTP request resolves
     /// just its own segment from the immutable manifest, including seeks and retries.
     func playbackManifest(
@@ -1407,12 +1389,13 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
     private var server: AppleLoopbackHttpServer!
     private var isStopped = false
     private let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-    private enum Route {
-        case single(StreamTarget)
-        case manifest(CompanionServerRecord, String, [ResolvedCompanionPlaybackPart])
+    private struct ManifestRoute {
+        let server: CompanionServerRecord
+        let recordingId: String
+        let parts: [ResolvedCompanionPlaybackPart]
     }
 
-    private var targets: [String: Route] = [:]
+    private var targets: [String: ManifestRoute] = [:]
     private var targetOrder: [String] = []
     private var activeRelays: [ObjectIdentifier: CompanionStreamingRelayDelegate] = [:]
     private let condition = NSCondition()
@@ -1454,36 +1437,6 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
         relays.forEach { $0.cancelRelay() }
     }
 
-    func registerStreamUrl(
-        server record: CompanionServerRecord,
-        recordingId: String,
-        partIndex: Int,
-        segmentId: String? = nil,
-        manifestRevision: String? = nil
-    ) -> String? {
-        condition.lock()
-        let stopped = isStopped
-        condition.unlock()
-        guard !stopped else { return nil }
-
-        // Recover cleanly if iOS background suspension cancelled/failed the previous NWListener.
-        let p = self.server.ensureBoundPort(timeoutSeconds: 5.0)
-        guard p != 0 else { return nil }
-
-        condition.lock()
-        guard !isStopped else {
-            condition.unlock()
-            return nil
-        }
-        let key = "\(token)/\(recordingId)/\(partIndex)"
-        installLocked(.single(StreamTarget(
-            server: record, recordingId: recordingId, partIndex: partIndex,
-            segmentId: segmentId, manifestRevision: manifestRevision
-        )), key: key)
-        condition.unlock()
-        return "http://127.0.0.1:\(p)/\(key)/stream.ts"
-    }
-
     func registerManifest(
         server record: CompanionServerRecord, recordingId: String, parts: [ResolvedCompanionPlaybackPart]
     ) -> [ResolvedCompanionPlaybackPart]? {
@@ -1496,7 +1449,7 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
         let key = "\(token)/\(routeId)"
         condition.lock()
         guard !isStopped else { condition.unlock(); return nil }
-        installLocked(.manifest(record, recordingId, parts), key: key)
+        installLocked(ManifestRoute(server: record, recordingId: recordingId, parts: parts), key: key)
         condition.unlock()
         return parts.map { part in
             ResolvedCompanionPlaybackPart(
@@ -1507,7 +1460,7 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
         }
     }
 
-    private func installLocked(_ route: Route, key: String) {
+    private func installLocked(_ route: ManifestRoute, key: String) {
         targetOrder.removeAll { $0 == key }
         while targetOrder.count >= Self.maxRegisteredRoutes {
             targets.removeValue(forKey: targetOrder.removeFirst())
@@ -1518,13 +1471,12 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
 
     private func targetLocked(_ components: [String]) -> StreamTarget? {
         let prefix = "\(components[0])/\(components[1])"
-        if case let .single(target)? = targets["\(prefix)/\(components[2])"] { return target }
-        guard case let .manifest(record, recordingId, parts)? = targets[prefix],
-              let index = Int(components[2]), parts.indices.contains(index),
-              parts[index].availability != .absent else { return nil }
-        let part = parts[index]
+        guard let route = targets[prefix],
+              let index = Int(components[2]), route.parts.indices.contains(index),
+              route.parts[index].availability != .absent else { return nil }
+        let part = route.parts[index]
         return StreamTarget(
-            server: record, recordingId: recordingId, partIndex: part.partIndex,
+            server: route.server, recordingId: route.recordingId, partIndex: part.partIndex,
             segmentId: part.segmentId, manifestRevision: part.manifestRevision
         )
     }
@@ -1598,7 +1550,7 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
             segmentId: entry.segmentId,
             manifestRevision: entry.manifestRevision,
             nestedRelPath: nestedRelPath,
-            localRoutePrefix: "/\(key)/",
+            localRoutePrefix: "/\(pathParts[0])/\(pathParts[1])/\(pathParts[2])/",
             rangeHeader: rangeHeader
         )
     }
@@ -1660,7 +1612,6 @@ private final class CompanionLoopbackStreamProxy: @unchecked Sendable {
 }
 
 private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private static let maxBufferedPlaylistBytes = 4 * 1024 * 1024
     private let conn: NWConnection
     private let pinDelegate: CompanionPinnedSessionDelegate
     private let recordingId: String
@@ -1698,21 +1649,6 @@ private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDel
             allowTrustOnFirstUseProbe: false
         )
         super.init()
-    }
-
-    private static func isFullContentRange(_ header: String?) -> Bool {
-        guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines),
-              raw.lowercased().hasPrefix("bytes ") else { return false }
-        let spec = raw.dropFirst(6).trimmingCharacters(in: .whitespaces)
-        let parts = spec.split(separator: "/", maxSplits: 1)
-        guard parts.count == 2,
-              let total = Int64(parts[1]),
-              total > 0 else { return false }
-        let bounds = parts[0].split(separator: "-", maxSplits: 1)
-        guard bounds.count == 2,
-              let start = Int64(bounds[0]),
-              let end = Int64(bounds[1]) else { return false }
-        return start == 0 && end == total - 1
     }
 
     private func makeUnrangedPlaylistRetryRequest() -> URLRequest? {
@@ -1799,7 +1735,11 @@ private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDel
         let isPlaylist200 = http.statusCode == 200 && looksLikePlaylist
         let isPlaylist206 = http.statusCode == 206 && looksLikePlaylist
         if isPlaylist200 || isPlaylist206 {
-            let isFull206 = isPlaylist206 && Self.isFullContentRange(http.value(forHTTPHeaderField: "Content-Range"))
+            let isFull206 = isPlaylist206 && AppleHlsPrefix.canBuffer(
+                expectedLength: http.expectedContentLength,
+                status: http.statusCode,
+                contentRange: http.value(forHTTPHeaderField: "Content-Range")
+            )
             if isPlaylist206 && !isFull206 {
                 if let retryReq = makeUnrangedPlaylistRetryRequest() {
                     let retryTask = session.dataTask(with: retryReq)
@@ -1870,7 +1810,7 @@ private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDel
         stateLock.lock()
         let isBuffering = bufferingPlaylist
         if isBuffering {
-            if playlistBuffer.count + data.count > Self.maxBufferedPlaylistBytes {
+            if playlistBuffer.count + data.count > AppleHlsPrefix.maximumPlaylistBytes {
                 stateLock.unlock()
                 cancelRelay()
                 return
@@ -1904,29 +1844,14 @@ private final class CompanionStreamingRelayDelegate: NSObject, URLSessionDataDel
             "/api/dvr/recordings/\(encodedId)/stream/",
             "/api/dvr/recordings/\(recordingId)/stream/"
         ]
-        func rewriteUri(_ raw: String) -> String {
-            for pfx in prefixes {
-                if raw.hasPrefix(pfx) {
-                    let tail = String(raw.dropFirst(pfx.count))
-                    let relPath = tail.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? tail
-                    return "\(localRoutePrefix)\(relPath)"
-                }
+        return AppleHlsPrefix.rewritePlaylistLines(text, stripBlockedEntries: false) { raw in
+            for pfx in prefixes where raw.hasPrefix(pfx) {
+                let tail = String(raw.dropFirst(pfx.count))
+                let relPath = tail.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? tail
+                return "\(localRoutePrefix)\(relPath)"
             }
             return raw
         }
-        return text.components(separatedBy: "\n").map { rawLine in
-            let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
-            if line.isEmpty { return rawLine }
-            if line.hasPrefix("#") {
-                guard let range = line.range(of: "URI=\"") else { return line }
-                let after = line[range.upperBound...]
-                guard let endQuote = after.firstIndex(of: "\"") else { return line }
-                let origUri = String(after[..<endQuote])
-                let rewritten = rewriteUri(origUri)
-                return String(line[..<range.upperBound]) + rewritten + String(after[endQuote...])
-            }
-            return rewriteUri(line)
-        }.joined(separator: "\n")
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {

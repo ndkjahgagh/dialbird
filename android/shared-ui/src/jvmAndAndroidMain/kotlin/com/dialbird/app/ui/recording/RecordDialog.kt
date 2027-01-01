@@ -790,45 +790,25 @@ fun RecordDialog(
                 )
             }
             if (timed || fromGuide) {
-                val prePaddingLabel = stringResource(Res.string.recordings_pre_padding_label)
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(prePaddingLabel, color = DialbirdTextMuted, fontSize = 12.sp)
-                    FlowRow(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        DvrPaddingPolicy.preChoices(uiState.dvrPrePaddingMin).forEach { mins ->
-                            val lbl = stringResource(Res.string.common_minutes_label, mins)
-                            DialbirdActionPill(
-                                lbl,
-                                selected = prePaddingMin == mins,
-                                selectable = true,
-                                accentTint = DialbirdGold,
-                                contentDescription = "$prePaddingLabel: $lbl",
-                            ) {
-                                prePaddingMin = mins
-                                userChoseTargetLocation = true
-                            }
-                        }
-                    }
+                DvrPaddingChoiceGroup(
+                    label = stringResource(Res.string.recordings_pre_padding_label),
+                    choices = DvrPaddingPolicy.preChoices(uiState.dvrPrePaddingMin),
+                    selected = prePaddingMin,
+                    optionLabelRes = Res.string.common_minutes_label,
+                ) { mins ->
+                    prePaddingMin = mins
+                    userChoseTargetLocation = true
                 }
             }
-            val postPaddingLabel = stringResource(Res.string.recordings_post_padding_label)
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(postPaddingLabel, color = DialbirdTextMuted, fontSize = 12.sp)
-                FlowRow(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    DvrPaddingPolicy.postChoices(uiState.dvrPostPaddingMin).forEach { mins ->
-                        val lbl = stringResource(Res.string.common_minutes_plus_label, mins)
-                        DialbirdActionPill(
-                            lbl,
-                            selected = postPaddingMin == mins,
-                            selectable = true,
-                            accentTint = DialbirdGold,
-                            contentDescription = "$postPaddingLabel: $lbl",
-                        ) {
-                            userEditedPostPadding = true
-                            postPaddingMin = mins
-                            userChoseTargetLocation = true
-                        }
-                    }
-                }
+            DvrPaddingChoiceGroup(
+                label = stringResource(Res.string.recordings_post_padding_label),
+                choices = DvrPaddingPolicy.postChoices(uiState.dvrPostPaddingMin),
+                selected = postPaddingMin,
+                optionLabelRes = Res.string.common_minutes_plus_label,
+            ) { mins ->
+                userEditedPostPadding = true
+                postPaddingMin = mins
+                userChoseTargetLocation = true
             }
             if (canServerRecord) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -970,6 +950,36 @@ internal fun ColumnScope.RecordingChannelChoices(
         }
         items(channels, key = { "rec_channel_${it.channelId}" }, contentType = { "rec_picker_ch" }) { ch ->
             DialbirdActionPill(ch.title, modifier = Modifier.fillMaxWidth()) { onSelect(ch) }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun DvrPaddingChoiceGroup(
+    label: String,
+    choices: List<Int>,
+    selected: Int,
+    optionLabelRes: StringResource,
+    onSelect: (Int) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(label, color = DialbirdTextMuted, fontSize = 12.sp)
+        FlowRow(
+            modifier = Modifier.selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            choices.forEach { mins ->
+                val lbl = stringResource(optionLabelRes, mins)
+                DialbirdActionPill(
+                    label = lbl,
+                    selected = selected == mins,
+                    selectable = true,
+                    accentTint = DialbirdGold,
+                    contentDescription = "$label: $lbl",
+                ) { onSelect(mins) }
+            }
         }
     }
 }

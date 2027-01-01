@@ -1,6 +1,7 @@
 package com.dialbird.app.data.mapping
 
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.RecordingChannelRow
 
 /**
  * Compares feed keys stored in bookings and parental locks with current channel keys.
@@ -25,6 +26,18 @@ object ChannelFeedKeys {
     /** The canonical key that Dialbird 3.8.0 computed for [channel]. */
     fun previousCanonicalKey(channel: ChannelEntity): String =
         SmartChannelMapper.legacyCanonicalKey380(channel)
+
+    /** The canonical key that Dialbird 3.8.0 computed for [row] without allocating a full [ChannelEntity]. */
+    fun previousCanonicalKey(row: RecordingChannelRow): String =
+        SmartChannelMapper.legacyCanonicalKey380(
+            channelId = row.channelId,
+            title = row.title,
+            tvgName = row.tvgName,
+            bucket = row.bucket,
+            rawGroup = row.rawGroup,
+            callSign = row.callSign,
+            canonicalKey = row.canonicalKey,
+        )
 
     /** True when [feedKey] matches [channel]'s current key, its 3.8.0 key, or either form without `@CC`. */
     fun matchesLegacyOrCurrent(channel: ChannelEntity, feedKey: String): Boolean {

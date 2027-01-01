@@ -23,7 +23,7 @@ struct RecordingsView: View {
 
     var body: some View {
         let st = model.recordingsState
-        let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
+        let tz = DialbirdTimeFormatter.resolvedTimeZone(for: st)
         let accessibleDispatcharr = st.dispatcharrRecordings.filter { model.store.canAccessDispatcharrRecording(item: $0) }
         let hasDispatcharrSources = st.sources.contains {
             $0.enabled && $0.sourceType == SourceType.dispatcharr.name
@@ -761,6 +761,32 @@ struct RecordingsView: View {
         }
     }
 
+    private struct SavedRecordingOpenResult: Sendable {
+        let ready: Bool
+        let uris: [String]
+        let companionParts: [ResolvedCompanionPlaybackPart]
+
+        static let unavailable = Self(ready: false, uris: [], companionParts: [])
+    }
+
+    private func runDetachedOpenTask<T: Sendable>(
+        _ work: @escaping @Sendable () -> T,
+        onMain: @escaping @MainActor (T) -> Void
+    ) {
+        openRecordingTask?.cancel()
+        openRecordingTask = Task { @MainActor in
+            guard !Task.isCancelled else { return }
+            let worker = Task.detached(priority: .userInitiated) { work() }
+            let result = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            onMain(result)
+        }
+    }
+
     private func openCompanionRecording(_ item: CompanionRecordingItem, server: CompanionServerRecord) {
         let profile = model.recordingsState.activeProfile.id
         let client = model.companionClient
@@ -768,19 +794,11 @@ struct RecordingsView: View {
         guard model.recordingsState.enabledModules.effectiveDvr,
               client.currentServer == server,
               model.canAccessCompanionRecording(item) else { return }
-        openRecordingTask?.cancel()
-        openRecordingTask = Task { @MainActor in
-            guard !Task.isCancelled else { return }
-            let resolver = Task.detached(priority: .userInitiated) {
-                client.playbackManifest(recordingId: item.id, item: item, count: 0, expectedServer: server)
-            }
-            let resolved = await withTaskCancellationHandler {
-                await resolver.value
-            } onCancel: {
-                resolver.cancel()
-            }
+        runDetachedOpenTask {
+            client.playbackManifest(recordingId: item.id, item: item, count: 0, expectedServer: server)
+        } onMain: { resolved in
             let current = model.recordingsState
-            guard !Task.isCancelled, current.activeProfile.id == profile,
+            guard current.activeProfile.id == profile,
                   current.enabledModules.effectiveDvr, !current.isProfileSelectionRequired,
                   pairing == model.companionPairingRevision, client.currentServer == server,
                   let latest = model.companionRecordings.first(where: { $0.id == item.id }),
@@ -808,27 +826,35 @@ struct RecordingsView: View {
         let partCount = matchingCompanion?.partCount
         let pairing = model.companionPairingRevision
         let expectedServer = model.companionClient.currentServer
-        openRecordingTask?.cancel()
-        openRecordingTask = Task { @MainActor in
-            let (ready, uris, resolvedPartsRaw) = await Task.detached(priority: .userInitiated) {
-                guard storeBox.value.canAccessRecording(item: recBox.value) else {
-                    return (false, [String](), [ResolvedCompanionPlaybackPart]())
-                }
-                let isReady = !requireChasePlayReady || storeBox.value.canChasePlayRecording(item: recBox.value)
-                guard isReady else {
-                    return (false, [String](), [ResolvedCompanionPlaybackPart]())
-                }
-                if let bridge, matchingCompanion != nil || partCount != nil {
-                    let resolved = bridge.resolvePlaybackParts(
-                        item: recBox.value,
-                        knownPartCount: partCount,
-                        companionItem: matchingCompanion
-                    )
-                    return (isReady, resolved.urls, resolved.companionParts)
-                }
-                return (isReady, storeBox.value.resolveRecordingPlaybackUriStrings(item: recBox.value), [])
-            }.value
-            guard !Task.isCancelled else { return }
+        runDetachedOpenTask { () -> SavedRecordingOpenResult in
+            guard storeBox.value.canAccessRecording(item: recBox.value) else {
+                return .unavailable
+            }
+            let isReady = !requireChasePlayReady || storeBox.value.canChasePlayRecording(item: recBox.value)
+            guard isReady else {
+                return .unavailable
+            }
+            if let bridge, matchingCompanion != nil || partCount != nil {
+                let resolved = bridge.resolvePlaybackParts(
+                    item: recBox.value,
+                    knownPartCount: partCount,
+                    companionItem: matchingCompanion
+                )
+                return SavedRecordingOpenResult(
+                    ready: isReady,
+                    uris: resolved.urls,
+                    companionParts: resolved.companionParts
+                )
+            }
+            return SavedRecordingOpenResult(
+                ready: isReady,
+                uris: storeBox.value.resolveRecordingPlaybackUriStrings(item: recBox.value),
+                companionParts: []
+            )
+        } onMain: { resolved in
+            let ready = resolved.ready
+            let uris = resolved.uris
+            let resolvedPartsRaw = resolved.companionParts
             let currentState = model.recordingsState
             guard currentState.enabledModules.effectiveDvr,
                   currentState.activeProfile.id == requestedProfileId,

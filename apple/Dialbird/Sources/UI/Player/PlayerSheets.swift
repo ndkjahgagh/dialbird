@@ -431,7 +431,7 @@ extension PlayerOverlayView {
         let nowSec = Int64(Date().timeIntervalSince1970)
         let maxOffsetMin = max(120, Int(max(1, channel.catchupDays)) * 24 * 60)
         let targetEpochSec = nowSec - Int64(customCatchupOffsetMin) * 60
-        let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
+        let tz = DialbirdTimeFormatter.resolvedTimeZone(for: st)
         let targetClock = DialbirdTimeFormatter.formatClockTime(epochSec: targetEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)
 
         NavigationStack {

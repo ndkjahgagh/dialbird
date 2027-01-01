@@ -796,14 +796,15 @@ class LocalMediaScanner(
         }
 
         // Preserve any existing edition whose parts are now MISSING or AMBIGUOUS so user progress stays linked & visible.
+        val activePartIds = finalEditionsById.values.flatMapTo(HashSet()) {
+            LocalMultipartResolver.decodePartAssetIds(it.orderedPartAssetIdsJson)
+        }
         for (existingEd in state.existingEditions) {
             if (existingEd.editionId in finalEditionsById) continue
             val partIds = LocalMultipartResolver.decodePartAssetIds(existingEd.orderedPartAssetIdsJson)
             val partAssets = partIds.mapNotNull { state.workingAssetsById[it] }
             // Skip obsolete editions whose parts were all absorbed into another active edition.
-            val allPartsAbsorbed = partIds.isNotEmpty() && partIds.all { pid ->
-                finalEditionsById.values.any { ed -> pid in LocalMultipartResolver.decodePartAssetIds(ed.orderedPartAssetIdsJson) }
-            }
+            val allPartsAbsorbed = partIds.isNotEmpty() && partIds.all { it in activePartIds }
             if (allPartsAbsorbed) continue
 
             val status = when {

@@ -47,7 +47,7 @@ import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.PlexPlatform
 import com.dialbird.app.vm.core.ReminderAlarms
 import com.dialbird.app.vm.core.ReminderStore
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodCategory
@@ -75,7 +75,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -99,12 +98,6 @@ import okio.Path.Companion.toPath
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class Review391CoreVmRegressionsTest {
-
-    private class FakeUi(initial: MainUiState) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
 
     private class RecordingPlaybackHost(
         @Volatile override var activeTarget: ActivePlaybackTarget? = null,
@@ -569,7 +562,7 @@ class Review391CoreVmRegressionsTest {
                 activeTarget = null,
                 slotPositionMs = 42_000L,
             )
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     enabledModules = EnabledAppModules(iptvLive = false, plex = true),
                     modulesConfigured = true,
@@ -660,7 +653,7 @@ class Review391CoreVmRegressionsTest {
             assertTrue(missingChildTokenCfg.hasTrackedHomeUsers)
             assertEquals("", missingChildTokenCfg.effectiveTokenForUser("u-child", strict = true))
             val secrets = InMemorySecretStore().apply { setPlexConfig(missingChildTokenCfg) }
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     enabledModules = EnabledAppModules(iptvLive = false, plex = true),
                     modulesConfigured = true,
@@ -1161,7 +1154,7 @@ class Review391CoreVmRegressionsTest {
             val unlockedRules = ParentRules(enabled = true, unlocked = true, maxRating = "TV-PG")
             val scheduledIds = CopyOnWriteArrayList<String>()
             val cancelledIds = CopyOnWriteArrayList<String>()
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     parent = unlockedRules,
                     reminders = listOf(gReminder, maReminder),
@@ -1276,7 +1269,7 @@ class Review391CoreVmRegressionsTest {
                     )
                 },
             )
-            val ui = FakeUi(MainUiState(enabledModules = EnabledAppModules(iptvVod = true)))
+            val ui = TestUiStateAccess(MainUiState(enabledModules = EnabledAppModules(iptvVod = true)))
             val c1 = VodDownloadController(
                 parent = scope1,
                 ui = ui,

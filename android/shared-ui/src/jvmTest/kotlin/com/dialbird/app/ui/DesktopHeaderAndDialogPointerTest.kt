@@ -3,7 +3,6 @@ package com.dialbird.app.ui
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -23,9 +22,6 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.EnabledAppModules
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.common_close
 import java.util.Locale
@@ -59,26 +55,20 @@ class DesktopHeaderAndDialogPointerTest {
                 val all = title(NavSection.ALL_CHANNELS)
                 val favorites = title(NavSection.FAVORITES)
                 setContent {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides false,
-                            LocalLayoutDirection provides direction,
-                            LocalDensity provides Density(1f),
-                        ) {
-                            Box(Modifier.size(756.dp, 84.dp)) {
-                                ReimaginedHeader(
-                                    state = state,
-                                    store = store,
-                                    sections = sections,
-                                    selected = NavSection.HOME,
-                                    requesters = requesters,
-                                    entry = null,
-                                    activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                    hasSyncError = false,
-                                    hasSources = true,
-                                    compact = false,
-                                )
-                            }
+                    DialbirdUiTestHost(extraLocals = listOf(LocalLayoutDirection provides direction, LocalDensity provides Density(1f))) {
+                        Box(Modifier.size(756.dp, 84.dp)) {
+                            ReimaginedHeader(
+                                state = state,
+                                store = store,
+                                sections = sections,
+                                selected = NavSection.HOME,
+                                requesters = requesters,
+                                entry = null,
+                                activeTimeZone = TimeZone.getTimeZone("UTC"),
+                                hasSyncError = false,
+                                hasSources = true,
+                                compact = false,
+                            )
                         }
                     }
                 }
@@ -121,23 +111,21 @@ class DesktopHeaderAndDialogPointerTest {
             override fun requestInputMode(inputMode: InputMode) = false
         }
         setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false, LocalInputModeManager provides pointer) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
-                    Box(Modifier.size(60.dp).testTag("open").clickable { showing = true })
-                    if (showing) {
-                        AdaptiveDialogScaffold(
-                            title = "Library",
-                            onDismissRequest = {
-                                calls += "dialog"
-                                showing = false
-                            },
-                        ) {
-                            PlatformBackHandler(enabled = nested) {
-                                calls += "nested"
-                                nested = false
-                            }
-                            Box(Modifier.size(48.dp))
+            DialbirdUiTestHost(locale = null, extraLocals = listOf(LocalInputModeManager provides pointer)) {
+                Box(Modifier.size(60.dp).testTag("open").clickable { showing = true })
+                if (showing) {
+                    AdaptiveDialogScaffold(
+                        title = "Library",
+                        onDismissRequest = {
+                            calls += "dialog"
+                            showing = false
+                        },
+                    ) {
+                        PlatformBackHandler(enabled = nested) {
+                            calls += "nested"
+                            nested = false
                         }
+                        Box(Modifier.size(48.dp))
                     }
                 }
             }

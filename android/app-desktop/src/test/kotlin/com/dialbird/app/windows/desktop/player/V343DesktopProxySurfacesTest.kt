@@ -111,26 +111,26 @@ class V343DesktopProxySurfacesTest {
     @Test
     fun anamorphicStorageSizeIsStretchedToTheDisplayAspect() {
         // 720x576 DVB SD flagged 16:9 -> 1024x576 square-pixel frame.
-        assertEquals(1024 to 576, LibMpvPlaybackEngine.computeDisplayVideoSize(720, 576, 16f / 9f))
+        assertEquals(1024 to 576, MpvRenderPipeline.computeDisplayVideoSize(720, 576, 16f / 9f))
         // 1440x1080 HDV flagged 16:9 -> 1920x1080.
-        assertEquals(1920 to 1080, LibMpvPlaybackEngine.computeDisplayVideoSize(1440, 1080, 16f / 9f))
+        assertEquals(1920 to 1080, MpvRenderPipeline.computeDisplayVideoSize(1440, 1080, 16f / 9f))
         // 720x576 flagged 4:3 -> 768x576; a DAR narrower than storage keeps the width and grows the height.
-        assertEquals(768 to 576, LibMpvPlaybackEngine.computeDisplayVideoSize(720, 576, 4f / 3f))
-        assertEquals(1920 to 1440, LibMpvPlaybackEngine.computeDisplayVideoSize(1920, 1080, 4f / 3f))
+        assertEquals(768 to 576, MpvRenderPipeline.computeDisplayVideoSize(720, 576, 4f / 3f))
+        assertEquals(1920 to 1440, MpvRenderPipeline.computeDisplayVideoSize(1920, 1080, 4f / 3f))
         // Square-pixel content is untouched; mpv's dwidth/dheight win when known.
-        assertEquals(1920 to 1080, LibMpvPlaybackEngine.computeDisplayVideoSize(1920, 1080, 16f / 9f))
-        assertEquals(1024 to 576, LibMpvPlaybackEngine.computeDisplayVideoSize(720, 576, 1.25f, dwidth = 1024, dheight = 576))
+        assertEquals(1920 to 1080, MpvRenderPipeline.computeDisplayVideoSize(1920, 1080, 16f / 9f))
+        assertEquals(1024 to 576, MpvRenderPipeline.computeDisplayVideoSize(720, 576, 1.25f, dwidth = 1024, dheight = 576))
         // Missing/garbage aspect falls back to the storage size.
-        assertEquals(720 to 576, LibMpvPlaybackEngine.computeDisplayVideoSize(720, 576, null))
-        assertEquals(720 to 576, LibMpvPlaybackEngine.computeDisplayVideoSize(720, 576, Float.NaN))
+        assertEquals(720 to 576, MpvRenderPipeline.computeDisplayVideoSize(720, 576, null))
+        assertEquals(720 to 576, MpvRenderPipeline.computeDisplayVideoSize(720, 576, Float.NaN))
     }
 
     @Test
     fun offscreenRenderTargetKeepsTheDisplayAspectInPreviewAndMultiView() {
-        val (dw, dh) = LibMpvPlaybackEngine.computeDisplayVideoSize(720, 576, 16f / 9f)
+        val (dw, dh) = MpvRenderPipeline.computeDisplayVideoSize(720, 576, 16f / 9f)
         for (isMultiView in listOf(false, true)) {
             for ((vw, vh) in listOf(1280 to 720, 480 to 270, 640 to 640, 3840 to 2160)) {
-                val (tw, th) = LibMpvPlaybackEngine.computeRenderTargetSize(vw, vh, dw, dh, isMultiView)
+                val (tw, th) = MpvRenderPipeline.computeRenderTargetSize(vw, vh, dw, dh, isMultiView)
                 val ratio = tw.toFloat() / th.toFloat()
                 assertTrue(
                     "render target ${tw}x$th (viewport ${vw}x$vh, mv=$isMultiView) must be ~16:9, was $ratio",
@@ -140,7 +140,7 @@ class V343DesktopProxySurfacesTest {
             }
         }
         // Before the fix the FBO used the 5:4 storage ratio.
-        val (sw, sh) = LibMpvPlaybackEngine.computeRenderTargetSize(1280, 720, 720, 576, isMultiView = false)
+        val (sw, sh) = MpvRenderPipeline.computeRenderTargetSize(1280, 720, 720, 576, isMultiView = false)
         assertTrue(abs(sw.toFloat() / sh - 1.25f) < 0.02f)
     }
     // ---------------------------------------------------------------- D-54

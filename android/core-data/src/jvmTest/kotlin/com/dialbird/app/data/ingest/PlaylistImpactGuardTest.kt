@@ -11,7 +11,9 @@ import com.dialbird.app.data.db.MyTeamEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.recording.Recording
-import java.nio.file.Files
+import com.dialbird.app.withInMemoryDb
+import com.dialbird.app.withTempDb
+import java.io.File
 import kotlinx.coroutines.runBlocking
 import okio.Buffer
 import okio.Path.Companion.toPath
@@ -31,49 +33,50 @@ class PlaylistImpactGuardTest {
         }
     }
 
+    private suspend fun seedM3uSource(
+        db: DialbirdDatabase,
+        sourceId: String = "source",
+        dir: File? = null,
+        bodyProvider: () -> String,
+    ): SyncRepository {
+        val secrets = InMemorySecretStore().apply {
+            setSecrets(sourceId, SourceSecrets(playlistUrl = "content://local/impact.m3u"))
+        }
+        db.playlistSourceDao().upsert(
+            PlaylistSourceEntity(sourceId, "Test", SourceType.M3U_PLAYLIST.name, ClassificationMode.CURATED_PASSTHROUGH.name),
+        )
+        val opener = object : LocalDocumentOpener {
+            override fun openBufferedSource(uriString: String) = Buffer().writeUtf8(bodyProvider())
+        }
+        return if (dir != null) {
+            SyncRepository(
+                db = db,
+                secretProvider = secrets,
+                localDocumentOpener = opener,
+                guideHealthStore = GuideHealthStore(storagePath = dir.resolve(GuideHealthStore.FILE_NAME).absolutePath.toPath()),
+            )
+        } else {
+            SyncRepository(db = db, secretProvider = secrets, localDocumentOpener = opener)
+        }
+    }
+
     @Test
     fun unchangedLineupPrunesOnlyMissingIdsAcrossSavedBatches() = runBlocking {
-        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
-        try {
-            val secrets = InMemorySecretStore().apply {
-                setSecrets("source", SourceSecrets(playlistUrl = "content://local/impact.m3u"))
-            }
-            db.playlistSourceDao().upsert(
-                PlaylistSourceEntity("source", "Test", SourceType.M3U_PLAYLIST.name, ClassificationMode.CURATED_PASSTHROUGH.name),
-            )
-            val repo = SyncRepository(db = db, secretProvider = secrets, localDocumentOpener = object : LocalDocumentOpener {
-                override fun openBufferedSource(uriString: String) = Buffer().writeUtf8(playlist())
-            })
+        withInMemoryDb { db ->
+            val repo = seedM3uSource(db) { playlist() }
             assertEquals(560, repo.syncAllEnabledSources().totalVisibleChannels)
             val ids = db.channelDao().getBySource("source").map { it.channelId }.toSet()
             db.favoriteDao().upsertAll((ids + "orphan").map { FavoriteChannelEntity(channelId = it, addedEpochSec = 1) })
             assertEquals(560, repo.syncAllEnabledSources().totalVisibleChannels)
             assertEquals(ids, db.favoriteDao().getAllIdsAcrossProfiles().toSet())
-        } finally {
-            db.close()
         }
     }
 
     @Test
     fun sameSizeReplacementRequiresExplicitReviewOfThatCandidate() = runBlocking {
-        val dir = Files.createTempDirectory("lineup-review").toFile()
-        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
-        try {
+        withTempDb("lineup-review") { db, dir ->
             var body = playlist()
-            val secrets = InMemorySecretStore().apply {
-                setSecrets("source", SourceSecrets(playlistUrl = "content://local/impact.m3u"))
-            }
-            db.playlistSourceDao().upsert(
-                PlaylistSourceEntity("source", "Test", SourceType.M3U_PLAYLIST.name, ClassificationMode.CURATED_PASSTHROUGH.name),
-            )
-            val repo = SyncRepository(
-                db = db,
-                secretProvider = secrets,
-                localDocumentOpener = object : LocalDocumentOpener {
-                    override fun openBufferedSource(uriString: String) = Buffer().writeUtf8(body)
-                },
-                guideHealthStore = GuideHealthStore(storagePath = dir.resolve(GuideHealthStore.FILE_NAME).absolutePath.toPath()),
-            )
+            val repo = seedM3uSource(db, dir = dir) { body }
             assertEquals(560, repo.syncAllEnabledSources().totalVisibleChannels)
             val old = db.channelDao().getBySource("source")
             val favorite = old.first { it.title == "Metro Sports 1" }
@@ -118,32 +121,15 @@ class PlaylistImpactGuardTest {
             guard.review("filtered", { _, _ -> false }, { emptyMap() }) {
                 db.channelDao().deleteBySource("source")
             }
-        } finally {
-            db.close()
-            dir.deleteRecursively()
         }
     }
 
     @Test
     fun rotatingTemporaryStreamTokensDoNotInvalidateTheSameReview() = runBlocking {
-        val dir = Files.createTempDirectory("rotating-lineup").toFile()
-        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
-        try {
+        withTempDb("rotating-lineup") { db, dir ->
             var body = playlist()
             val source = "source"
-            db.playlistSourceDao().upsert(
-                PlaylistSourceEntity(source, "Test", SourceType.M3U_PLAYLIST.name, ClassificationMode.CURATED_PASSTHROUGH.name),
-            )
-            val repo = SyncRepository(
-                db = db,
-                secretProvider = InMemorySecretStore().apply {
-                    setSecrets(source, SourceSecrets(playlistUrl = "content://local/impact.m3u"))
-                },
-                localDocumentOpener = object : LocalDocumentOpener {
-                    override fun openBufferedSource(uriString: String) = Buffer().writeUtf8(body)
-                },
-                guideHealthStore = GuideHealthStore(storagePath = dir.resolve(GuideHealthStore.FILE_NAME).absolutePath.toPath()),
-            )
+            val repo = seedM3uSource(db, sourceId = source, dir = dir) { body }
             assertEquals(560, repo.syncAllEnabledSources().totalVisibleChannels)
             val replacement = playlist("Movies")
             body = replacement.replace(".ts", ".ts?token=first")
@@ -154,16 +140,12 @@ class PlaylistImpactGuardTest {
             repo.syncSingleSource(source, reviewedLineup = approval)
             assertTrue("Identical stations still held after approval", db.channelDao().getBySource(source).any { it.title == "Movies 1" })
             assertNull(repo.pendingLineupReview(source))
-        } finally {
-            db.close()
-            dir.deleteRecursively()
         }
     }
 
     @Test
     fun aManyToOneRemapCannotSilentlyDropAScheduledWindow() = runBlocking {
-        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
-        try {
+        withInMemoryDb { db ->
             val source = "provider"
             db.playlistSourceDao().upsert(
                 PlaylistSourceEntity(source, "Test", SourceType.DISPATCHARR.name, ClassificationMode.CURATED_PASSTHROUGH.name),
@@ -197,15 +179,12 @@ class PlaylistImpactGuardTest {
                 return@runBlocking
             }
             assertEquals(setOf("rec1", "rec2"), db.recordingDao().pending().map { it.id }.toSet())
-        } finally {
-            db.close()
         }
     }
 
     @Test
     fun currentManualGuideMappingsAndTeamConfigurationApplyToBothSnapshots() = runBlocking {
-        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
-        try {
+        withInMemoryDb { db ->
             val rows = (1..12).map {
                 ChannelEntity("id$it", "provider", "", tvgIdLower = "station$it", title = "Local $it",
                     callSign = if (it == 1) "WXYZ" else "")
@@ -229,8 +208,6 @@ class PlaylistImpactGuardTest {
             db.channelDao().insertBatch(withoutIds)
             db.myTeamDao().upsert(team.copy(homeDmaCallSignsJson = """{"ABC":["WAAA"]}"""))
             replace(changedStations)
-        } finally {
-            db.close()
         }
     }
 

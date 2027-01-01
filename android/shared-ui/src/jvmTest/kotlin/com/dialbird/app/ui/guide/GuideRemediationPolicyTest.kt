@@ -8,6 +8,7 @@ import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.Recording
+import com.dialbird.app.ui.SnapshotKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -182,17 +183,17 @@ class GuideRemediationPolicyTest {
         )
         assertEquals(
             GuideProgramRecordingStatus.RECORDING,
-            findMatchingGuideRecordingStatus(ch, future, emptyList(), listOf(serverRec)),
+            findGuideRecording(ch, future, emptyList(), listOf(serverRec))?.status ?: GuideProgramRecordingStatus.NONE,
         )
         assertEquals(
             GuideProgramRecordingStatus.NONE,
-            findMatchingGuideRecordingStatus(channel(id = "ch-2"), future, emptyList(), listOf(serverRec)),
+            findGuideRecording(channel(id = "ch-2"), future, emptyList(), listOf(serverRec))?.status ?: GuideProgramRecordingStatus.NONE,
         )
         assertEquals(
             GuideProgramRecordingStatus.NONE,
-            findMatchingGuideRecordingStatus(
+            findGuideRecording(
                 ch.copy(streamRef = "https://example.invalid/live/u/p/8.ts"), future, emptyList(), listOf(serverRec),
-            ),
+            )?.status ?: GuideProgramRecordingStatus.NONE,
         )
         val padded = serverRec.copy(startEpochSec = future.startEpochSec - 300)
         val prior = program("News", future.startEpochSec - 240, future.startEpochSec)
@@ -209,7 +210,7 @@ class GuideRemediationPolicyTest {
         val duplicateName = serverRec.copy(id = 43L, channelId = 8)
         assertEquals(
             GuideProgramRecordingStatus.NONE,
-            findMatchingGuideRecordingStatus(ch, future, emptyList(), listOf(serverRec, duplicateName)),
+            findGuideRecording(ch, future, emptyList(), listOf(serverRec, duplicateName))?.status ?: GuideProgramRecordingStatus.NONE,
         )
         val compact = ch.copy(
             streamRef = "",
@@ -218,7 +219,7 @@ class GuideRemediationPolicyTest {
         )
         assertEquals(
             GuideProgramRecordingStatus.RECORDING,
-            findMatchingGuideRecordingStatus(compact, future, emptyList(), listOf(serverRec, duplicateName)),
+            findGuideRecording(compact, future, emptyList(), listOf(serverRec, duplicateName))?.status ?: GuideProgramRecordingStatus.NONE,
         )
     }
 

@@ -20,41 +20,17 @@ if ($AllowUnpinnedUpstream) {
     if (-not $PSBoundParameters.ContainsKey("ExpectedPatchedJniCcSha256")) { $ExpectedPatchedJniCcSha256 = "" }
 }
 
+. (Join-Path $PSScriptRoot "Publish-VerifiedRelease.ps1")
+$script:ReleaseMediaPy = Join-Path $PSScriptRoot "release_media.py"
+
 function Assert-NoForbiddenGplMarkers {
     param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][string]$Label,
-        [Parameter(Mandatory = $true)][string[]]$Markers
+        [Parameter(Mandatory = $true)][string]$PythonExe,
+        [Parameter(Mandatory = $true)][string[]]$Paths
     )
-    $latin1 = [System.Text.Encoding]::GetEncoding(28591)
-    $bytes = [System.IO.File]::ReadAllBytes($Path)
-    $text = $latin1.GetString($bytes)
-    $found = New-Object System.Collections.Generic.List[string]
-    foreach ($m in $Markers) {
-        if ($text.IndexOf($m, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-            [void]$found.Add($m)
-        }
-    }
-    if ($found.Count -gt 0) {
-        throw "LGPL compliance violation: forbidden GPL/nonfree marker(s) '$($found -join ', ')' found in $Label ($Path)"
-    }
-    foreach ($featMatch in [regex]::Matches($text, 'List of enabled features:\s*([^\x00\r\n]+)')) {
-        if (($featMatch.Groups[1].Value -split '\s+') -contains "gpl") {
-            throw "LGPL compliance violation: prohibited mpv 'gpl' feature token found in $Label ($Path)"
-        }
-    }
-    $leaf = [System.IO.Path]::GetFileName($Path)
-    if ($leaf.StartsWith("libmpv", [System.StringComparison]::OrdinalIgnoreCase)) {
-        $hasLgplCfg = $false
-        foreach ($cfgMatch in [regex]::Matches($text, 'Configuration:\s*([^\x00\r\n]+)')) {
-            if ($cfgMatch.Groups[1].Value.IndexOf("-Dgpl=false", [System.StringComparison]::Ordinal) -ge 0) {
-                $hasLgplCfg = $true
-                break
-            }
-        }
-        if (-not $hasLgplCfg) {
-            throw "LGPL compliance violation: missing positive '-Dgpl=false' evidence in $Label ($Path)"
-        }
+    $scan = Invoke-ReleaseNativeCommand -FilePath $PythonExe -ArgumentList (@("-B", $script:ReleaseMediaPy, "--scan-files") + $Paths)
+    if ($scan.ExitCode -ne 0) {
+        throw "LGPL compliance violation: $($scan.Output)"
     }
 }
 
@@ -145,25 +121,10 @@ try {
     if (-not (Test-Path -LiteralPath $patchScript -PathType Leaf)) {
         throw "Missing ffmpeg_jni.cc patch script at $patchScript"
     }
-    $pyExe = $null
-    if (Get-Command uv -ErrorAction SilentlyContinue) {
-        $uvPy = (& uv python find 2>$null)
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($uvPy)) {
-            $pyExe = $uvPy.Trim()
-        }
-    }
-    if (-not $pyExe) {
-        foreach ($cand in @("python3", "python")) {
-            $cmd = Get-Command $cand -ErrorAction SilentlyContinue
-            if ($cmd) { $pyExe = $cmd.Source; break }
-        }
-    }
-    if (-not $pyExe) {
-        throw "Python 3 is required to apply $patchScript"
-    }
+    $pyExe = Get-ReleasePython
     $patchArgs = @($patchScript, $jniCc)
-if ($AllowUnpinnedUpstream) { $patchArgs += "--allow-unpinned" }
-& $pyExe @patchArgs
+    if ($AllowUnpinnedUpstream) { $patchArgs += "--allow-unpinned" }
+    & $pyExe @patchArgs
     if ($LASTEXITCODE -ne 0) { throw "Failed to apply $patchScript to $jniCc" }
     [void](Assert-OptionalSha256 -Path $jniCc -Label "Media3-$Media3Version ffmpeg_jni.cc (patched)" -Expected $ExpectedPatchedJniCcSha256 -RequirePinned:(-not $AllowUnpinnedUpstream))
 
@@ -186,15 +147,6 @@ if ($AllowUnpinnedUpstream) { $patchArgs += "--allow-unpinned" }
     $jniDestRoot = Join-Path $repoAndroid "app\src\main\jniLibs"
     $strip = Join-Path $ndkBin "llvm-strip.exe"
     $stagedArtifacts = @()
-    $gplMarkersPath = Join-Path $PSScriptRoot "gpl-prohibited-markers.json"
-    if (-not (Test-Path -LiteralPath $gplMarkersPath -PathType Leaf)) {
-        throw "Missing canonical GPL marker configuration: $gplMarkersPath"
-    }
-    $gplMarkersConfig = Get-Content -LiteralPath $gplMarkersPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $forbiddenGplMarkers = @($gplMarkersConfig.forbidden_gpl_markers)
-    if ($forbiddenGplMarkers.Count -eq 0) {
-        throw "Empty forbidden_gpl_markers in $gplMarkersPath"
-    }
 
     try {
         foreach ($t in $targets) {
@@ -202,18 +154,19 @@ if ($AllowUnpinnedUpstream) { $patchArgs += "--allow-unpinned" }
             $libDir = Join-Path $work "libs\$abi"
             $stageOutDir = Join-Path $stageRoot $abi
             New-Item -ItemType Directory -Force -Path $libDir, $stageOutDir | Out-Null
+            $abiScanPaths = @()
             foreach ($so in @("libavcodec.so", "libswresample.so", "libavutil.so")) {
                 $entry = $aarZip.GetEntry("jni/$abi/$so")
                 if (-not $entry) { throw "Missing jni/$abi/$so in AAR" }
                 $extractedPath = Join-Path $libDir $so
                 [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $extractedPath, $true)
-                Assert-NoForbiddenGplMarkers -Path $extractedPath -Label "AAR jni/$abi/$so" -Markers $forbiddenGplMarkers
+                $abiScanPaths += $extractedPath
             }
             $mpvEntry = $aarZip.GetEntry("jni/$abi/libmpv.so")
             if ($mpvEntry) {
                 $mpvExtractedPath = Join-Path $libDir "libmpv.so"
                 [System.IO.Compression.ZipFileExtensions]::ExtractToFile($mpvEntry, $mpvExtractedPath, $true)
-                Assert-NoForbiddenGplMarkers -Path $mpvExtractedPath -Label "AAR jni/$abi/libmpv.so" -Markers $forbiddenGplMarkers
+                $abiScanPaths += $mpvExtractedPath
             }
             $stagedSo = Join-Path $stageOutDir "libffmpegJNI.so"
             $cc = Join-Path $ndkBin "$($t.Triple)-clang++.cmd"
@@ -229,7 +182,8 @@ if ($AllowUnpinnedUpstream) { $patchArgs += "--allow-unpinned" }
             & $strip --strip-unneeded $stagedSo
             if ($LASTEXITCODE -ne 0) { throw "llvm-strip failed for $abi" }
 
-            Assert-NoForbiddenGplMarkers -Path $stagedSo -Label "staged $abi/libffmpegJNI.so" -Markers $forbiddenGplMarkers
+            $abiScanPaths += $stagedSo
+            Assert-NoForbiddenGplMarkers -PythonExe $pyExe -Paths $abiScanPaths
             $sha = Assert-OptionalSha256 -Path $stagedSo -Label "staged $abi/libffmpegJNI.so"
             $stagedArtifacts += [PSCustomObject]@{
                 Abi = $abi

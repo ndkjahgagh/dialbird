@@ -442,11 +442,11 @@ final class AppleUiStateTests: XCTestCase {
     @MainActor
     func testSideGuideProgrammeRollsOverAtItsBoundary() {
         let programs = [makeProgram("First", start: 100, end: 200), makeProgram("Second", start: 200, end: 300)]
-        XCTAssertNil(PlayerSideGuide.currentProgram(programs, nowSec: 99))
-        XCTAssertEqual(PlayerSideGuide.currentProgram(programs, nowSec: 199)?.title, "First")
-        XCTAssertEqual(PlayerSideGuide.currentProgram(programs, nowSec: 200)?.title, "Second")
-        XCTAssertNil(PlayerSideGuide.currentProgram(programs, nowSec: 300))
-        XCTAssertNil(PlayerSideGuide.currentProgram(nil, nowSec: 100))
+        XCTAssertNil(EpgSelectionPolicy.shared.selectCurrentAndNext(programs: programs, nowSec: 99).first)
+        XCTAssertEqual(EpgSelectionPolicy.shared.selectCurrentAndNext(programs: programs, nowSec: 199).first?.title, "First")
+        XCTAssertEqual(EpgSelectionPolicy.shared.selectCurrentAndNext(programs: programs, nowSec: 200).first?.title, "Second")
+        XCTAssertNil(EpgSelectionPolicy.shared.selectCurrentAndNext(programs: programs, nowSec: 300).first)
+        XCTAssertNil(EpgSelectionPolicy.shared.selectCurrentAndNext(programs: [], nowSec: 100).first)
     }
 
     /// The host stands in for the player overlay: its body runs on every position update and contains the side guide.
@@ -723,7 +723,8 @@ final class AppleUiStateTests: XCTestCase {
         XCTAssertFalse(geometry.isDayJumpSelected(dayDelta: 0, windowStepOffset: 2, slotFloorSec: springFloor, windowStartSec: springFloor + 3600, timeZone: ny))
         let tomorrowStart = springFloor + Int64(46) * 1800
         XCTAssertTrue(geometry.isDayJumpSelected(dayDelta: 1, windowStepOffset: 46, slotFloorSec: springFloor, windowStartSec: tomorrowStart, timeZone: ny))
-        XCTAssertEqual(geometry.laterDays(slotFloorSec: springFloor, timeZone: ny, guideEndSec: springFloor + 4 * 86_400), [2, 3, 4])
+        XCTAssertEqual(geometry.dayJumpStep(slotFloorSec: springFloor, timeZone: ny, dayDelta: 2), 94)
+        XCTAssertEqual(geometry.dayJumpStep(slotFloorSec: springFloor, timeZone: ny, dayDelta: 4), 190)
     }
 
     func testEntityUpdatingHelpersPreserveUntouchedFields() {

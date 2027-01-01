@@ -109,6 +109,19 @@ internal fun buildManualLinkCopyKeys(
     return combinedKeys to resolveManualLinkTargetGroupId(group)
 }
 
+internal fun hasLinkableCopyCandidate(
+    group: UnifiedWorkCopyGroup,
+    allGroups: List<UnifiedWorkCopyGroup>,
+): Boolean {
+    if (allGroups.isEmpty()) return false
+    val existingKeys = group.copies.mapTo(HashSet(group.copies.size)) { it.copyKey }
+    return allGroups.any { other ->
+        other.workGroupKey != group.workGroupKey && other.copies.any { copy ->
+            copy.copyKey.isNotBlank() && copy.copyKey !in existingKeys
+        }
+    }
+}
+
 /** Keep manual linking reachable by remote even when no two copies were grouped automatically. */
 @Composable
 internal fun HomeWorkCopyAction(
@@ -118,14 +131,10 @@ internal fun HomeWorkCopyAction(
     onOpen: (UnifiedWorkCopyGroup) -> Unit,
 ) {
     if (group == null) return
-    if (!group.hasMultipleCopies) {
-        val hasCandidate = allGroups.any { other ->
-            other.workGroupKey != group.workGroupKey && other.copies.any { copy ->
-                copy.copyKey.isNotBlank() && copy.copyKey != group.primaryCopy.copyKey
-            }
-        }
-        if (!hasCandidate) return
+    val showAction = remember(group, SnapshotKey(allGroups)) {
+        group.hasMultipleCopies || hasLinkableCopyCandidate(group, allGroups)
     }
+    if (!showAction) return
     val label = stringResource(
         if (group.hasMultipleCopies) Res.string.work_copies_choose_btn else Res.string.work_copies_link_another_btn,
     )

@@ -4,7 +4,6 @@ import androidx.room.Room
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import com.dialbird.app.ControllableStorePlatformHost
 import com.dialbird.app.DialbirdStore
-import com.dialbird.app.MainUiState
 import com.dialbird.app.StoreTestPlaybackEngine
 import com.dialbird.app.closeDatabaseAfterVirtualWork
 import com.dialbird.app.data.config.ParentRules
@@ -17,10 +16,8 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.store.DeepLinkCoordinator
 import com.dialbird.app.vm.core.ReminderAlarms
 import com.dialbird.app.vm.core.ReminderStore
-import com.dialbird.app.vm.core.Strings
-import com.dialbird.app.vm.core.UiStateAccess
-import com.dialbird.app.vm.core.VmPluralKey
-import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.core.KeyTokenStrings
+import com.dialbird.app.vm.core.TestUiStateAccess
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,7 +26,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -66,12 +62,6 @@ class D06PostponedReminderRegressionTest {
     @AfterTest
     fun tearDown() {
         Dispatchers.resetMain()
-    }
-
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
     }
 
     private class FakeHost : ReminderHost {
@@ -159,15 +149,10 @@ class D06PostponedReminderRegressionTest {
         override var activeBannerReminderId: String? = null
     }
 
-    private object FakeStrings : Strings {
-        override fun str(key: VmStringKey, vararg args: Any) = "${key.name}:${args.joinToString(",")}"
-        override fun quantity(key: VmPluralKey, count: Int, vararg args: Any) = "${key.name}#$count"
-    }
-
     private class Env(
         val c: ReminderController,
         val parent: CoroutineScope,
-        val ui: FakeUi,
+        val ui: TestUiStateAccess,
         val host: FakeHost,
         val store: FakeStore,
         val alarms: FakeAlarms,
@@ -178,13 +163,13 @@ class D06PostponedReminderRegressionTest {
         nowMs: () -> Long = { testScheduler.currentTime + NOW_BASE_MS },
     ): Env {
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[Job]) + dispatcher)
-        val ui = FakeUi()
+        val ui = TestUiStateAccess()
         val host = FakeHost()
         val store = FakeStore()
         val alarms = FakeAlarms()
         val toasts = ToastController(parent, mainImmediate = dispatcher)
         val c = ReminderController(
-            parent, ui, host, store, alarms, toasts, FakeStrings,
+            parent, ui, host, store, alarms, toasts, KeyTokenStrings,
             ioDispatcher = dispatcher, mainImmediate = dispatcher, nowMs = nowMs,
         )
         return Env(c, parent, ui, host, store, alarms, toasts)

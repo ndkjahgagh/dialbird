@@ -25,7 +25,7 @@ import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.shutdownForTest
 import com.dialbird.app.vm.core.KeyTokenStrings
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vm.ux.WorkCopyAvailability
 import com.dialbird.app.vm.ux.WorkCopyGroupingService
 import com.dialbird.app.vm.ux.WorkCopyOption
@@ -36,7 +36,6 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -53,12 +52,6 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class G02WorkCopyChooserTest {
-
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
 
     private class FakeTmdbSecrets : TmdbSecretStore {
         private var cfg = TmdbConfig()
@@ -476,7 +469,7 @@ class G02WorkCopyChooserTest {
             librarySectionTitle = "Movies",
             thumb = "/library/metadata/900/thumb",
         )
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 activeProfile = adultProfile,
                 enabledModules = EnabledAppModules(plex = true),

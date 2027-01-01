@@ -239,14 +239,6 @@ internal fun resolveGuideProgramReplayEligibility(
     }
 }
 
-internal fun findMatchingGuideRecordingStatus(
-    channel: ChannelEntity,
-    program: EpgProgramEntity,
-    recordings: List<Recording>,
-    dispatcharrRecordings: List<DispatcharrServerRecording>,
-): GuideProgramRecordingStatus =
-    findGuideRecording(channel, program, recordings, dispatcharrRecordings)?.status ?: GuideProgramRecordingStatus.NONE
-
 internal data class GuideRecordingMatch(
     val status: GuideProgramRecordingStatus,
     val local: Recording? = null,

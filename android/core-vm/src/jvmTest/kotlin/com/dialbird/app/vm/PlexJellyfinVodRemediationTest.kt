@@ -41,7 +41,7 @@ import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.PlexPlatform
 import com.dialbird.app.vm.core.PlexSecretStore
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vod.IptvVodRepository
 import com.dialbird.app.vod.VodCategory
 import com.dialbird.app.vod.VodKind
@@ -66,7 +66,6 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -108,12 +107,6 @@ class PlexJellyfinVodRemediationTest {
     fun tearDown() {
         StreamUrlResolver.resetConfiguredSecretsForTest()
         Dispatchers.resetMain()
-    }
-
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
     }
 
     private class NoOpPlaybackHost : PlaybackHost {
@@ -287,7 +280,7 @@ class PlexJellyfinVodRemediationTest {
                 else -> jsonResponse(req, 200, """{"MediaContainer":{"size":0}}""")
             }
         }
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 enabledModules = EnabledAppModules(iptvLive = false, plex = true),
                 modulesConfigured = true,
@@ -460,7 +453,7 @@ class PlexJellyfinVodRemediationTest {
                 else -> jsonResponse(req, 200, """{"MediaContainer":{"size":0}}""")
             }
         }
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 enabledModules = EnabledAppModules(iptvLive = false, plex = true),
                 modulesConfigured = true,
@@ -590,7 +583,7 @@ class PlexJellyfinVodRemediationTest {
             }
         }
         // Unbound adult profile on a multi-user Plex Home: requires an active interactiveHomeSession!
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 enabledModules = EnabledAppModules(iptvLive = false, plex = true),
                 modulesConfigured = true,
@@ -712,7 +705,7 @@ class PlexJellyfinVodRemediationTest {
             override fun clearPlexConfig() = backing.clearPlexConfig()
         }
 
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 enabledModules = EnabledAppModules(iptvLive = false, plex = true),
                 modulesConfigured = true,
@@ -843,7 +836,7 @@ class PlexJellyfinVodRemediationTest {
                 else -> jsonResponse(req, 200, """{"MediaContainer":{"size":0}}""")
             }
         }
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 isHostForeground = true,
                 enabledModules = EnabledAppModules(iptvLive = false, plex = true),
@@ -1001,7 +994,7 @@ class PlexJellyfinVodRemediationTest {
         }
 
         val initialCfg = secrets.getPlexConfig()
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 enabledModules = EnabledAppModules(iptvLive = false, plex = true),
                 modulesConfigured = true,
@@ -1105,7 +1098,7 @@ class PlexJellyfinVodRemediationTest {
         val prefs = InMemoryPreferencesStore()
         var clientsCreated = 0
 
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 parent = ParentRules(enabled = true, unlocked = false),
                 jellyfinSkipMode = JellyfinSkipSegmentMode.PROMPT,
@@ -1207,7 +1200,7 @@ class PlexJellyfinVodRemediationTest {
             override fun setJellyfinConfig(config: JellyfinConfig) { cfg = config }
             override fun clearJellyfinConfig() { cfg = JellyfinConfig() }
         }
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 jellyfin = JellyfinUiState(enabled = true, isConfigured = true, serverUrl = "http://192.168.1.20:8096"),
             ),
@@ -1291,7 +1284,7 @@ class PlexJellyfinVodRemediationTest {
             JellyfinLibraryView(id = "v2", name = "Movies"),
         )
         // Restricted parental rules with empty blocked groups & null maxRating, multi-view server
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 parent = ParentRules(enabled = true, unlocked = false, groups = emptySet(), maxRating = null, lockReplays = false),
                 jellyfin = JellyfinUiState(
@@ -1389,7 +1382,7 @@ class PlexJellyfinVodRemediationTest {
         val secrets = InMemorySecretStore().apply {
             setSecrets("s1", SourceSecrets(portalUrl = "https://vod.example.invalid/portal.php", portalMac = "00:1A:79:12:34:56"))
         }
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 iptvVodEnabled = true,
                 sources = listOf(stalkerSrc),
@@ -1476,7 +1469,7 @@ class PlexJellyfinVodRemediationTest {
                 ),
             )
         }
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 jellyfin = JellyfinUiState(
                     enabled = true,
@@ -1572,7 +1565,7 @@ class PlexJellyfinVodRemediationTest {
                 ),
             )
         }
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 enabledModules = EnabledAppModules(iptvLive = false, plex = true),
                 modulesConfigured = true,

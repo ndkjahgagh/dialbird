@@ -1,6 +1,5 @@
 package com.dialbird.app.windows.desktop.player
 
-import com.dialbird.app.player.MpvSceneMaxLatch
 import com.dialbird.app.player.PictureAdjustments
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.SharedMpvHdrUtils
@@ -75,17 +74,12 @@ internal object MpvHdrMetadataExtractor {
         "video-params/gamma",
         "current-tracks/video/dolby-vision-profile",
         "video-params/dolby-vision-profile",
-        "video-params/scene-max-r",
-        "video-params/scene-max-g",
-        "video-params/scene-max-b",
         "video-codec",
         "audio-codec-name",
         "audio-params/channel-count",
     )
 
     internal val SCENE_MAX_PROPERTIES: Set<String> = SharedMpvHdrUtils.SCENE_MAX_PROPERTIES
-
-    internal class SceneMaxLatch : MpvSceneMaxLatch()
 
     fun buildDesktopVideoFilterChain(
         d3d11VsrEnabled: Boolean,

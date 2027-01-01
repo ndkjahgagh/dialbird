@@ -1,6 +1,5 @@
 package com.dialbird.app.ui
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
@@ -65,9 +64,6 @@ import com.dialbird.app.ui.player.StatsForNerdsOverlay
 import com.dialbird.app.ui.player.canSeekInPlayer
 import com.dialbird.app.ui.recording.AutoDvrRulesCard
 import com.dialbird.app.ui.settings.UserSyncSettingsCard
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.vod.PlexOfflineAlternateDialog
 import com.dialbird.app.vm.PlaybackDiagnosticsUiState
 import com.dialbird.app.vm.dvr.AutoDvrRuleExplanation
@@ -300,38 +296,31 @@ class Wave3ASharedUiRemediationTest {
                     initialChannelId = disabledChannel.channelId,
                     initialProgramStart = pastProgram.startEpochSec,
                 )
-                setContent {
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides false,
-                        LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                    ) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            GuideSpotlightBanner(
-                                onRecordProgram = null,
-                                spotlightState = spotlightFocus,
-                                channels = listOf(disabledChannel, siblingChannel),
-                                activePreview = null,
-                                previewAllowed = false,
-                                guidePreviewChannelId = null,
-                                autoPreviewEnabled = false,
-                                reservePreviewFrame = false,
-                                lazySliceSlot = { mutableStateOf(null) },
-                                epgByChannelId = mapOf(
-                                    disabledChannel.channelId to listOf(pastProgram),
-                                    siblingChannel.channelId to listOf(siblingProgram),
-                                ),
-                                favoriteChannelIds = emptySet(),
-                                nowSecState = mutableStateOf(nowSec),
-                                activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                use24HourTime = true,
-                                isPhoneCompact = false,
-                                viewModel = store,
-                                onToggleFavorite = {},
-                                allowCatchup = true,
-                                catchupCapableSourceIds = setOf("src-1"),
-                            )
-                        }
-                    }
+                setDialbirdContent {
+                    GuideSpotlightBanner(
+                        onRecordProgram = null,
+                        spotlightState = spotlightFocus,
+                        channels = listOf(disabledChannel, siblingChannel),
+                        activePreview = null,
+                        previewAllowed = false,
+                        guidePreviewChannelId = null,
+                        autoPreviewEnabled = false,
+                        reservePreviewFrame = false,
+                        lazySliceSlot = { mutableStateOf(null) },
+                        epgByChannelId = mapOf(
+                            disabledChannel.channelId to listOf(pastProgram),
+                            siblingChannel.channelId to listOf(siblingProgram),
+                        ),
+                        favoriteChannelIds = emptySet(),
+                        nowSecState = mutableStateOf(nowSec),
+                        activeTimeZone = TimeZone.getTimeZone("UTC"),
+                        use24HourTime = true,
+                        isPhoneCompact = false,
+                        viewModel = store,
+                        onToggleFavorite = {},
+                        allowCatchup = true,
+                        catchupCapableSourceIds = setOf("src-1"),
+                    )
                 }
                 waitForIdle()
                 assertTrue(onAllNodesWithText(playCatchupLabel).fetchSemanticsNodes().isEmpty())
@@ -402,30 +391,28 @@ class Wave3ASharedUiRemediationTest {
         val acceptedSources = mutableListOf<String>()
 
         runDesktopComposeUiTest(width = 1280, height = 720) {
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    GuideHealthBanner(
-                        health = GuideHealthSummary(
-                            status = GuideHealthStatus.GUIDE_STALE,
-                            latestGuideSyncEpochSec = 1_750_000_000L,
-                            shouldShowBanner = true,
-                            hasHeldGuideFeed = true,
-                            heldGuideSummary = "180 stations dropped to 12",
-                        ),
-                        isSyncing = false,
-                        isTvDevice = false,
-                        activeTimeZone = TimeZone.getTimeZone("UTC"),
-                        use24HourTime = true,
-                        primaryActionFocusRequester = null,
-                        onNavigateUp = { false },
-                        onNavigateDown = { false },
-                        onSyncAll = {},
-                        onRetryGuide = {},
-                        onOpenSettings = {},
-                        heldGuideNotices = notices,
-                        onAcceptHeldGuideFeed = { sourceId -> acceptedSources += sourceId },
-                    )
-                }
+            setDialbirdContent {
+                GuideHealthBanner(
+                    health = GuideHealthSummary(
+                        status = GuideHealthStatus.GUIDE_STALE,
+                        latestGuideSyncEpochSec = 1_750_000_000L,
+                        shouldShowBanner = true,
+                        hasHeldGuideFeed = true,
+                        heldGuideSummary = "180 stations dropped to 12",
+                    ),
+                    isSyncing = false,
+                    isTvDevice = false,
+                    activeTimeZone = TimeZone.getTimeZone("UTC"),
+                    use24HourTime = true,
+                    primaryActionFocusRequester = null,
+                    onNavigateUp = { false },
+                    onNavigateDown = { false },
+                    onSyncAll = {},
+                    onRetryGuide = {},
+                    onOpenSettings = {},
+                    heldGuideNotices = notices,
+                    onAcceptHeldGuideFeed = { sourceId -> acceptedSources += sourceId },
+                )
             }
             waitForIdle()
             onNodeWithText(heldTitle).assertIsDisplayed()
@@ -465,21 +452,12 @@ class Wave3ASharedUiRemediationTest {
         var dismissed = 0
 
         runDesktopComposeUiTest(width = 1280, height = 900) {
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            PlexOfflineAlternateDialog(
-                                prompt = prompt,
-                                onConfirmPlayDownloaded = { confirmed++ },
-                                onDismiss = { dismissed++ },
-                            )
-                        }
-                    }
-                }
+            setDialbirdContent {
+                PlexOfflineAlternateDialog(
+                    prompt = prompt,
+                    onConfirmPlayDownloaded = { confirmed++ },
+                    onDismiss = { dismissed++ },
+                )
             }
             waitForIdle()
             onNodeWithText(titleText).assertIsDisplayed()
@@ -622,28 +600,19 @@ class Wave3ASharedUiRemediationTest {
         val startOverLabel = runBlocking { getString(Res.string.player_start_over) }
 
         runDesktopComposeUiTest(width = 1280, height = 1600) {
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            LocalMediaLibraryContent(
-                                localMedia = uiState,
-                                canPickFolder = true,
-                                canPickSingleFile = true,
-                                onOpenSingleVideo = {},
-                                onAddFolder = {},
-                                onCancelScan = { canceledScan++ },
-                                onRescanRoot = {},
-                                onReconnectRoot = {},
-                                onForgetRoot = { forgottenRootId = it.rootId },
-                                onPlayEdition = { id, startOver -> playCalls += id to startOver },
-                            )
-                        }
-                    }
-                }
+            setDialbirdContent {
+                LocalMediaLibraryContent(
+                    localMedia = uiState,
+                    canPickFolder = true,
+                    canPickSingleFile = true,
+                    onOpenSingleVideo = {},
+                    onAddFolder = {},
+                    onCancelScan = { canceledScan++ },
+                    onRescanRoot = {},
+                    onReconnectRoot = {},
+                    onForgetRoot = { forgottenRootId = it.rootId },
+                    onPlayEdition = { id, startOver -> playCalls += id to startOver },
+                )
             }
             waitForIdle()
             onNodeWithText("Movies USB").assertIsDisplayed()
@@ -733,23 +702,14 @@ class Wave3ASharedUiRemediationTest {
         val localFileTag = runBlocking { getString(Res.string.work_copies_source_local_file) }
 
         runDesktopComposeUiTest(width = 1280, height = 1000) {
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            WorkCopyChooserDialog(
-                                group = group,
-                                onPlayCopy = { copy, startOver -> played += copy.copyKey to startOver },
-                                onUngroupCopy = { ungrouped += it },
-                                onResetGrouping = { resetKeys += it },
-                                onDismiss = {},
-                            )
-                        }
-                    }
-                }
+            setDialbirdContent {
+                WorkCopyChooserDialog(
+                    group = group,
+                    onPlayCopy = { copy, startOver -> played += copy.copyKey to startOver },
+                    onUngroupCopy = { ungrouped += it },
+                    onResetGrouping = { resetKeys += it },
+                    onDismiss = {},
+                )
             }
             waitForIdle()
             onNodeWithText("The Matrix").assertIsDisplayed()
@@ -822,23 +782,16 @@ class Wave3ASharedUiRemediationTest {
         var copiedClicks = 0
 
         runDesktopComposeUiTest(width = 1280, height = 1000) {
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        StatsForNerdsOverlay(
-                            diag = null,
-                            sp = nonPlexPlayback,
-                            pgsHdrBrightnessPercent = 100,
-                            useLibassForAss = false,
-                            memorySample = null,
-                            playbackDiagnostics = diagnostics,
-                            onCopyRedactedDetails = { copiedClicks++ },
-                        )
-                    }
-                }
+            setDialbirdContent {
+                StatsForNerdsOverlay(
+                    diag = null,
+                    sp = nonPlexPlayback,
+                    pgsHdrBrightnessPercent = 100,
+                    useLibassForAss = false,
+                    memorySample = null,
+                    playbackDiagnostics = diagnostics,
+                    onCopyRedactedDetails = { copiedClicks++ },
+                )
             }
             waitForIdle()
             onNodeWithText(diagnostics.viewerExplanation).assertIsDisplayed()
@@ -880,21 +833,19 @@ class Wave3ASharedUiRemediationTest {
         val guideHeld = runBlocking { getString(Res.string.recordings_auto_dvr_exp_guide_held) }
 
         runDesktopComposeUiTest(width = 1280, height = 1000) {
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    AutoDvrRulesCard(
-                        rules = listOf(rule),
-                        channelsById = emptyMap(),
-                        hasFavoriteTeams = false,
-                        use24HourTime = true,
-                        locale = Locale.ENGLISH,
-                        onAutoRecordMyTeams = {},
-                        onAddRule = {},
-                        onToggleRule = { _, _ -> },
-                        onDeleteRule = {},
-                        ruleExplanations = explanations,
-                    )
-                }
+            setDialbirdContent {
+                AutoDvrRulesCard(
+                    rules = listOf(rule),
+                    channelsById = emptyMap(),
+                    hasFavoriteTeams = false,
+                    use24HourTime = true,
+                    locale = Locale.ENGLISH,
+                    onAutoRecordMyTeams = {},
+                    onAddRule = {},
+                    onToggleRule = { _, _ -> },
+                    onDeleteRule = {},
+                    ruleExplanations = explanations,
+                )
             }
             waitForIdle()
             onNodeWithText(retimed).assertIsDisplayed()
@@ -945,50 +896,41 @@ class Wave3ASharedUiRemediationTest {
         val retryBtn = runBlocking { getString(Res.string.common_retry) }
 
         runDesktopComposeUiTest(width = 1280, height = 1600) {
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            UserSyncSettingsCard(
-                                syncConfig = UserSyncConfig(),
-                                syncStatus = UserSyncStatus(),
-                                smbDvr = SmbDvrUiState(),
-                                activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                use24HourTime = true,
-                                activeLocale = Locale.ENGLISH,
-                                onConfigureSmbDvr = {},
-                                onSaveSyncConfig = { _, _, _ -> true },
-                                onTestConnection = {},
-                                onSyncNow = {},
-                                syncPinOwner = null,
-                                hasParentOrAdminPin = false,
-                                onConfirmProfileSync = { _, _ -> UserSyncResult.NotConfigured },
-                                onDismissProfileSync = {},
-                                onClearSync = {},
-                                personalizationHealth = PersonalizationHealthState(
-                                    watchlistDamaged = true,
-                                    watchlistRecoverableCount = 5,
-                                    followedDamaged = true,
-                                    followedRecoverableCount = 2,
-                                ),
-                                outboxSyncStatus = OutboxSyncStatus(
-                                    pendingCount = 1,
-                                    conflictCount = 1,
-                                    blockedCount = 1,
-                                    conflicts = listOf(conflictEntry),
-                                    blocked = listOf(blockedEntry),
-                                ),
-                                onRepairPersonalization = { w, f, keep -> repairCalls += Triple(w, f, keep) },
-                                onResolveOutboxUseLocal = { useLocalKeys += it.ratingKey },
-                                onResolveOutboxUseServer = { useServerKeys += it.ratingKey },
-                                onRetryBlockedOutbox = { retryKeys += it.ratingKey },
-                            )
-                        }
-                    }
-                }
+            setDialbirdContent {
+                UserSyncSettingsCard(
+                    syncConfig = UserSyncConfig(),
+                    syncStatus = UserSyncStatus(),
+                    smbDvr = SmbDvrUiState(),
+                    activeTimeZone = TimeZone.getTimeZone("UTC"),
+                    use24HourTime = true,
+                    activeLocale = Locale.ENGLISH,
+                    onConfigureSmbDvr = {},
+                    onSaveSyncConfig = { _, _, _ -> true },
+                    onTestConnection = {},
+                    onSyncNow = {},
+                    syncPinOwner = null,
+                    hasParentOrAdminPin = false,
+                    onConfirmProfileSync = { _, _ -> UserSyncResult.NotConfigured },
+                    onDismissProfileSync = {},
+                    onClearSync = {},
+                    personalizationHealth = PersonalizationHealthState(
+                        watchlistDamaged = true,
+                        watchlistRecoverableCount = 5,
+                        followedDamaged = true,
+                        followedRecoverableCount = 2,
+                    ),
+                    outboxSyncStatus = OutboxSyncStatus(
+                        pendingCount = 1,
+                        conflictCount = 1,
+                        blockedCount = 1,
+                        conflicts = listOf(conflictEntry),
+                        blocked = listOf(blockedEntry),
+                    ),
+                    onRepairPersonalization = { w, f, keep -> repairCalls += Triple(w, f, keep) },
+                    onResolveOutboxUseLocal = { useLocalKeys += it.ratingKey },
+                    onResolveOutboxUseServer = { useServerKeys += it.ratingKey },
+                    onRetryBlockedOutbox = { retryKeys += it.ratingKey },
+                )
             }
             waitForIdle()
             onNodeWithText(keepRecoverableBtn).assertIsDisplayed().performClick()

@@ -1,7 +1,6 @@
 package com.dialbird.app.ui
 
 import androidx.compose.foundation.layout.Column
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -15,14 +14,10 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.db.ChannelEntity
-import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.ui.browse.FavoritesScreen
 import com.dialbird.app.ui.settings.TvCloneImportDialog
 import com.dialbird.app.ui.settings.cards.UdpxyRelaySection
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.ClubhouseTextField
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.browseInsert
 import java.util.Locale
 import kotlinx.coroutines.CompletableDeferred
@@ -71,14 +66,10 @@ class KeyboardAndNavigationRegressionTest {
     @Test
     fun enterReleaseFromAnotherFieldDoesNotSubmitSearch() = runComposeUiTest {
         var submits = 0
-        setContent {
-            ProvideAppResourceLocale(Locale.ENGLISH) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    Column {
-                        ClubhouseTextField("a", {}, Modifier.testTag("first"), onSearch = { submits++ })
-                        ClubhouseTextField("b", {}, Modifier.testTag("second"), onSearch = { submits++ })
-                    }
-                }
+        setDialbirdContent(withResourceLocale = true) {
+            Column {
+                ClubhouseTextField("a", {}, Modifier.testTag("first"), onSearch = { submits++ })
+                ClubhouseTextField("b", {}, Modifier.testTag("second"), onSearch = { submits++ })
             }
         }
         onNodeWithTag("first").requestFocus().performKeyInput { keyDown(Key.Enter) }
@@ -99,19 +90,11 @@ class KeyboardAndNavigationRegressionTest {
 
     @Test
     fun tvPinClearAndFinalDeleteReturnToFirstDigit() = runComposeUiTest {
-        setContent {
-            ProvideAppResourceLocale(Locale.ENGLISH) {
-                CompositionLocalProvider(LocalIsTvDevice provides true) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            ProfilePinPromptDialog(
-                                title = "Profile", subtitle = "PIN",
-                                onSubmitPin = { false }, onSuccess = {}, onDismiss = {},
-                            )
-                        }
-                    }
-                }
-            }
+        setDialbirdContent(isTv = true, withResourceLocale = true) {
+            ProfilePinPromptDialog(
+                title = "Profile", subtitle = "PIN",
+                onSubmitPin = { false }, onSuccess = {}, onDismiss = {},
+            )
         }
         for (button in listOf(hasText("Clear"), hasContentDescription("Delete"))) {
             onNodeWithText("2").performClick()
@@ -126,20 +109,12 @@ class KeyboardAndNavigationRegressionTest {
         val finish = CompletableDeferred<Unit>()
         val started = CompletableDeferred<Unit>()
         try {
-            setContent {
-                ProvideAppResourceLocale(Locale.ENGLISH) {
-                    CompositionLocalProvider(LocalIsTvDevice provides true) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            ProvidePlatformBackHost {
-                                TvCloneImportDialog(
-                                    onDiscoverTvs = { started.complete(Unit); finish.await(); emptyList() },
-                                    onPullAndImport = { _, _, _, _ -> error("Unexpected import") },
-                                    onDismiss = {},
-                                )
-                            }
-                        }
-                    }
-                }
+            setDialbirdContent(isTv = true, withResourceLocale = true) {
+                TvCloneImportDialog(
+                    onDiscoverTvs = { started.complete(Unit); finish.await(); emptyList() },
+                    onPullAndImport = { _, _, _, _ -> error("Unexpected import") },
+                    onDismiss = {},
+                )
             }
             waitUntil(timeoutMillis = 5_000L) { started.isCompleted }
             onNodeWithText("Cancel").assertIsFocused()
@@ -162,12 +137,8 @@ class KeyboardAndNavigationRegressionTest {
             initialSection = NavSection.FAVORITES, isTvDevice = false,
         ) { store, engine ->
             runDesktopComposeUiTest(width = 360, height = 610) {
-                setContent {
-                    ProvideAppResourceLocale(Locale.ENGLISH) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            FavoritesScreen(state = store.uiState.collectAsState().value, viewModel = store, isPhoneCompact = true)
-                        }
-                    }
+                setDialbirdContent(withResourceLocale = true) {
+                    FavoritesScreen(state = store.uiState.collectAsState().value, viewModel = store, isPhoneCompact = true)
                 }
                 onNodeWithText("Reorder").performClick()
                 onNode(hasText("Local One") and hasClickAction()).assertDoesNotExist()
@@ -183,18 +154,12 @@ class KeyboardAndNavigationRegressionTest {
 
     @Test
     fun editingAProfileKeepsGroupSelectionsInOneScrollableList() = runDesktopComposeUiTest(width = 410, height = 520) {
-        setContent {
-            ProvideAppResourceLocale(Locale.ENGLISH) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        ProfileEditorDialog(
-                            existing = null, availableGroups = List(40) { "Station group $it" },
-                            onSave = { _, _, _, _, _, _, _, _, _, _ -> error("Unexpected save") },
-                            onDismiss = {},
-                        )
-                    }
-                }
-            }
+        setDialbirdContent(withResourceLocale = true) {
+            ProfileEditorDialog(
+                existing = null, availableGroups = List(40) { "Station group $it" },
+                onSave = { _, _, _, _, _, _, _, _, _, _ -> error("Unexpected save") },
+                onDismiss = {},
+            )
         }
         val group = hasText("Station group 26")
         onNode(hasScrollToIndexAction()).performScrollToNode(group)
@@ -207,16 +172,12 @@ class KeyboardAndNavigationRegressionTest {
     @Test
     fun relayDoneAndHardwareEnterSubmitTheCurrentDraftOnce() = runComposeUiTest {
         val saved = mutableListOf<String>()
-        setContent {
-            ProvideAppResourceLocale(Locale.ENGLISH) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    UdpxyRelaySection(
-                        loadAddress = { saved.lastOrNull().orEmpty() },
-                        onSaveAddress = { saved.add(it) },
-                        enabled = true,
-                    )
-                }
-            }
+        setDialbirdContent(withResourceLocale = true) {
+            UdpxyRelaySection(
+                loadAddress = { saved.lastOrNull().orEmpty() },
+                onSaveAddress = { saved.add(it) },
+                enabled = true,
+            )
         }
         val first = "http://192.168.1.2:4022"
         val second = "http://192.168.1.3:4022"

@@ -64,7 +64,6 @@ class WindowsSavedRecordingPlayer(
     private val httpHeaders: Map<String, String>,
     private val allowedHttpOriginBaseUrl: String?,
     private val recordingId: String = "",
-    prefs: PreferencesStore? = null,
     sharedPrefs: PreferencesStore? = null,
     private val sharedProxy: OriginBoundPlaybackProxy? = null,
     private val allowPrivateLan: Boolean? = null,
@@ -72,7 +71,7 @@ class WindowsSavedRecordingPlayer(
     private val onReleased: ((WindowsSavedRecordingPlayer) -> Unit)? = null,
 ) : PlatformSavedRecordingPlayer {
 
-    private val effectivePrefs: PreferencesStore = sharedPrefs ?: prefs ?: WindowsPreferencesStore(paths)
+    private val effectivePrefs: PreferencesStore = sharedPrefs ?: WindowsPreferencesStore(paths)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     internal val engine = LibMpvPlaybackEngine(
         paths = paths,
@@ -302,11 +301,7 @@ class WindowsSavedRecordingPlayer(
         _state.update { it.copy(isPlaying = true, playWhenReady = true, isEnded = false) }
     }
 
-    override fun pause() {
-        wantPlay = false
-        slot.pause()
-        _state.update { it.copy(isPlaying = false, playWhenReady = false) }
-    }
+    override fun pause() = setPlayWhenReady(false)
 
     override fun setPlayWhenReady(playWhenReady: Boolean) {
         if (playWhenReady) {
@@ -636,111 +631,95 @@ class WindowsSavedRecordingPlayer(
             it.copy(playWhenReady = autoPlay, durationMs = 0L, hasError = false, isEnded = false)
         }
         openJob = scope.launch {
-            // Wait for any cancelled prior openPart to unwind so rapid seeks/appends never overlap slot.open().
-            previousOpenJob?.join()
-            if (!isActive || released.get() || openSeq != mySeq) {
-                if (released.get()) {
-                    closeSmbProxy()
-                    engine.shutdown()
+            try {
+                // Wait for any cancelled prior openPart to unwind so rapid seeks/appends never overlap slot.open().
+                previousOpenJob?.join()
+                if (!isActive || released.get() || openSeq != mySeq) return@launch
+                val resolved = resolveUriForMpv(rawUri, mySeq)
+                if (!isActive || released.get() || openSeq != mySeq) return@launch
+                if (resolved.url.isBlank()) {
+                    synchronized(jobLock) {
+                        if (isActive && !released.get() && openSeq == mySeq) {
+                            partEnded = true
+                            wantPlay = false
+                            _state.update { it.copy(isPlaying = false, playWhenReady = false, isBuffering = false, hasError = true) }
+                        }
+                    }
+                    return@launch
                 }
-                return@launch
-            }
-            val resolved = resolveUriForMpv(rawUri, mySeq)
-            if (!isActive || released.get() || openSeq != mySeq) {
-                if (released.get()) {
-                    closeSmbProxy()
-                    engine.shutdown()
+                val headers = if (matchesHttpOrigin(resolved.url, allowedHttpOriginBaseUrl)) {
+                    httpHeaders
+                } else {
+                    emptyMap()
                 }
-                return@launch
-            }
-            if (resolved.url.isBlank()) {
-                synchronized(jobLock) {
-                    if (isActive && !released.get() && openSeq == mySeq) {
+                val effectiveAllowPrivateLan = resolveAllowPrivateLan(
+                    explicitAllowPrivateLan = allowPrivateLan,
+                    resolvedUrl = resolved.url,
+                    allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
+                    isLocalSmbProxyUrl = resolved.isLocalSmbProxy,
+                )
+                val openedBytes = if (rawUri.toHttpUrlOrNull() != null && isGrowingProvider()) {
+                    measurePartBytes(rawUri).takeIf { it > 0L }
+                } else null
+                if (!isActive || released.get() || openSeq != mySeq) return@launch
+                openPartObserverForTest?.invoke(partIndex, resolved.url, effectiveAllowPrivateLan)
+                // Recheck the open file, even if capture has since completed or the user has paused.
+                val local = if (tracked || isGrowingProvider()) verifiedLocalPart(rawUri) else null
+                val leaseAcquirer = leaseAcquirerForTest ?: LocalRecordingLease::acquire
+                val lease = local?.let(leaseAcquirer)
+                val (effectiveStartPos, effectivePlayWhenReady) = synchronized(jobLock) {
+                    if (released.get() || openSeq != mySeq) {
+                        lease?.close()
+                        return@launch
+                    }
+                    val invalidIdentity = (tracked && (previous == null || lease?.snapshot?.continues(previous) != true)) ||
+                        (local != null && lease == null)
+                    if (invalidIdentity) {
+                        // Reject missing/replaced/reparse local recording identities immediately and on reopen.
+                        lease?.close()
                         partEnded = true
                         wantPlay = false
-                        _state.update { it.copy(isPlaying = false, playWhenReady = false, isBuffering = false, hasError = true) }
+                        _state.update {
+                            it.copy(isPlaying = false, playWhenReady = false, isBuffering = false, isEnded = false, hasError = true)
+                        }
+                        return@launch
                     }
+                    if (local != null && lease != null) localParts[partIndex] = lease.snapshot
+                    openingFile.getAndSet(lease)?.close()
+                    val start = pendingSeekMs ?: startPosMs
+                    pendingSeekMs = null
+                    activePartGeneration = mySeq
+                    openedRemoteBytes = openedBytes
+                    start to wantPlay
                 }
-                return@launch
-            }
-            val headers = if (matchesHttpOrigin(resolved.url, allowedHttpOriginBaseUrl)) {
-                httpHeaders
-            } else {
-                emptyMap()
-            }
-            val effectiveAllowPrivateLan = resolveAllowPrivateLan(
-                explicitAllowPrivateLan = allowPrivateLan,
-                resolvedUrl = resolved.url,
-                allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
-                isLocalSmbProxyUrl = resolved.isLocalSmbProxy,
-            )
-            val openedBytes = if (rawUri.toHttpUrlOrNull() != null && isGrowingProvider()) {
-                measurePartBytes(rawUri).takeIf { it > 0L }
-            } else null
-            if (!isActive || released.get() || openSeq != mySeq) return@launch
-            openPartObserverForTest?.invoke(partIndex, resolved.url, effectiveAllowPrivateLan)
-            // Recheck the open file, even if capture has since completed or the user has paused.
-            val local = if (tracked || isGrowingProvider()) verifiedLocalPart(rawUri) else null
-            val leaseAcquirer = leaseAcquirerForTest ?: LocalRecordingLease::acquire
-            val lease = local?.let(leaseAcquirer)
-            val (effectiveStartPos, effectivePlayWhenReady) = synchronized(jobLock) {
-                if (released.get() || openSeq != mySeq) {
-                    lease?.close()
-                    return@launch
+                val currentCfg = engineConfigProvider().normalized()
+                activeEngineConfig = currentCfg
+                try {
+                    slot.open(
+                        request = ResolvedPlaybackRequest(
+                            url = resolved.url,
+                            userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
+                            headers = headers,
+                            allowPrivateLan = effectiveAllowPrivateLan,
+                        ),
+                        config = SlotPlaybackConfig(
+                            isLive = false,
+                            isMultiView = false,
+                            forcedFormat = if (resolved.url.endsWith(".m3u8", ignoreCase = true)) StreamFormat.HLS else StreamFormat.AUTO,
+                            playWhenReady = effectivePlayWhenReady,
+                            startPositionMs = effectiveStartPos.takeIf { it > 0L },
+                            enableMediaSession = false,
+                            engineConfig = currentCfg,
+                        ),
+                    )
+                    if (!isActive || released.get() || openSeq != mySeq) return@launch
+                    slot.setPlaybackSpeed(currentSpeed)
+                    // A press between reading wantPlay and slot.open() reached the slot too early to count.
+                    if (wantPlay != effectivePlayWhenReady) slot.setPlayWhenReady(wantPlay)
+                } catch (failure: Throwable) {
+                    if (openingFile.compareAndSet(lease, null)) lease?.close()
+                    throw failure
                 }
-                val invalidIdentity = (tracked && (previous == null || lease?.snapshot?.continues(previous) != true)) ||
-                    (local != null && lease == null)
-                if (invalidIdentity) {
-                    // Reject missing/replaced/reparse local recording identities immediately and on reopen.
-                    lease?.close()
-                    partEnded = true
-                    wantPlay = false
-                    _state.update {
-                        it.copy(isPlaying = false, playWhenReady = false, isBuffering = false, isEnded = false, hasError = true)
-                    }
-                    return@launch
-                }
-                if (local != null && lease != null) localParts[partIndex] = lease.snapshot
-                openingFile.getAndSet(lease)?.close()
-                val start = pendingSeekMs ?: startPosMs
-                pendingSeekMs = null
-                activePartGeneration = mySeq
-                openedRemoteBytes = openedBytes
-                start to wantPlay
-            }
-            val currentCfg = engineConfigProvider().normalized()
-            activeEngineConfig = currentCfg
-            try {
-                slot.open(
-                    request = ResolvedPlaybackRequest(
-                        url = resolved.url,
-                        userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
-                        headers = headers,
-                        allowPrivateLan = effectiveAllowPrivateLan,
-                    ),
-                    config = SlotPlaybackConfig(
-                        isLive = false,
-                        isMultiView = false,
-                        forcedFormat = if (resolved.url.endsWith(".m3u8", ignoreCase = true)) StreamFormat.HLS else StreamFormat.AUTO,
-                        playWhenReady = effectivePlayWhenReady,
-                        startPositionMs = effectiveStartPos.takeIf { it > 0L },
-                        enableMediaSession = false,
-                        engineConfig = currentCfg,
-                    ),
-                )
-                if (!isActive || released.get() || openSeq != mySeq) {
-                    if (released.get()) {
-                        closeSmbProxy()
-                        engine.shutdown()
-                    }
-                    return@launch
-                }
-                slot.setPlaybackSpeed(currentSpeed)
-                // A press between reading wantPlay and slot.open() reached the slot too early to count.
-                if (wantPlay != effectivePlayWhenReady) slot.setPlayWhenReady(wantPlay)
-            } catch (failure: Throwable) {
-                if (openingFile.compareAndSet(lease, null)) lease?.close()
-                throw failure
             } finally {
                 if (released.get()) {
                     closeSmbProxy()
@@ -926,14 +905,6 @@ class WindowsSavedRecordingPlayer(
             return allowed.scheme.equals(target.scheme, ignoreCase = true) &&
                 allowed.host.equals(target.host, ignoreCase = true) &&
                 allowed.port == target.port
-        }
-
-        internal fun parseByteRange(header: String?, total: Long): Triple<Long, Long, Boolean>? {
-            if (header.isNullOrBlank() || !header.startsWith("bytes=", ignoreCase = true)) {
-                return Triple(0L, (total - 1L).coerceAtLeast(0L), false)
-            }
-            val parsed = SmbLoopbackHttpProxy.parseByteRange(header, total) ?: return null
-            return Triple(parsed.start, parsed.endInclusive, true)
         }
     }
 }

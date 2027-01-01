@@ -59,19 +59,12 @@ import com.dialbird.app.NavSection
 import com.dialbird.app.StreamVariantOption
 import com.dialbird.app.data.config.CaptionStylePrefs
 import com.dialbird.app.data.config.EnabledAppModules
-import com.dialbird.app.data.config.InMemoryPreferencesStore
-import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ParentRules
-import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.RemoteKeyAction
 import com.dialbird.app.data.config.RemoteKeyBindings
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
-import com.dialbird.app.data.db.ClassificationMode
-import com.dialbird.app.data.db.DialbirdDatabase
-import com.dialbird.app.data.db.PlaylistSourceEntity
-import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
 import com.dialbird.app.jellyfin.MediaSegmentType
@@ -86,7 +79,6 @@ import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
-import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.ui.LocalDesktopMuteToggle
 import com.dialbird.app.sports.LiveScoreAlert
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
@@ -95,10 +87,10 @@ import com.dialbird.app.ui.LocalPlatformVideoSurface
 import com.dialbird.app.ui.LocalToggleFullscreen
 import com.dialbird.app.ui.PlatformFoldingState
 import com.dialbird.app.ui.PlatformUiBridge
-import com.dialbird.app.ui.ProvidePlatformBackHost
 import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.desktopTvDpadFocusFallback
 import com.dialbird.app.ui.dialbirdPlatformBackDispatch
+import com.dialbird.app.ui.openTestDialbirdStore
 import com.dialbird.app.ui.resetJvmKeyRepeatState
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
@@ -106,13 +98,11 @@ import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
 import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
 import com.dialbird.app.ui.theme.formatEpochClock
-import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.JvmDvrPlatform
 import com.dialbird.app.recording.Recording
 import com.dialbird.shared.ui.generated.resources.recordings_dialog_record_live
 import com.dialbird.shared.ui.generated.resources.recordings_record_now
-import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodKind
 import com.dialbird.shared.ui.generated.resources.Res
@@ -143,23 +133,13 @@ import com.dialbird.shared.ui.generated.resources.player_record
 import com.dialbird.shared.ui.generated.resources.player_skip_intro
 import com.dialbird.shared.ui.generated.resources.player_sleep_timer
 import com.dialbird.shared.ui.generated.resources.player_switch_stream_button
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
-import kotlinx.coroutines.test.setMain
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.jetbrains.compose.resources.getString
 import org.junit.After
@@ -169,13 +149,12 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
-import java.nio.file.Files
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import com.dialbird.app.ui.setDialbirdContent
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class, ExperimentalCoroutinesApi::class)
 class PlayerScreenRemediationTest {
@@ -356,107 +335,36 @@ class PlayerScreenRemediationTest {
         hasCatchup: Boolean = false,
         onStopRecording: (String) -> Unit = {},
     ): PlayerStoreFixture {
-        val originalLocale = Locale.getDefault()
-        var mainExecutor: java.util.concurrent.ExecutorService? = null
-        var mainSet = false
-        var tempDir: File? = null
-        var db: DialbirdDatabase? = null
-        var parentScope: CoroutineScope? = null
-        var store: DialbirdStore? = null
-        fun cleanup() {
-            runCatching { store?.onCleared() }
-            runCatching {
-                runBlocking {
-                    withContext(NonCancellable) {
-                        parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
-                    }
-                }
-            }
-            runCatching { db?.close() }
-            if (mainSet) {
-                runCatching { Dispatchers.resetMain() }
-            }
-            runCatching { mainExecutor?.shutdownNow() }
-            runCatching { tempDir?.deleteRecursively() }
-            Locale.setDefault(originalLocale)
+        val titles = listOf("News One HD", "Sports Two HD", "Sports Three HD", "News Four HD")
+        val channels = titles.take(channelCount).mapIndexed { index, title ->
+            ChannelEntity(
+                channelId = "ch-${index + 1}",
+                sourceId = "src-1",
+                streamRef = "https://example.invalid/live/${index + 1}.m3u8",
+                title = title,
+                bucket = title.substringBefore(' '),
+                visibility = "visible",
+                hasCatchup = hasCatchup,
+                catchupDays = if (hasCatchup) 3 else 0,
+            )
         }
-        try {
-            Locale.setDefault(Locale.ENGLISH)
-            val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-player-test-main") }
-                .also { mainExecutor = it }
-            val mainDispatcher = executor.asCoroutineDispatcher()
-            Dispatchers.setMain(mainDispatcher)
-            mainSet = true
-            val createdDir: File = Files.createTempDirectory("dialbird-player-remediation-").toFile()
-                .also { tempDir = it }
-            val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db"))
-                .also { db = it }
-            val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher)
-                .also { parentScope = it }
-            val titles = listOf("News One HD", "Sports Two HD", "Sports Three HD", "News Four HD")
-            val channels = titles.take(channelCount).mapIndexed { index, title ->
-                ChannelEntity(
-                    channelId = "ch-${index + 1}",
-                    sourceId = "src-1",
-                    streamRef = "https://example.invalid/live/${index + 1}.m3u8",
-                    title = title,
-                    bucket = title.substringBefore(' '),
-                    visibility = "visible",
-                    hasCatchup = hasCatchup,
-                    catchupDays = if (hasCatchup) 3 else 0,
-                )
-            }
-            runBlocking {
-                openedDb.playlistSourceDao().upsert(
-                    PlaylistSourceEntity(
-                        id = "src-1",
-                        name = "Test Source",
-                        sourceType = SourceType.M3U_PLAYLIST.name,
-                        classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
-                        maxConnections = channels.size,
-                        enabled = true,
-                    ),
-                )
-                openedDb.channelDao().insertBatch(channels)
-            }
-            val prefs = InMemoryPreferencesStore().apply {
-                edit(commit = true) { putBoolean("onboarding_completed", true) }
-            }
-            val engine = RecordingPlaybackEngine(channels.size)
-            val noOpEspn = EspnFetcher { _, _, _, _, _ ->
-                EspnFetchSnapshot(
-                    scoreboardEventsByLeague = emptyMap(),
-                    teamSchedules = emptyMap(),
-                    allEvents = emptyList(),
-                    scoresStale = false,
-                    lastSuccessEpochSec = 0.0,
-                )
-            }
-            val createdStore = DialbirdStore(
-                parentScope = activeScope,
-                prefs = prefs,
-                parental = ParentalControls(prefs),
-                secretStore = InMemorySecretStore(),
-                dbProvider = { openedDb },
-                playbackEngine = engine,
-                storePlatform = JvmStorePlatformHost(),
-                dvrPlatform = object : DvrPlatform by JvmDvrPlatform(prefs) {
+        val engine = RecordingPlaybackEngine(channels.size)
+        val session = openTestDialbirdStore(
+            channels = channels,
+            sourceId = "src-1",
+            sourceName = "Test Source",
+            maxMultiViewSlots = channels.size,
+            startForeground = true,
+            threadName = "dialbird-player-test-main",
+            tempDirPrefix = "dialbird-player-remediation-",
+            playbackEngine = engine,
+            dvrPlatformFactory = { prefs ->
+                object : DvrPlatform by JvmDvrPlatform(prefs) {
                     override fun stopRecordingService(recordingId: String) = onStopRecording(recordingId)
-                },
-                espnFetcher = noOpEspn,
-                mainImmediate = mainDispatcher,
-            ).also { store = it }
-            runBlocking {
-                withTimeout(10_000L) {
-                    createdStore.uiState.first { st -> st.visibleChannels.size >= channels.size }
                 }
-            }
-            createdStore.onForegroundStart()
-            return PlayerStoreFixture(createdStore, engine, channels, ::cleanup)
-        } catch (t: Throwable) {
-            cleanup()
-            throw t
-        }
+            },
+        )
+        return PlayerStoreFixture(session.store, engine, channels, session::close)
     }
 
     @Test
@@ -477,18 +385,10 @@ class PlayerScreenRemediationTest {
             val pauseLabel = runBlocking { getString(Res.string.common_pause) }
             setContent {
                 val state by store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
-                                if (state.singlePlayer.isSinglePlayerOpen) {
-                                    PlayerScreen(viewModel = store, state = state)
-                                }
-                            }
+                DialbirdUiTestHost {
+                    Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                        if (state.singlePlayer.isSinglePlayerOpen) {
+                            PlayerScreen(viewModel = store, state = state)
                         }
                     }
                 }
@@ -565,17 +465,9 @@ class PlayerScreenRemediationTest {
                         activeMediaSegments = listOf(introSegment),
                     ),
                 )
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
-                                PlayerScreen(viewModel = fixture.store, state = tvVodState)
-                            }
-                        }
+                DialbirdUiTestHost(isTv = true) {
+                    Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                        PlayerScreen(viewModel = fixture.store, state = tvVodState)
                     }
                 }
             }
@@ -627,17 +519,9 @@ class PlayerScreenRemediationTest {
             setContent {
                 val st by fixture.store.uiState.collectAsStateMultiplatform()
                 val tvVodState = st.copy(isTvDevice = true)
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
-                                PlayerScreen(viewModel = fixture.store, state = tvVodState)
-                            }
-                        }
+                DialbirdUiTestHost(isTv = true) {
+                    Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                        PlayerScreen(viewModel = fixture.store, state = tvVodState)
                     }
                 }
             }
@@ -692,17 +576,9 @@ class PlayerScreenRemediationTest {
 
             setContent {
                 val st by fixture.store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
-                                PlayerScreen(viewModel = fixture.store, state = st.copy(isTvDevice = true))
-                            }
-                        }
+                DialbirdUiTestHost(isTv = true) {
+                    Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                        PlayerScreen(viewModel = fixture.store, state = st.copy(isTvDevice = true))
                     }
                 }
             }
@@ -755,17 +631,9 @@ class PlayerScreenRemediationTest {
 
             setContent {
                 val st by fixture.store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
-                                PlayerScreen(viewModel = fixture.store, state = st.copy(isTvDevice = true))
-                            }
-                        }
+                DialbirdUiTestHost(isTv = true) {
+                    Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                        PlayerScreen(viewModel = fixture.store, state = st.copy(isTvDevice = true))
                     }
                 }
             }
@@ -841,17 +709,9 @@ class PlayerScreenRemediationTest {
 
             setContent {
                 val st by fixture.store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
-                                PlayerScreen(viewModel = fixture.store, state = st.copy(isTvDevice = true))
-                            }
-                        }
+                DialbirdUiTestHost(isTv = true) {
+                    Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                        PlayerScreen(viewModel = fixture.store, state = st.copy(isTvDevice = true))
                     }
                 }
             }
@@ -1049,17 +909,9 @@ class PlayerScreenRemediationTest {
                     parent = ParentRules(enabled = restricted, unlocked = false),
                     recordings = recordings,
                 )
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
-                                PlayerScreen(viewModel = fixture.store, state = testState)
-                            }
-                        }
+                DialbirdUiTestHost(isTv = true) {
+                    Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                        PlayerScreen(viewModel = fixture.store, state = testState)
                     }
                 }
             }
@@ -1214,36 +1066,34 @@ class PlayerScreenRemediationTest {
                 globalOffsetMs = globalOffset,
                 selectedScope = scope,
             )
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                ProvidePlatformBackHost {
-                    TrackSelectionDialog(
-                        findSubtitles = {},
-                        mode = TrackPickerMode.AUDIO,
-                        tracks = emptyList(),
-                        audioSyncState = syncState,
-                        onSelectAudioSyncScope = { scope = it },
-                        captionOffsetMs = 0L,
-                        onAdjustAudioSync = { next ->
-                            applyAudioSyncAdjustment(
-                                syncState = syncState,
-                                activeChannelId = "ch-1",
-                                nextOffsetMs = next,
-                                onSetChannelOffset = { id, off ->
-                                    channelWrites += id to off
-                                    channelOffset = off
-                                },
-                                onSetGlobalOffset = { off ->
-                                    globalWrites += off
-                                    globalOffset = off
-                                },
-                            )
-                        },
-                        onAdjustCaptionOffset = {},
-                        onOpenEdgeSyncBar = {},
-                        onSelect = {},
-                        onDismiss = {},
-                    )
-                }
+            DialbirdUiTestHost {
+                TrackSelectionDialog(
+                    findSubtitles = {},
+                    mode = TrackPickerMode.AUDIO,
+                    tracks = emptyList(),
+                    audioSyncState = syncState,
+                    onSelectAudioSyncScope = { scope = it },
+                    captionOffsetMs = 0L,
+                    onAdjustAudioSync = { next ->
+                        applyAudioSyncAdjustment(
+                            syncState = syncState,
+                            activeChannelId = "ch-1",
+                            nextOffsetMs = next,
+                            onSetChannelOffset = { id, off ->
+                                channelWrites += id to off
+                                channelOffset = off
+                            },
+                            onSetGlobalOffset = { off ->
+                                globalWrites += off
+                                globalOffset = off
+                            },
+                        )
+                    },
+                    onAdjustCaptionOffset = {},
+                    onOpenEdgeSyncBar = {},
+                    onSelect = {},
+                    onDismiss = {},
+                )
             }
         }
 
@@ -1360,7 +1210,7 @@ class PlayerScreenRemediationTest {
         assertEquals(1, activeLast.activeIndex)
         assertEquals(1, activeLast.favoriteIndex)
 
-        val favsOnly = computeMiniGuideGroupChannels(base, favoritesOnly = true, selectedGroup = null, activeChannelId = "ch-1")
+        val favsOnly = checkNotNull(computeMiniGuideFastFilteredState(base, favoritesOnly = true, selectedGroup = null))
         assertEquals(listOf("ch-3"), favsOnly.groupChannels.map { it.channelId })
 
         val recents = resolveRecentChannels(
@@ -1384,17 +1234,9 @@ class PlayerScreenRemediationTest {
 
             setContent {
                 val st by fixture.store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
-                                PlayerScreen(viewModel = fixture.store, state = st.copy(isTvDevice = true))
-                            }
-                        }
+                DialbirdUiTestHost(isTv = true) {
+                    Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                        PlayerScreen(viewModel = fixture.store, state = st.copy(isTvDevice = true))
                     }
                 }
             }
@@ -1470,20 +1312,12 @@ class PlayerScreenRemediationTest {
     private fun ComposeUiTest.setTvPlayer(fixture: PlayerStoreFixture, parentRules: () -> ParentRules? = { null }) {
         setContent {
             val st by fixture.store.uiState.collectAsStateMultiplatform()
-            val bridge = remember { object : PlatformUiBridge {} }
-            CompositionLocalProvider(
-                LocalIsTvDevice provides true,
-                LocalDialbirdPlatformUi provides bridge,
-            ) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
-                            PlayerScreen(
-                                viewModel = fixture.store,
-                                state = st.copy(isTvDevice = true, parent = parentRules() ?: st.parent),
-                            )
-                        }
-                    }
+            DialbirdUiTestHost(isTv = true) {
+                Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                    PlayerScreen(
+                        viewModel = fixture.store,
+                        state = st.copy(isTvDevice = true, parent = parentRules() ?: st.parent),
+                    )
                 }
             }
         }
@@ -1621,23 +1455,21 @@ class PlayerScreenRemediationTest {
             setContent {
                 val state by fixture.store.uiState.collectAsStateMultiplatform()
                 val sp = state.singlePlayer.copy(isPlexPlayback = true, activeMediaSegments = listOf(segment))
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
-                        Box(Modifier.size(720.dp, 540.dp)) {
-                            PlayerTransportStack(
-                                showTransport = true,
-                                notice = { mod ->
-                                    PlayerPlaybackNotice(
-                                        state, sp, ui, session, progress, fixture.store, focus,
-                                        showUpNextCard = sp.upNextCountdownSec > 0,
-                                        localOsdInteractive = true,
-                                        modifier = mod,
-                                    )
-                                },
-                                header = {},
-                            ) {
-                                Box(Modifier.fillMaxWidth().height(footerHeight).testTag("transport").clickable { footerClicks++ })
-                            }
+                DialbirdUiTestHost(extraLocals = listOf(LocalDensity provides Density(1f, 2f))) {
+                    Box(Modifier.size(720.dp, 540.dp)) {
+                        PlayerTransportStack(
+                            showTransport = true,
+                            notice = { mod ->
+                                PlayerPlaybackNotice(
+                                    state, sp, ui, session, progress, fixture.store, focus,
+                                    showUpNextCard = sp.upNextCountdownSec > 0,
+                                    localOsdInteractive = true,
+                                    modifier = mod,
+                                )
+                            },
+                            header = {},
+                        ) {
+                            Box(Modifier.fillMaxWidth().height(footerHeight).testTag("transport").clickable { footerClicks++ })
                         }
                     }
                 }
@@ -1771,21 +1603,12 @@ class PlayerScreenRemediationTest {
             var fullscreenToggles = 0
             setContent {
                 val st by fixture.store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                    LocalToggleFullscreen provides { fullscreenToggles++ },
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
-                                PlayerScreen(
-                                    viewModel = fixture.store,
-                                    state = st.copy(isTvDevice = false),
-                                )
-                            }
-                        }
+                DialbirdUiTestHost(extraLocals = listOf(LocalToggleFullscreen provides { fullscreenToggles++ })) {
+                    Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                        PlayerScreen(
+                            viewModel = fixture.store,
+                            state = st.copy(isTvDevice = false),
+                        )
                     }
                 }
             }
@@ -1829,24 +1652,20 @@ class PlayerScreenRemediationTest {
     fun restrictedAudioWithNoTracksFocusesCloseWithoutEnablingSyncEdits() = runComposeUiTest {
         val close = runBlocking { getString(Res.string.common_close) }
         var dismissed = false
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    TrackSelectionDialog(
-                        findSubtitles = {},
-                        mode = TrackPickerMode.AUDIO,
-                        tracks = emptyList(),
-                        audioSyncState = PlayerAudioSyncUiState(false, PlayerAudioSyncScope.GLOBAL, 0, 0, false, canEdit = false),
-                        onSelectAudioSyncScope = { error("restricted") },
-                        captionOffsetMs = 0L,
-                        onAdjustAudioSync = { error("restricted") },
-                        onAdjustCaptionOffset = { error("audio only") },
-                        onOpenEdgeSyncBar = { error("audio only") },
-                        onSelect = { error("no tracks") },
-                        onDismiss = { dismissed = true },
-                    )
-                }
-            }
+        setDialbirdContent(isTv = true) {
+            TrackSelectionDialog(
+                findSubtitles = {},
+                mode = TrackPickerMode.AUDIO,
+                tracks = emptyList(),
+                audioSyncState = PlayerAudioSyncUiState(false, PlayerAudioSyncScope.GLOBAL, 0, 0, false, canEdit = false),
+                onSelectAudioSyncScope = { error("restricted") },
+                captionOffsetMs = 0L,
+                onAdjustAudioSync = { error("restricted") },
+                onAdjustCaptionOffset = { error("audio only") },
+                onOpenEdgeSyncBar = { error("audio only") },
+                onSelect = { error("no tracks") },
+                onDismiss = { dismissed = true },
+            )
         }
         settlePlayer()
         onNodeWithText(close).assertIsDisplayed().assertIsFocused().performKeyInput { pressKey(Key.Enter) }
@@ -1858,12 +1677,8 @@ class PlayerScreenRemediationTest {
     fun catchupReportScrollsWithRemoteAfterLoadingAndReturnsToClose() = runComposeUiTest {
         val close = runBlocking { getString(Res.string.common_close) }
         var report by mutableStateOf(CatchupDiagnosticsState(isLoading = true))
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    CatchupDiagnosticsDialog(report, "UTC", 0) {}
-                }
-            }
+        setDialbirdContent(isTv = true) {
+            CatchupDiagnosticsDialog(report, "UTC", 0) {}
         }
         settlePlayer()
         onNodeWithText(close).assertIsFocused()
@@ -1913,18 +1728,9 @@ class PlayerScreenRemediationTest {
             var mutes = 0
             setContent {
                 val state by fixture.store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                    LocalDesktopMuteToggle provides { mutes++ },
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
-                                PlayerScreen(fixture.store, state.copy(isTvDevice = false))
-                            }
-                        }
+                DialbirdUiTestHost(extraLocals = listOf(LocalDesktopMuteToggle provides { mutes++ })) {
+                    Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                        PlayerScreen(fixture.store, state.copy(isTvDevice = false))
                     }
                 }
             }
@@ -2076,25 +1882,20 @@ class PlayerScreenRemediationTest {
             var entry by mutableStateOf("")
             var score by mutableStateOf<LiveScoreAlert?>(null)
             setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    CompositionLocalProvider(
-                        LocalDensity provides Density(1f, 2f),
-                        LocalMinuteClockEpoch provides 3_600_000L,
-                    ) {
-                        val state = MainUiState(
-                            showCornerClock = true, use24HourTime = true, showFormatBadges = true, activeScoreAlert = score,
+                DialbirdUiTestHost(extraLocals = listOf(LocalDensity provides Density(1f, 2f), LocalMinuteClockEpoch provides 3_600_000L)) {
+                    val state = MainUiState(
+                        showCornerClock = true, use24HourTime = true, showFormatBadges = true, activeScoreAlert = score,
+                    )
+                    Box(Modifier.size(720.dp, 360.dp)) {
+                        PlayerVideoOverlaysHost(
+                            viewModel = fixture.store, state = state, sp = state.singlePlayer, activeChannel = null,
+                            uiState = ui, sessionState = session, diagnosticsState = diagnostics,
+                            gestureHud = gestures, focusRequesters = focus, playbackSessionKey = "hud",
+                            activeTimeZone = zone, activeLocale = Locale.ENGLISH, isRtl = false,
+                            isCasting = false, isMobileTouch = false, hasModalOpen = false,
+                            effectiveRecoveryVisible = false, showTransport = ui.showOsd, channelNumberBuffer = entry,
+                            trickplayImageLoader = null, trickplayCacheScope = "",
                         )
-                        Box(Modifier.size(720.dp, 360.dp)) {
-                            PlayerVideoOverlaysHost(
-                                viewModel = fixture.store, state = state, sp = state.singlePlayer, activeChannel = null,
-                                uiState = ui, sessionState = session, diagnosticsState = diagnostics,
-                                gestureHud = gestures, focusRequesters = focus, playbackSessionKey = "hud",
-                                activeTimeZone = zone, activeLocale = Locale.ENGLISH, isRtl = false,
-                                isCasting = false, isMobileTouch = false, hasModalOpen = false,
-                                effectiveRecoveryVisible = false, showTransport = ui.showOsd, channelNumberBuffer = entry,
-                                trickplayImageLoader = null, trickplayCacheScope = "",
-                            )
-                        }
                     }
                 }
             }
@@ -2141,21 +1942,17 @@ class PlayerScreenRemediationTest {
         var showChapters by mutableStateOf(false)
         var selected: String? = null
         val progress = PlayerProgressState().apply { positionMs = 51_500L }
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    if (showChapters) {
-                        PlayerChaptersModal(
-                            chapters = chapters, progressState = progress, isRtl = false,
-                            onSelectChapter = { selected = it.name }, onDismiss = {},
-                        )
-                    } else {
-                        StreamVariantsDialog(
-                            variants = variants, activeVariantId = "id57", activeChannelId = "",
-                            onSelectVariant = { selected = it.label }, onDismiss = {},
-                        )
-                    }
-                }
+        setDialbirdContent(isTv = true) {
+            if (showChapters) {
+                PlayerChaptersModal(
+                    chapters = chapters, progressState = progress, isRtl = false,
+                    onSelectChapter = { selected = it.name }, onDismiss = {},
+                )
+            } else {
+                StreamVariantsDialog(
+                    variants = variants, activeVariantId = "id57", activeChannelId = "",
+                    onSelectVariant = { selected = it.label }, onDismiss = {},
+                )
             }
         }
         settlePlayer()
@@ -2183,18 +1980,9 @@ class PlayerScreenRemediationTest {
             var toggles = 0
             setContent {
                 val state by fixture.store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                    LocalToggleFullscreen provides { toggles++ },
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            Box(Modifier.size(1280.dp, 720.dp).testTag("player").dialbirdPlatformBackDispatch()) {
-                                PlayerScreen(fixture.store, state.copy(isTvDevice = false))
-                            }
-                        }
+                DialbirdUiTestHost(extraLocals = listOf(LocalToggleFullscreen provides { toggles++ })) {
+                    Box(Modifier.size(1280.dp, 720.dp).testTag("player").dialbirdPlatformBackDispatch()) {
+                        PlayerScreen(fixture.store, state.copy(isTvDevice = false))
                     }
                 }
             }
@@ -2336,18 +2124,16 @@ class PlayerScreenRemediationTest {
             var selected: ChannelEntity? = null
             setContent {
                 // Match PlayerScreen. Non-video cards intentionally scale up on focus.
-                CompositionLocalProvider(LocalIsTvDevice provides true, LocalVideoOverlaySurface provides true) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(1280.dp, 720.dp).desktopTvDpadFocusFallback(true)) {
-                            PlayerMiniGuide(
-                                viewModel = fixture.store, previewOwner = "test" to ParentRules(),
-                                visibleChannels = channels, unhealthyChannelIds = emptySet(), showUnhealthyFeeds = true,
-                                useSideDrawer = true, favoriteIds = emptySet(), buckets = emptyList(),
-                                activeChannelId = channels.first().channelId, epgByChannelId = guide,
-                                epgSummaryEpochSec = start + 600L, activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                use24Hour = true, onSelectChannel = { selected = it }, onDismiss = {},
-                            )
-                        }
+                DialbirdUiTestHost(isTv = true, extraLocals = listOf(LocalVideoOverlaySurface provides true)) {
+                    Box(Modifier.size(1280.dp, 720.dp).desktopTvDpadFocusFallback(true)) {
+                        PlayerMiniGuide(
+                            viewModel = fixture.store, previewOwner = "test" to ParentRules(),
+                            visibleChannels = channels, unhealthyChannelIds = emptySet(), showUnhealthyFeeds = true,
+                            useSideDrawer = true, favoriteIds = emptySet(), buckets = emptyList(),
+                            activeChannelId = channels.first().channelId, epgByChannelId = guide,
+                            epgSummaryEpochSec = start + 600L, activeTimeZone = TimeZone.getTimeZone("UTC"),
+                            use24Hour = true, onSelectChannel = { selected = it }, onDismiss = {},
+                        )
                     }
                 }
             }

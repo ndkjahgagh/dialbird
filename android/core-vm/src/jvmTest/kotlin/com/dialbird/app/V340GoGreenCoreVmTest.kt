@@ -26,7 +26,6 @@ import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
-import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TrackType
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.player.api.PlaybackEngine
@@ -59,7 +58,7 @@ import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.PlaybackEngineTilePlayback
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.PlexPlatform
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
@@ -513,10 +512,7 @@ class V340GoGreenCoreVmTest {
                     vodDownloads = emptyList(),
                 ),
             )
-            val uiAccess = object : UiStateAccess {
-                override val value: MainUiState get() = uiFlow.value
-                override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-            }
+            val uiAccess = TestUiStateAccess(uiFlow)
             val secretStore = InMemorySecretStore()
             val http = IptvHttpClient()
             val toasts = ToastController(scope, mainImmediate = testDispatcher)
@@ -635,10 +631,7 @@ class V340GoGreenCoreVmTest {
                 modulesConfigured = true,
             ),
         )
-        val ui = object : UiStateAccess {
-            override val value: MainUiState get() = uiFlow.value
-            override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-        }
+        val ui = TestUiStateAccess(uiFlow)
         val fakePlatform = object : PlexPlatform {
             @Volatile var artworkToken: String? = null
             override fun clearPlexArtworkAuth() { artworkToken = null }
@@ -968,12 +961,11 @@ class V340GoGreenCoreVmTest {
                 createdStore.uiState.first { it.hasLoadedCatalog && it.visibleChannels.any { ch -> ch.channelId == "ch-espn-exact" } }
             }
 
-            val hits = createdStore.searchGuideChannels("espn")
+            val hits = createdStore.browseGuideChannels("espn")
             val hitIds = hits.map { it.channelId }
             assertEquals(listOf("ch-espn-exact", "ch-espnu", "ch-espn-alt", "ch-espn-group"), hitIds)
             assertFalse("ch-espn-adult" in hitIds, "Adult channel must be hidden by parental rules")
-            assertEquals(hitIds, createdStore.browseGuideChannels("espn").map { it.channelId })
-            assertTrue(createdStore.searchGuideChannels("EPSN").isEmpty())
+            assertTrue(createdStore.epgGuide.searchGuideChannels("EPSN").isEmpty())
             val correction = createdStore.browseGuideChannels("EPSN")
             assertTrue(correction.any { it.channelId == "ch-espn-exact" })
             assertFalse(correction.any { it.channelId == "ch-espn-adult" })
@@ -983,7 +975,7 @@ class V340GoGreenCoreVmTest {
             assertEquals(310, end.total)
             assertEquals("gs_ch_ch-news-99", end.focusId)
             assertTrue(end.rows.size <= GuideResultPages.PAGE)
-            assertEquals(80, createdStore.searchGuideChannels("News Channel").size)
+            assertEquals(80, createdStore.epgGuide.searchGuideChannels("News Channel").size)
 
             // focusChannelInGuide clears conflicting bucket/favorites/replays filters and triggers focus restore
             createdStore.mutableUiState.update {

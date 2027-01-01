@@ -421,8 +421,6 @@ class LanOnboardingServer(
         }
     }
 
-    fun sameHostOrIp(a: String, b: String): Boolean = LanHttpFrameParser.sameHostOrIp(a, b)
-
     fun isAllowedHostHeader(
         rawHostHeader: String?,
         localSocketIp: String?,
@@ -458,7 +456,8 @@ class LanOnboardingServer(
             val parsedPort = portPart.toIntOrNull() ?: return false
             if (parsedPort != expectedPort) return false
         }
-        return sameHostOrIp(hostPart, expectedHost) || (boundHostIp.isNotEmpty() && sameHostOrIp(hostPart, boundHostIp))
+        return LanHttpFrameParser.sameHostOrIp(hostPart, expectedHost) ||
+            (boundHostIp.isNotEmpty() && LanHttpFrameParser.sameHostOrIp(hostPart, boundHostIp))
     }
 
     fun isAllowedOriginHeader(
@@ -478,7 +477,8 @@ class LanOnboardingServer(
         if (parsed.port != expectedPort) return false
         val originHost = parsed.host
         val expectedHost = (localSocketIp ?: boundHostIp)
-        return sameHostOrIp(originHost, expectedHost) || (boundHostIp.isNotEmpty() && sameHostOrIp(originHost, boundHostIp))
+        return LanHttpFrameParser.sameHostOrIp(originHost, expectedHost) ||
+            (boundHostIp.isNotEmpty() && LanHttpFrameParser.sameHostOrIp(originHost, boundHostIp))
     }
 
     fun validateSubmissionFieldLengths(

@@ -2,7 +2,6 @@ import com.dialbird.app.windows.desktop.DesktopMark;
 import java.awt.*;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import javax.imageio.ImageIO;
 

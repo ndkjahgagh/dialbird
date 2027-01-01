@@ -18,6 +18,7 @@ package androidx.media3.decoder.ffmpeg;
 import static com.google.common.base.Preconditions.checkNotNull;
 
 import androidx.annotation.Nullable;
+import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.MimeTypes;
@@ -82,7 +83,6 @@ public class FfmpegAudioDecoder
   private volatile boolean hasOutputFormat;
   private volatile int channelCount;
   private volatile int sampleRate;
-  private volatile int formatChangeCount;
 
   // Only the decode thread updates this reference. Queued buffers retain their immutable snapshot.
   @Nullable private OutputPcmFormat lastFrameFormat;
@@ -236,7 +236,6 @@ public class FfmpegAudioDecoder
       if (effectiveChannelCount != channelCount || effectiveSampleRate != sampleRate) {
         channelCount = effectiveChannelCount;
         sampleRate = effectiveSampleRate;
-        formatChangeCount++;
         formatChanged = true;
       }
     }
@@ -350,16 +349,13 @@ public class FfmpegAudioDecoder
   }
 
   /** Returns whether at least one frame has established an output format since init/reset. */
+  @VisibleForTesting
   public boolean hasOutputFormat() {
     return hasOutputFormat;
   }
 
-  /** Returns the count of mid-stream output channel/sample-rate switches observed by this decoder. */
-  public int getFormatChangeCount() {
-    return formatChangeCount;
-  }
-
   /** Returns the current output buffer allocation size in bytes. */
+  @VisibleForTesting
   public int getOutputBufferSize() {
     return outputBufferSize;
   }

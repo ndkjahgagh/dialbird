@@ -7,6 +7,7 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.MpvTrackList
+import com.dialbird.app.player.SharedMpvStreamSecurity
 import com.dialbird.app.player.TrackType
 import com.dialbird.app.player.api.ExternalSubtitleConfig
 import kotlinx.coroutines.sync.Mutex
@@ -86,7 +87,7 @@ internal object MpvTrackController {
         if (requestUrl.isNullOrBlank()) return null
         val directOrigin = OriginBoundPlaybackProxy.OriginKey.fromUrl(requestUrl)
         if (directOrigin != null) return directOrigin
-        if (!MpvSlotSecurity.isPlexSmbUri(requestUrl)) return null
+        if (!SharedMpvStreamSecurity.isPlexSmbUri(requestUrl)) return null
 
         val candidateUrls = buildList {
             MpvSlotSecurity.extractSmbFallbackHeader(requestHeaders)?.let(::add)

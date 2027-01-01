@@ -256,8 +256,6 @@ data class GameBoxScore(
 )
 
 object ChannelDirectoryPolicy {
-    private val TOKEN_SPLIT_RE = Regex("""[\s_./:-]+""")
-
     // fpsTier ranks alternate feeds. UHD, FHD and RAW can all raise it without a stated rate.
     private const val RATE = """23\.976|24|25|29\.97|30|48|50|59\.94|60|90|100|120"""
     private val declaredRate = Regex(
@@ -283,37 +281,6 @@ object ChannelDirectoryPolicy {
         heightPx >= 720 -> "HD"
         heightPx > 0 -> "${heightPx}p${if (fpsTier >= 2) "60" else ""}"
         else -> "HD"
-    }
-
-    fun filterChannels(
-        channels: List<ChannelEntity>,
-        query: String,
-        favoriteIds: Set<String> = emptySet(),
-        favoritesOnly: Boolean = false,
-    ): List<ChannelEntity> {
-        val trimmed = query.trim()
-        val rawTokens = trimmed.split(TOKEN_SPLIT_RE).filter { it.isNotEmpty() }
-        if (!favoritesOnly && rawTokens.isEmpty()) return channels
-        val normTokens = rawTokens.map {
-            com.dialbird.app.data.mapping.SmartChannelMapper.normalizeProviderText(it).uppercase()
-        }
-        return channels.filter { ch ->
-            if (favoritesOnly && ch.channelId !in favoriteIds) return@filter false
-            if (rawTokens.isEmpty()) return@filter true
-            if (ch.channelNumber?.toString() == trimmed) return@filter true
-            rawTokens.indices.all { idx ->
-                val tok = rawTokens[idx]
-                val normTok = normTokens.getOrElse(idx) { "" }
-                ch.title.contains(tok, ignoreCase = true) ||
-                    ch.tvgName.contains(tok, ignoreCase = true) ||
-                    ch.bucket.contains(tok, ignoreCase = true) ||
-                    ch.rawGroup.contains(tok, ignoreCase = true) ||
-                    ch.callSign.contains(tok, ignoreCase = true) ||
-                    ch.network.contains(tok, ignoreCase = true) ||
-                    ch.channelNumber?.toString()?.contains(tok, ignoreCase = true) == true ||
-                    (normTok.isNotEmpty() && ch.normBlob.ifEmpty { ch.paddedBlob }.contains(normTok, ignoreCase = true))
-            }
-        }
     }
 
     fun resolveFavoriteChannels(

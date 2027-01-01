@@ -33,7 +33,6 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Response
@@ -62,11 +61,6 @@ class Wave4CJellyfinHardeningTest {
         val dir = Files.createTempDirectory("dialbird-wave4c-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(dir, "test.db"))
         return db to dir
-    }
-
-    private fun fakePublicDns(): Dns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> =
-            listOf(InetAddress.getByName("203.0.113.42"))
     }
 
     @Test

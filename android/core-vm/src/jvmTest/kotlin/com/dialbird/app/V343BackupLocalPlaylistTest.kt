@@ -5,22 +5,12 @@ import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ParentalControls
-import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.IptvHttpClient
-import com.dialbird.app.player.BroadcastLoudnessMode
-import com.dialbird.app.player.StreamDiagnosticsSnapshot
-import com.dialbird.app.player.TrackType
-import com.dialbird.app.player.VideoDecoderMode
-import com.dialbird.app.player.api.PlaybackEngine
-import com.dialbird.app.player.api.PlaybackEngineListener
-import com.dialbird.app.player.api.PlayerSlotHandle
-import com.dialbird.app.player.api.PlayerSlotState
-import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.vm.core.JvmStorePlatformHost
@@ -34,8 +24,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -82,29 +70,6 @@ class V343BackupLocalPlaylistTest {
         mainExecutor.shutdownNow()
         runCatching { ioDispatcher.close() }
         ioExecutor.shutdownNow()
-    }
-
-    private class IdleEngine : PlaybackEngine {
-        override val slots: StateFlow<Map<Int, PlayerSlotState>> = MutableStateFlow(emptyMap())
-        override fun addListener(listener: PlaybackEngineListener) = Unit
-        override fun removeListener(listener: PlaybackEngineListener) = Unit
-        override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
-            override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) = Unit
-            override fun play() = Unit
-            override fun pause() = Unit
-            override fun seekTo(positionMs: Long) = Unit
-            override fun stop() = Unit
-            override fun setVolume(volume: Float) = Unit
-            override fun setPlaybackSpeed(speed: Float) = Unit
-            override fun setAudioDelayMs(delayMs: Long) = Unit
-            override fun setLoudnessMode(mode: BroadcastLoudnessMode) = Unit
-            override fun selectTrack(type: TrackType, trackId: String?) = Unit
-            override fun setVideoDecoderOverride(mode: VideoDecoderMode?) = Unit
-            override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
-        }
-        override fun releaseSlot(slotId: Int) = Unit
-        override fun supportsSoftwareVideoDecoder(): Boolean = false
-        override fun recommendedMaxMultiViewSlots(): Int = 2
     }
 
     /**
@@ -171,7 +136,7 @@ class V343BackupLocalPlaylistTest {
                 parental = ParentalControls(prefs),
                 secretStore = InMemorySecretStore(),
                 dbProvider = { db },
-                playbackEngine = IdleEngine(),
+                playbackEngine = NoOpPlaybackEngine(maxMultiViewSlots = 2),
                 storePlatform = host,
                 espnFetcher = EspnFetcher { _, _, _, _, _ ->
                     EspnFetchSnapshot(

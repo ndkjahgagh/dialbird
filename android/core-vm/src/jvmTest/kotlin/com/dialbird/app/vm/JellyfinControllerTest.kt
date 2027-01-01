@@ -28,17 +28,15 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.core.JellyfinPlatform
 import com.dialbird.app.vm.core.JellyfinSecretStore
 import com.dialbird.app.vm.core.PlaybackHost
-import com.dialbird.app.vm.core.Strings
-import com.dialbird.app.vm.core.VmPluralKey
+import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.VmStringKey
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -84,12 +82,6 @@ class JellyfinControllerTest {
         trackedOkHttpClients.forEach { it.shutdownForTest() }
         trackedOkHttpClients.clear()
         Dispatchers.resetMain()
-    }
-
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
     }
 
     private data class OpenCall(
@@ -159,14 +151,9 @@ class JellyfinControllerTest {
         override fun clearJellyfinConfig() { cleared++; cfg = JellyfinConfig() }
     }
 
-    private object FakeStrings : Strings {
-        override fun str(key: VmStringKey, vararg args: Any) = if (args.isEmpty()) "${key.name}" else "${key.name}:${args.joinToString(",")}"
-        override fun quantity(key: VmPluralKey, count: Int, vararg args: Any) = "${key.name}#$count"
-    }
-
     private class Env(
         val c: JellyfinController,
-        val ui: FakeUi,
+        val ui: TestUiStateAccess,
         val host: FakeHost,
         val playback: FakePlayback,
         val platform: FakePlatform,
@@ -182,7 +169,7 @@ class JellyfinControllerTest {
         serverDiscovery: suspend () -> List<JellyfinDiscoveredServer> = { emptyList() },
     ): Env {
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
-        val ui = FakeUi(initial); val host = FakeHost(); val playback = FakePlayback(); val platform = FakePlatform()
+        val ui = TestUiStateAccess(initial); val host = FakeHost(); val playback = FakePlayback(); val platform = FakePlatform()
         val toasts = ToastController(parent, mainImmediate = dispatcher)
         var created = 0
         val c = JellyfinController(
@@ -194,7 +181,7 @@ class JellyfinControllerTest {
             secretStore = secrets,
             configMutex = Mutex(),
             toasts = toasts,
-            strings = FakeStrings,
+            strings = KeyTokenStrings,
             // A client with a plain OkHttp base; none of these tests reach the network.
             clientFactory = { created++; JellyfinClient(trackOkClient(OkHttpClient())) },
             ioDispatcher = dispatcher,
@@ -687,7 +674,7 @@ class JellyfinControllerTest {
     ): Env {
         // Use backgroundScope so active heartbeats never hang runTest teardown if an assertion fails.
         val parent = CoroutineScope(backgroundScope.coroutineContext + SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
-        val ui = FakeUi(initial)
+        val ui = TestUiStateAccess(initial)
         val host = FakeHost()
         val playback = FakePlayback()
         val platform = FakePlatform()
@@ -713,7 +700,7 @@ class JellyfinControllerTest {
             secretStore = secrets,
             configMutex = Mutex(),
             toasts = toasts,
-            strings = FakeStrings,
+            strings = KeyTokenStrings,
             clientFactory = { created++; JellyfinClient(IptvHttpClient(okClient)) },
             ioDispatcher = ioDispatcher,
             mainImmediate = dispatcher,

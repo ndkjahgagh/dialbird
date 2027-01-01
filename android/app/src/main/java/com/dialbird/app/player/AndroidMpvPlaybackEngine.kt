@@ -2,7 +2,6 @@ package com.dialbird.app.player
 
 import android.content.Context
 import android.media.AudioManager
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -10,16 +9,12 @@ import android.view.SurfaceView
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import com.dialbird.app.data.config.DoviProfile7Mode
-import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
-import com.dialbird.app.data.net.LanHostAddressPolicy
-import com.dialbird.app.player.api.ExternalSubtitleConfig
 import com.dialbird.app.player.api.LibMpvLiveEdgeMath
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
-import com.dialbird.app.player.SeekableRangeMs
 import com.dialbird.app.player.api.SlotLeaseState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
@@ -36,7 +31,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import java.lang.ref.WeakReference
 import java.util.IdentityHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -281,193 +275,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         val estimatedFrameNumber: Long? = null,
         val videoPtsMs: Long? = null,
     )
-
-    internal data class PendingSeek(
-        val openGen: Long,
-        val seekSeq: Long,
-        val targetMs: Long,
-        val requestedAtMs: Long,
-        val restartObserved: Boolean = false,
-    )
-
-    internal data class SeekCompleted(
-        val openGen: Long,
-        val confirmedPositionMs: Long,
-    )
-
-    /**
-     * Pure confirmed-vs-pending seek and seekable-range state machine (P06, T04).
-     * Never mutates [confirmedPositionMs] optimistically on `seekTo`; only updates it on real
-     * decoder progress or post-seek confirmation for matching `(openGen, seekSeq)`.
-     */
-    internal class SeekRangeStateMachine(
-        private val pendingTimeoutMs: Long = PENDING_SEEK_TIMEOUT_MS,
-        private val rangePollIntervalMs: Long = SEEKABLE_RANGE_POLL_INTERVAL_MS,
-    ) {
-        var openGen: Long = 0L
-            private set
-        var confirmedPositionMs: Long = 0L
-            private set
-        var confirmedTimePosSec: Double = Double.NaN
-            private set
-        var pendingSeek: PendingSeek? = null
-            private set
-        private var nextSeekSeq: Long = 0L
-        var dispatchedSeekSeq: Long = 0L
-            private set
-        var seekableRangeMs: SeekableRangeMs? = null
-            private set
-        private var lastRangePollMs: Long = 0L
-
-        fun resetForOpen(newOpenGen: Long) {
-            openGen = newOpenGen
-            confirmedPositionMs = 0L
-            confirmedTimePosSec = Double.NaN
-            pendingSeek = null
-            dispatchedSeekSeq = 0L
-            seekableRangeMs = null
-            lastRangePollMs = 0L
-        }
-
-        fun clearPendingAndRange() {
-            pendingSeek = null
-            dispatchedSeekSeq = 0L
-            seekableRangeMs = null
-        }
-
-        fun beginSeek(
-            currentOpenGen: Long,
-            targetMs: Long,
-            status: SlotPlaybackStatus,
-            hasMediaItem: Boolean,
-            nowMs: Long,
-        ): PendingSeek? {
-            if (!hasMediaItem ||
-                status == SlotPlaybackStatus.ENDED ||
-                status == SlotPlaybackStatus.ERROR ||
-                status == SlotPlaybackStatus.IDLE
-            ) {
-                return null
-            }
-            openGen = currentOpenGen
-            val safeTarget = targetMs.coerceAtLeast(0L)
-            val seq = ++nextSeekSeq
-            val next = PendingSeek(
-                openGen = currentOpenGen,
-                seekSeq = seq,
-                targetMs = safeTarget,
-                requestedAtMs = nowMs,
-                restartObserved = false,
-            )
-            pendingSeek = next
-            return next
-        }
-
-        fun markSeekDispatched(currentOpenGen: Long, seekSeq: Long) {
-            val pending = pendingSeek ?: return
-            if (pending.openGen == currentOpenGen && pending.seekSeq == seekSeq) {
-                dispatchedSeekSeq = seekSeq
-            }
-        }
-
-        fun onTimePosSample(currentOpenGen: Long, timePosSec: Double, nowMs: Long): SeekCompleted? {
-            if (!timePosSec.isFinite() || timePosSec < 0.0) return null
-            val posMs = (timePosSec * 1000.0).toLong().coerceAtLeast(0L)
-            val pending = pendingSeek
-            if (pending == null) {
-                openGen = currentOpenGen
-                confirmedTimePosSec = timePosSec
-                confirmedPositionMs = posMs
-                return null
-            }
-            if (pending.openGen != currentOpenGen) {
-                openGen = currentOpenGen
-                pendingSeek = null
-                dispatchedSeekSeq = 0L
-                confirmedTimePosSec = timePosSec
-                confirmedPositionMs = posMs
-                return null
-            }
-            if (pending.restartObserved) {
-                pendingSeek = null
-                dispatchedSeekSeq = 0L
-                confirmedTimePosSec = timePosSec
-                confirmedPositionMs = posMs
-                return SeekCompleted(openGen = currentOpenGen, confirmedPositionMs = posMs)
-            }
-            if (nowMs - pending.requestedAtMs >= pendingTimeoutMs) {
-                pendingSeek = null
-                dispatchedSeekSeq = 0L
-                confirmedTimePosSec = timePosSec
-                confirmedPositionMs = posMs
-                return null
-            }
-            // Ignore stale pre-seek time-pos samples until MPV_EVENT_PLAYBACK_RESTART confirms the seek.
-            return null
-        }
-
-        fun onPlaybackRestart(
-            currentOpenGen: Long,
-            liveTimePosSec: Double?,
-            observedSeekSeq: Long = dispatchedSeekSeq,
-        ): SeekCompleted? {
-            val pending = pendingSeek ?: return null
-            if (pending.openGen != currentOpenGen) {
-                pendingSeek = null
-                dispatchedSeekSeq = 0L
-                return null
-            }
-            if (observedSeekSeq != pending.seekSeq || dispatchedSeekSeq != pending.seekSeq) {
-                // Restart belongs to an earlier seek superseded by a newer queued seek.
-                return null
-            }
-            if (liveTimePosSec != null && liveTimePosSec.isFinite() && liveTimePosSec >= 0.0) {
-                val posMs = (liveTimePosSec * 1000.0).toLong().coerceAtLeast(0L)
-                confirmedTimePosSec = liveTimePosSec
-                confirmedPositionMs = posMs
-                pendingSeek = null
-                dispatchedSeekSeq = 0L
-                return SeekCompleted(openGen = currentOpenGen, confirmedPositionMs = posMs)
-            }
-            pendingSeek = pending.copy(restartObserved = true)
-            return null
-        }
-
-        fun pendingSeekPositionMs(currentOpenGen: Long, nowMs: Long): Long? {
-            val pending = pendingSeek ?: return null
-            if (pending.openGen != currentOpenGen || nowMs - pending.requestedAtMs >= pendingTimeoutMs) {
-                pendingSeek = null
-                dispatchedSeekSeq = 0L
-                return null
-            }
-            return pending.targetMs
-        }
-
-        fun currentPositionMs(currentOpenGen: Long, nowMs: Long): Long =
-            pendingSeekPositionMs(currentOpenGen, nowMs) ?: confirmedPositionMs
-
-        fun updateSeekableRangeFromJson(cacheStateJson: String?, currentTimeSec: Double?) {
-            val parsed = LibMpvLiveEdgeMath.parseSeekableRangeSec(cacheStateJson, currentTimeSec)
-            seekableRangeMs = parsed?.let { (startSec, endSec) ->
-                val startMs = (startSec * 1000.0).toLong().coerceAtLeast(0L)
-                val endMs = (endSec * 1000.0).toLong().coerceAtLeast(0L)
-                SeekableRangeMs(startMs, endMs).takeIf { it.isValid }
-            }
-        }
-
-        fun shouldPollSeekableRange(nowMs: Long, force: Boolean = false): Boolean {
-            if (!force && lastRangePollMs > 0L && nowMs - lastRangePollMs < rangePollIntervalMs) {
-                return false
-            }
-            lastRangePollMs = nowMs
-            return true
-        }
-
-        companion object {
-            const val PENDING_SEEK_TIMEOUT_MS: Long = 10_000L
-            const val SEEKABLE_RANGE_POLL_INTERVAL_MS: Long = 1_000L
-        }
-    }
 
     internal class AndroidMpvSeekAndRangeTracker(
         private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
@@ -744,7 +551,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 holder.interruptOutputObservation()
                 val targetVo = holder.activeVo
                 holder.nativeExecutor.submit {
-                    resolveForegroundRestoreVo(enabled, holder.nativeSurfaceAttached, targetVo)?.let { vo ->
+                    MpvSurfaceCoordinator.resolveForegroundRestoreVo(enabled, holder.nativeSurfaceAttached, targetVo)?.let { vo ->
                         holder.mpv.setPropertyString("vo", vo)
                     }
                     holder.mpv.setPropertyString("vid", if (enabled) "no" else "auto")
@@ -843,7 +650,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             val expectedPrepGen = holder.prepGen
             holder.audioRoutingUpdateJob = launchAudioRoutingReprobe(
                 scope = scope,
-                probe = { probeDirectAudioCapabilities(appContext, normalized) },
+                probe = { MpvOptionsBuilder.probeDirectAudioCapabilities(appContext, normalized) },
                 canApply = {
                     synchronized(stateLock) {
                         canApplyAudioRoutingReprobe(
@@ -1477,39 +1284,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             return false to null
         }
 
-        internal fun resolveForegroundRestoreVo(
-            backgroundAudioOnly: Boolean,
-            nativeSurfaceAttached: Boolean,
-            activeVo: String,
-        ): String? = MpvSurfaceCoordinator.resolveForegroundRestoreVo(
-            backgroundAudioOnly = backgroundAudioOnly,
-            nativeSurfaceAttached = nativeSurfaceAttached,
-            activeVo = activeVo,
-        )
-
-        internal fun resolveSubtitleValidationRequest(
-            resolved: ResolvedPlaybackRequest,
-            playbackRequestForLoad: ResolvedPlaybackRequest,
-        ): ResolvedPlaybackRequest = MpvOptionsBuilder.resolveSubtitleValidationRequest(
-            resolved = resolved,
-            playbackRequestForLoad = playbackRequestForLoad,
-        )
-
-        internal fun validateExternalSubtitles(
-            subtitles: List<ExternalSubtitleConfig>,
-            mainRequest: ResolvedPlaybackRequest,
-            mainIsVerifiedLocal: Boolean,
-            isVerifiedLocalFile: (String) -> Boolean = { false },
-            subtitleHttpClient: OkHttpClient = MpvStreamSecurity.defaultRedirectProbeClient,
-        ): List<ExternalSubtitleConfig> =
-            MpvOptionsBuilder.validateExternalSubtitles(
-                subtitles = subtitles,
-                mainRequest = mainRequest,
-                mainIsVerifiedLocal = mainIsVerifiedLocal,
-                isVerifiedLocalFile = isVerifiedLocalFile,
-                subtitleHttpClient = subtitleHttpClient,
-            )
-
         private val activeInstancesLock = Any()
         private val activeInstances = ArrayList<WeakReference<AndroidMpvPlaybackEngine>>()
 
@@ -1551,100 +1325,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 engine.runOnMain { engine.cachePressure.restore() }
             }
         }
-
-        fun sanitizeMpvOptionValue(raw: String): String =
-            MpvOptionsBuilder.sanitizeMpvOptionValue(raw)
-
-        fun probeDirectAudioCapabilities(
-            context: Context,
-            config: PlayerEngineConfig,
-        ): DirectAudioProbeResult = MpvOptionsBuilder.probeDirectAudioCapabilities(context, config)
-
-        internal fun selectInitialAudioPassthroughStage(
-            config: PlayerEngineConfig,
-            bluetoothAudioActive: Boolean,
-            supportsIec192k8ch: Boolean,
-            supportsRawDirectBitstream: Boolean,
-            loudnessMode: BroadcastLoudnessMode = config.broadcastLoudnessMode,
-        ): AudioPassthroughStage = MpvOptionsBuilder.selectInitialAudioPassthroughStage(
-            config = config,
-            bluetoothAudioActive = bluetoothAudioActive,
-            supportsIec192k8ch = supportsIec192k8ch,
-            supportsRawDirectBitstream = supportsRawDirectBitstream,
-            loudnessMode = loudnessMode,
-        )
-
-        @JvmOverloads
-        fun buildAudioSpdifString(
-            codecs: Set<PlexAudioPassthroughCodec>,
-            forceTrueHd: Boolean = false,
-            bluetoothAudioActive: Boolean = false,
-        ): String = MpvOptionsBuilder.buildAudioSpdifString(codecs, forceTrueHd, bluetoothAudioActive)
-
-        internal fun buildMpvAudioFilterChain(
-            loudnessMode: BroadcastLoudnessMode,
-            audioGainPercent: Int,
-        ): String = MpvOptionsBuilder.buildMpvAudioFilterChain(loudnessMode, audioGainPercent)
-
-        internal fun buildVideoFilterString(deinterlaceActive: Boolean): String =
-            MpvOptionsBuilder.buildVideoFilterString(deinterlaceActive)
-
-        internal fun isMediaTekSoc(
-            hardware: String = Build.HARDWARE.orEmpty(),
-            board: String = Build.BOARD.orEmpty(),
-            socManufacturer: String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                Build.SOC_MANUFACTURER.orEmpty()
-            } else {
-                ""
-            },
-        ): Boolean = MpvOptionsBuilder.isMediaTekSoc(hardware, board, socManufacturer)
-
-        internal fun buildHwdecCodecs(
-            supportsVvcHardware: Boolean = false,
-            supportsVc1Hardware: Boolean = false,
-            hasBrokenMediaTekVc1: Boolean = false,
-            isMediaTekDevice: Boolean = false,
-        ): String = MpvOptionsBuilder.buildHwdecCodecs(
-            supportsVvcHardware = supportsVvcHardware,
-            supportsVc1Hardware = supportsVc1Hardware,
-            hasBrokenMediaTekVc1 = hasBrokenMediaTekVc1,
-            isMediaTekDevice = isMediaTekDevice,
-        )
-
-        internal fun classifyMpvHdrInfo(
-            colormatrix: String,
-            primaries: String,
-            gamma: String,
-            videoCodec: String = "",
-            videoFormat: String = "",
-            dynamicHdr10Plus: String = "",
-            maxCllHint: String = "",
-        ): MpvHdrInfo = MpvOptionsBuilder.classifyMpvHdrInfo(
-            colormatrix = colormatrix,
-            primaries = primaries,
-            gamma = gamma,
-            videoCodec = videoCodec,
-            videoFormat = videoFormat,
-            dynamicHdr10Plus = dynamicHdr10Plus,
-            maxCllHint = maxCllHint,
-        )
-
-        internal fun classifyMpvAudioObjectAndImax(
-            audioCodec: String,
-            audioCodecDesc: String = "",
-            trackTitle: String = "",
-            mediaTitle: String = "",
-            aspectRatio: Float = 0f,
-        ): Pair<String, Boolean> = MpvOptionsBuilder.classifyMpvAudioObjectAndImax(
-            audioCodec = audioCodec,
-            audioCodecDesc = audioCodecDesc,
-            trackTitle = trackTitle,
-            mediaTitle = mediaTitle,
-            aspectRatio = aspectRatio,
-        )
-
-        fun rewritePlexDirectForMpv(url: String): Pair<String, String?> =
-            LanHostAddressPolicy.rewritePlexDirectForMpv(url)
 
         internal data class LiveMpvConfigDelta(
             val videoDecoderChanged: Boolean,
@@ -1709,33 +1389,5 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     prevDspPcm != nextDspPcm,
             )
         }
-
-        fun buildRuntimeMpvOptions(
-            request: ResolvedPlaybackRequest,
-            config: SlotPlaybackConfig,
-            audioAttemptStage: AudioPassthroughStage = AudioPassthroughStage.IEC_CARRIER_8CH_192K,
-            caBundlePath: String? = null,
-            bluetoothAudioActive: Boolean = false,
-            memoryTier: DeviceMemoryTier = DeviceMemoryTier.STANDARD,
-            useGpuNext: Boolean = false,
-            hwdecCodecs: String = buildHwdecCodecs(isMediaTekDevice = isMediaTekSoc()),
-            deinterlaceActive: Boolean = false,
-            pictureControls: PictureAdjustments = PictureAdjustments.DEFAULT,
-            loudnessMode: BroadcastLoudnessMode = config.loudnessMode,
-            enableOpenSlesFallback: Boolean = true,
-        ): LinkedHashMap<String, String> = MpvOptionsBuilder.buildRuntimeMpvOptions(
-            request = request,
-            config = config,
-            audioAttemptStage = audioAttemptStage,
-            caBundlePath = caBundlePath,
-            bluetoothAudioActive = bluetoothAudioActive,
-            memoryTier = memoryTier,
-            useGpuNext = useGpuNext,
-            hwdecCodecs = hwdecCodecs,
-            deinterlaceActive = deinterlaceActive,
-            pictureControls = pictureControls,
-            loudnessMode = loudnessMode,
-            enableOpenSlesFallback = enableOpenSlesFallback,
-        )
     }
 }

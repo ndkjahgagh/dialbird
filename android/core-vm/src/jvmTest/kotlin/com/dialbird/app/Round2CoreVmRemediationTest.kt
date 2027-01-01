@@ -88,10 +88,8 @@ import com.dialbird.app.vm.core.LocalMediaPlatform
 import com.dialbird.app.vm.core.ReminderAlarms
 import com.dialbird.app.vm.core.ReminderStore
 import com.dialbird.app.vm.core.SmbDvrSecretStore
-import com.dialbird.app.vm.core.Strings
-import com.dialbird.app.vm.core.UiStateAccess
-import com.dialbird.app.vm.core.VmPluralKey
-import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.core.KeyTokenStrings
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vm.dvr.AutoDvrDelegate
 import com.dialbird.app.vm.dvr.DispatcharrDvrDelegate
@@ -327,12 +325,6 @@ class Round2CoreVmRemediationTest {
 
     // ==================== 2. D01 (Converted from RecheckBooking.kt) ====================
 
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
-
     private class StubDvrHost : DvrHost {
         override fun openSettings() = Unit
         override fun refreshActiveConfiguredSecrets() = Unit
@@ -394,11 +386,6 @@ class Round2CoreVmRemediationTest {
         override fun clearSmbDvrConfig() {
             cfg = SmbDvrConfig()
         }
-    }
-
-    private object StubStrings : Strings {
-        override fun str(key: VmStringKey, vararg args: Any) = key.name
-        override fun quantity(key: VmPluralKey, count: Int, vararg args: Any) = "${key.name}#$count"
     }
 
     @Test
@@ -479,7 +466,7 @@ class Round2CoreVmRemediationTest {
                     ),
                 )
             }
-            val ui = FakeUi(MainUiState(sources = listOf(src), allEnabledChannels = listOf(ch), visibleChannels = listOf(ch)))
+            val ui = TestUiStateAccess(MainUiState(sources = listOf(src), allEnabledChannels = listOf(ch), visibleChannels = listOf(ch)))
             fun buildDelegate() = DispatcharrDvrDelegate(
                 DvrSharedContext(
                     scope = parent,
@@ -490,7 +477,7 @@ class Round2CoreVmRemediationTest {
                     dbProvider = { db },
                     configMutex = Mutex(),
                     toasts = ToastController(parent, mainImmediate = mainDisp),
-                    strings = StubStrings,
+                    strings = KeyTokenStrings,
                     ioDispatcher = Dispatchers.IO,
                     mainImmediate = mainDisp,
                     nowMs = { nowMs },
@@ -1448,7 +1435,7 @@ class Round2CoreVmRemediationTest {
                 title = "Channel 1",
                 bucket = "Sports",
             )
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     enabledModules = EnabledAppModules(iptvLive = true),
                     allEnabledChannels = listOf(channel),
@@ -1475,7 +1462,7 @@ class Round2CoreVmRemediationTest {
                 store = fakeStore,
                 alarms = fakeAlarms,
                 toasts = ToastController(parent, mainImmediate = mainDisp),
-                strings = StubStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,
                 nowMs = { t1 * 1000L },
@@ -1605,7 +1592,7 @@ class Round2CoreVmRemediationTest {
             )
 
             val platform = RecordingStubDvrPlatform().apply { handleRetimeInPlatform = true }
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     sources = listOf(src),
                     allEnabledChannels = listOf(ch),
@@ -1622,7 +1609,7 @@ class Round2CoreVmRemediationTest {
                     dbProvider = { db },
                     configMutex = Mutex(),
                     toasts = ToastController(parent, mainImmediate = mainDisp),
-                    strings = StubStrings,
+                    strings = KeyTokenStrings,
                     ioDispatcher = Dispatchers.IO,
                     mainImmediate = mainDisp,
                     nowMs = { nowMs },
@@ -1884,14 +1871,14 @@ class Round2CoreVmRemediationTest {
             val delegate = DispatcharrDvrDelegate(
                 DvrSharedContext(
                     scope = parent,
-                    ui = FakeUi(),
+                    ui = TestUiStateAccess(),
                     host = StubDvrHost(),
                     platform = RecordingStubDvrPlatform(),
                     secretStore = StubSmbSecrets(),
                     dbProvider = { db },
                     configMutex = Mutex(),
                     toasts = ToastController(parent, mainImmediate = mainDisp),
-                    strings = StubStrings,
+                    strings = KeyTokenStrings,
                     ioDispatcher = Dispatchers.IO,
                     mainImmediate = mainDisp,
                     nowMs = { nowMs },
@@ -2066,7 +2053,7 @@ class Round2CoreVmRemediationTest {
                 }
             }
             var fallbackRescheduled = 0
-            val ui = FakeUi(MainUiState(sources = listOf(src), allEnabledChannels = listOf(ch), visibleChannels = listOf(ch)))
+            val ui = TestUiStateAccess(MainUiState(sources = listOf(src), allEnabledChannels = listOf(ch), visibleChannels = listOf(ch)))
             val delegate = AutoDvrDelegate(
                 ctx = DvrSharedContext(
                     scope = parent,
@@ -2077,7 +2064,7 @@ class Round2CoreVmRemediationTest {
                     dbProvider = { db },
                     configMutex = Mutex(),
                     toasts = ToastController(parent, mainImmediate = mainDisp),
-                    strings = StubStrings,
+                    strings = KeyTokenStrings,
                     ioDispatcher = Dispatchers.IO,
                     mainImmediate = mainDisp,
                     nowMs = { nowMs },
@@ -2124,7 +2111,7 @@ class Round2CoreVmRemediationTest {
                     dbProvider = { db },
                     configMutex = Mutex(),
                     toasts = ToastController(parent, mainImmediate = mainDisp),
-                    strings = StubStrings,
+                    strings = KeyTokenStrings,
                     ioDispatcher = Dispatchers.IO,
                     mainImmediate = mainDisp,
                     nowMs = { nowMs },
@@ -2258,7 +2245,7 @@ class Round2CoreVmRemediationTest {
                 triggerEpochSec = t1,
                 fired = false,
             )
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     enabledModules = EnabledAppModules(iptvLive = true),
                     reminders = listOf(staleRem.copy(triggerEpochSec = t2)),
@@ -2306,7 +2293,7 @@ class Round2CoreVmRemediationTest {
                 store = deletedStore,
                 alarms = fakeAlarms,
                 toasts = ToastController(parent, mainImmediate = mainDisp),
-                strings = StubStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,
                 nowMs = { t1 * 1000L },

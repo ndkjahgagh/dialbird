@@ -25,10 +25,7 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
-import com.dialbird.app.data.db.VodDownloadDao
 import com.dialbird.app.data.db.VodDownloadEntity
-import com.dialbird.app.data.db.VodMetadataCacheDao
-import com.dialbird.app.data.db.VodMetadataCacheEntity
 import com.dialbird.app.data.ingest.DohProvider
 import com.dialbird.app.data.ingest.HttpBufferedResponse
 import com.dialbird.app.data.ingest.HttpRawResponse
@@ -67,22 +64,6 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-
-private class TestVodDownloadDao : VodDownloadDao by SharedFakeVodDownloadDao()
-
-private class TestVodMetadataCacheDao : VodMetadataCacheDao {
-    private val map = LinkedHashMap<String, VodMetadataCacheEntity>()
-
-    override suspend fun getByKey(cacheKey: String): VodMetadataCacheEntity? = map[cacheKey]
-
-    override suspend fun upsert(entity: VodMetadataCacheEntity) {
-        map[entity.cacheKey] = entity
-    }
-
-    override suspend fun pruneOlderThan(cutoffSec: Long) {
-        map.entries.removeAll { it.value.fetchedAtEpochSec < cutoffSec }
-    }
-}
 
 class Wave7ACoreDataUxAndPvrTest {
 
@@ -297,7 +278,7 @@ class Wave7ACoreDataUxAndPvrTest {
         assertEquals("1917", VodMetadataEnricher.cleanSearchTitle("1917"))
 
         // Enricher year-fallback + localization test
-        val cacheDao = TestVodMetadataCacheDao()
+        val cacheDao = SharedFakeVodMetadataCacheDao()
         val secretStore = InMemorySecretStore()
         secretStore.setTmdbConfig(TmdbConfig(enabled = true, apiReadAccessToken = "token-123"))
         val requestedUrls = ArrayList<String>()
@@ -467,7 +448,7 @@ class Wave7ACoreDataUxAndPvrTest {
         val fs = FakeFileSystem()
         val dir = "/vod_dl".toPath()
         fs.createDirectories(dir)
-        val dao = TestVodDownloadDao()
+        val dao = SharedFakeVodDownloadDao()
         val activeCount = atomic(0)
         val peakActive = atomic(0)
         val attemptCounts = HashMap<String, Int>()

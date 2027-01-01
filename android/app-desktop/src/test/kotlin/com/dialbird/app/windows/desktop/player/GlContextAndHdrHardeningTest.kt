@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.desktop.player
 
+import com.dialbird.app.player.MpvSceneMaxLatch
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.windows.desktop.Win32DisplayNative
 import com.sun.jna.Function
@@ -676,7 +677,7 @@ class GlContextAndHdrHardeningTest {
     fun sceneMaxLatchAndFpsDeadbandSuppressPerFramePropertyStorms() {
         assertFalse(
             "estimated-vf-fps must be handled directly with deadband rather than triggering full syncVideoDimensions",
-            "estimated-vf-fps" in LibMpvPlaybackEngine.VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES,
+            "estimated-vf-fps" in MpvHdrMetadataExtractor.VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES,
         )
         assertTrue(LibMpvPlaybackEngine.shouldAcceptFpsUpdate(0f, 23.976f))
         assertFalse(LibMpvPlaybackEngine.shouldAcceptFpsUpdate(23.976f, 23.980f))
@@ -684,7 +685,7 @@ class GlContextAndHdrHardeningTest {
         assertTrue(LibMpvPlaybackEngine.shouldAcceptFpsUpdate(23.976f, 59.94f))
         assertFalse(LibMpvPlaybackEngine.shouldAcceptFpsUpdate(23.976f, Float.NaN))
 
-        val latch = MpvHdrMetadataExtractor.SceneMaxLatch()
+        val latch = MpvSceneMaxLatch()
         assertFalse(latch.hasPositiveSceneMax)
         // First positive value flips false -> true once.
         assertTrue(latch.onComponentUpdate("video-params/scene-max-r", 512.0, gen = 1L))

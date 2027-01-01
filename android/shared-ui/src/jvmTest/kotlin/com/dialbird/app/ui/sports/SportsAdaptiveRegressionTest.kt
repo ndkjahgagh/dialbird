@@ -3,7 +3,6 @@ package com.dialbird.app.ui.sports
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -24,20 +23,17 @@ import androidx.compose.ui.unit.dp
 import com.dialbird.app.MainUiState
 import com.dialbird.app.SportsSubTab
 import com.dialbird.app.data.db.PlaybackProgressEntity
-import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.MyTeamCard
 import com.dialbird.app.sports.TeamCompetitor
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.CinemaTokens
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
 import com.dialbird.app.ui.withTestDialbirdStore
 import java.util.Locale
 import java.util.TimeZone
 import org.junit.Assert.*
 import org.junit.Test
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class)
 class SportsAdaptiveRegressionTest {
@@ -87,16 +83,12 @@ class SportsAdaptiveRegressionTest {
         var width by mutableStateOf(620)
         var scale by mutableStateOf(1f)
         setContent {
-            ProvideAppResourceLocale(Locale.ENGLISH) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides true,
-                        LocalLayoutDirection provides LayoutDirection.Rtl,
-                        LocalDensity provides Density(1f, scale),
-                    ) {
-                        Box(Modifier.size(width.dp, 550.dp)) { GameScorecard(game.copy(broadcastNetworks = listOf("Regional Athletics Network")), onClick = {}) }
-                    }
-                }
+            DialbirdUiTestHost(
+                isTv = true,
+                withResourceLocale = true,
+                extraLocals = listOf(LocalLayoutDirection provides LayoutDirection.Rtl, LocalDensity provides Density(1f, scale)),
+            ) {
+                Box(Modifier.size(width.dp, 550.dp)) { GameScorecard(game.copy(broadcastNetworks = listOf("Regional Athletics Network")), onClick = {}) }
             }
         }
         val away = onNodeWithText("WAS", useUnmergedTree = true)
@@ -133,20 +125,14 @@ class SportsAdaptiveRegressionTest {
                 var scale by mutableStateOf(1f)
                 var published by mutableStateOf(false)
                 setContent {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides false,
-                            LocalDensity provides Density(1f, scale),
-                            LocalLayoutDirection provides LayoutDirection.Rtl,
-                        ) {
-                            Box(Modifier.size(width.dp, 640.dp)) {
-                                GameReplaysTab(
-                                    catchup = emptyList(),
-                                    state = MainUiState(continueWatching = if (published) listOf(progress) else emptyList()),
-                                    viewModel = store,
-                                    eventsReady = published,
-                                )
-                            }
+                    DialbirdUiTestHost(extraLocals = listOf(LocalDensity provides Density(1f, scale), LocalLayoutDirection provides LayoutDirection.Rtl)) {
+                        Box(Modifier.size(width.dp, 640.dp)) {
+                            GameReplaysTab(
+                                catchup = emptyList(),
+                                state = MainUiState(continueWatching = if (published) listOf(progress) else emptyList()),
+                                viewModel = store,
+                                eventsReady = published,
+                            )
                         }
                     }
                 }
@@ -182,19 +168,15 @@ class SportsAdaptiveRegressionTest {
                 var scale by mutableStateOf(1f)
                 val clock = mutableStateOf(nowSec)
                 setContent {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides (width > 360),
-                            LocalLayoutDirection provides LayoutDirection.Rtl,
-                            LocalDensity provides Density(1f, scale),
-                            LocalMinuteClockEpoch provides nowSec * 1000L,
-                        ) {
-                            Box(Modifier.size(width.dp, 680.dp)) {
-                                MyTeamsTab(
-                                    state.copy(isTvDevice = width > 360), store, utc, width <= 360,
-                                    scheduleClock = clock,
-                                )
-                            }
+                    DialbirdUiTestHost(
+                        isTv = (width > 360),
+                        extraLocals = listOf(LocalLayoutDirection provides LayoutDirection.Rtl, LocalDensity provides Density(1f, scale), LocalMinuteClockEpoch provides nowSec * 1000L),
+                    ) {
+                        Box(Modifier.size(width.dp, 680.dp)) {
+                            MyTeamsTab(
+                                state.copy(isTvDevice = width > 360), store, utc, width <= 360,
+                                scheduleClock = clock,
+                            )
                         }
                     }
                 }
@@ -242,18 +224,15 @@ class SportsAdaptiveRegressionTest {
                 val state = MainUiState(isTvDevice = true, games = listOf(first, second, third))
                 val opened = mutableListOf<String>()
                 setContent {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides true,
-                            LocalLayoutDirection provides LayoutDirection.Rtl,
-                            LocalDensity provides Density(1f, 1.3f),
-                        ) {
-                            Box(Modifier.size(700.dp, 750.dp)) {
-                                GameHubTab(
-                                    emptyList(), state, store, utc, false,
-                                    onOpenBoxScore = { opened.add(it.gameId) },
-                                )
-                            }
+                    DialbirdUiTestHost(
+                        isTv = true,
+                        extraLocals = listOf(LocalLayoutDirection provides LayoutDirection.Rtl, LocalDensity provides Density(1f, 1.3f)),
+                    ) {
+                        Box(Modifier.size(700.dp, 750.dp)) {
+                            GameHubTab(
+                                emptyList(), state, store, utc, false,
+                                onOpenBoxScore = { opened.add(it.gameId) },
+                            )
                         }
                     }
                 }
@@ -285,15 +264,12 @@ class SportsAdaptiveRegressionTest {
                     continueWatching = listOf(progress), hasLoadedScoresOnce = true,
                 )
                 setContent {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides true,
-                            LocalDensity provides Density(1f, 1.5f),
-                            LocalLayoutDirection provides LayoutDirection.Rtl,
-                        ) {
-                            Box(Modifier.size(330.dp, 520.dp).background(Color.Magenta)) {
-                                SportsScreen(state, store, utc)
-                            }
+                    DialbirdUiTestHost(
+                        isTv = true,
+                        extraLocals = listOf(LocalDensity provides Density(1f, 1.5f), LocalLayoutDirection provides LayoutDirection.Rtl),
+                    ) {
+                        Box(Modifier.size(330.dp, 520.dp).background(Color.Magenta)) {
+                            SportsScreen(state, store, utc)
                         }
                     }
                 }

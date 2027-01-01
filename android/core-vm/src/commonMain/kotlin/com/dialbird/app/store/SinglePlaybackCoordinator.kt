@@ -57,7 +57,6 @@ import com.dialbird.app.player.VodTrackScope
 import com.dialbird.app.player.BackgroundAudioPolicy
 import com.dialbird.app.player.ConversionEvidence
 import com.dialbird.app.player.PlaybackConstants
-import com.dialbird.app.player.PlaybackRecoveryAction
 import com.dialbird.app.player.PlaybackRouteSummary
 import com.dialbird.app.player.PlaybackRouteTier
 import com.dialbird.app.player.api.PlaybackEngineListener
@@ -998,32 +997,33 @@ internal class SinglePlaybackCoordinator(
         }
 
         override fun onPlaybackStatusChanged(slotId: Int, status: SlotPlaybackStatus) {
-            store.playbackEngine.slots.value[slotId]?.let { slot ->
-                if (status == SlotPlaybackStatus.READY || status == SlotPlaybackStatus.BUFFERING) {
-                    store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
-                        if (isCurrentSlot(slot)) {
-                            latencyProbe.buffering(
-                                slotId, slot.prepGen.toLong(), status == SlotPlaybackStatus.BUFFERING,
-                                slot.firstFrameRendered && slot.playWhenReady,
-                            )
-                        }
+            val slot = store.playbackEngine.slots.value[slotId]
+            val needLatency = slot != null && (status == SlotPlaybackStatus.READY || status == SlotPlaybackStatus.BUFFERING)
+            val needSlotWork = slot != null && (slot.isMultiView || status == SlotPlaybackStatus.BUFFERING)
+            val needClearUnavailable =
+                slotId != 0 && status == SlotPlaybackStatus.READY && store.uiStateHolder.value.playerEngineUnavailable
+            val needSlot0 = slotId == 0 && !isSlot0CallbackStale()
+            if (!needLatency && !needSlotWork && !needClearUnavailable && !needSlot0) return
+            store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
+                if (slot != null) {
+                    val current = isCurrentSlot(slot)
+                    if (needLatency && current) {
+                        latencyProbe.buffering(
+                            slotId, slot.prepGen, status == SlotPlaybackStatus.BUFFERING,
+                            slot.firstFrameRendered && slot.playWhenReady,
+                        )
                     }
-                }
-                if (slot.isMultiView || status == SlotPlaybackStatus.BUFFERING) {
-                    store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
-                        if (slot.isMultiView && isCurrentSlot(slot)) {
+                    if (needSlotWork) {
+                        if (slot.isMultiView && current) {
                             store.multiView.onTilePlaybackStatusChanged(slotId, status)
                         }
                         if (status == SlotPlaybackStatus.BUFFERING) observeLiveSlot(slot, null)
                     }
                 }
-            }
-            if (slotId != 0 && status == SlotPlaybackStatus.READY && store.uiStateHolder.value.playerEngineUnavailable) {
-                store.jobs.launchTracked(store.parentScope, store.mainImmediate) { store.setPlayerEngineUnavailable(false) }
-            }
-            if (slotId != 0 || isSlot0CallbackStale()) return
-            store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
-                if (isSlot0CallbackStale()) return@launchTracked
+                if (needClearUnavailable) {
+                    store.setPlayerEngineUnavailable(false)
+                }
+                if (!needSlot0 || isSlot0CallbackStale()) return@launchTracked
                 sustainedPlay?.onStatus(status)
                 val buffering = status == SlotPlaybackStatus.BUFFERING
                 store.uiStateHolder.update { cur ->

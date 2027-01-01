@@ -32,6 +32,9 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.ingest.DohProvider
 import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.player.SessionPerformance
+import com.dialbird.app.ui.PerformanceDisplay
+import com.dialbird.app.ui.SessionPerformanceOverlay
 import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.DialbirdAccentText
@@ -85,14 +88,14 @@ internal fun NetworkDiagnosticsSettingsCard(
         SettingToggleRow(
             title = stringResource(Res.string.perf_title),
             subtitle = stringResource(Res.string.perf_explanation),
-            checked = com.dialbird.app.ui.PerformanceDisplay.enabled,
-            onCheckedChange = { com.dialbird.app.ui.PerformanceDisplay.enabled = it },
+            checked = PerformanceDisplay.enabled,
+            onCheckedChange = { PerformanceDisplay.enabled = it },
         )
-        if (com.dialbird.app.ui.PerformanceDisplay.enabled) {
-            com.dialbird.app.ui.SessionPerformanceOverlay(state.allEnabledChannels.size, Modifier.fillMaxWidth())
+        if (PerformanceDisplay.enabled) {
+            SessionPerformanceOverlay(state.allEnabledChannels.size, Modifier.fillMaxWidth())
             DialbirdActionPill(
                 label = stringResource(Res.string.common_clear),
-                onClick = { com.dialbird.app.player.SessionPerformance.local.clear() },
+                onClick = { SessionPerformance.local.clear() },
             )
         }
         SettingToggleRow(

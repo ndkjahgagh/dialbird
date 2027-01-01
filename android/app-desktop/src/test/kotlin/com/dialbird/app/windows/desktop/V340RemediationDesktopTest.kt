@@ -5,6 +5,7 @@ import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
+import com.dialbird.app.player.SharedMpvSlotCommandDispatcher
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.SlotErrorEvent
 import com.dialbird.app.player.api.SlotPlaybackConfig
@@ -14,6 +15,7 @@ import com.dialbird.app.windows.desktop.player.HdrToggleDecision
 import com.dialbird.app.windows.desktop.player.LibMpvNative
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.app.windows.desktop.player.MpvRenderBackendMode
+import com.dialbird.app.windows.desktop.player.MpvSlotSecurity
 import com.dialbird.app.windows.desktop.player.SlotRenderFrame
 import com.dialbird.app.windows.desktop.player.WindowsDisplayHdrBackend
 import com.dialbird.app.windows.desktop.player.WindowsDisplayHdrController
@@ -176,20 +178,20 @@ class V340RemediationDesktopTest {
         for (unc in wanUncPaths) {
             assertFalse(
                 "WAN UNC '$unc' must be rejected even with isVerifiedLocalFile = true",
-                LibMpvPlaybackEngine.isAllowedPlaybackUrl(unc, isVerifiedLocalFile = true),
+                MpvSlotSecurity.isAllowedPlaybackUrl(unc, isVerifiedLocalFile = true),
             )
             assertFalse(
                 "WAN UNC '$unc' must be rejected with isVerifiedLocalFile = false",
-                LibMpvPlaybackEngine.isAllowedPlaybackUrl(unc, isVerifiedLocalFile = false),
+                MpvSlotSecurity.isAllowedPlaybackUrl(unc, isVerifiedLocalFile = false),
             )
         }
         assertTrue(
             "LAN UNC must be allowed only when verified",
-            LibMpvPlaybackEngine.isAllowedPlaybackUrl("\\\\192.168.1.50\\media\\file.mkv", isVerifiedLocalFile = true),
+            MpvSlotSecurity.isAllowedPlaybackUrl("\\\\192.168.1.50\\media\\file.mkv", isVerifiedLocalFile = true),
         )
         assertFalse(
             "LAN UNC must be rejected when unverified",
-            LibMpvPlaybackEngine.isAllowedPlaybackUrl("\\\\192.168.1.50\\media\\file.mkv", isVerifiedLocalFile = false),
+            MpvSlotSecurity.isAllowedPlaybackUrl("\\\\192.168.1.50\\media\\file.mkv", isVerifiedLocalFile = false),
         )
 
         val tempDir = Files.createTempDirectory("dialbird-v340-wan-unc-").toFile()
@@ -353,10 +355,10 @@ class V340RemediationDesktopTest {
             val insideDownload = File(paths.downloadsDir, "movie.mp4").apply { writeBytes(byteArrayOf(1, 2, 3)) }
 
             // Companion scheme check rejects local paths unless isVerifiedLocalFile = true.
-            assertFalse(LibMpvPlaybackEngine.isAllowedPlaybackUrl(insideRecording.absolutePath, isVerifiedLocalFile = false))
-            assertFalse(LibMpvPlaybackEngine.isAllowedPlaybackUrl(insideRecording.toURI().toString(), isVerifiedLocalFile = false))
-            assertTrue(LibMpvPlaybackEngine.isAllowedPlaybackUrl(insideRecording.absolutePath, isVerifiedLocalFile = true))
-            assertTrue(LibMpvPlaybackEngine.isAllowedPlaybackUrl(insideDownload.toURI().toString(), isVerifiedLocalFile = true))
+            assertFalse(MpvSlotSecurity.isAllowedPlaybackUrl(insideRecording.absolutePath, isVerifiedLocalFile = false))
+            assertFalse(MpvSlotSecurity.isAllowedPlaybackUrl(insideRecording.toURI().toString(), isVerifiedLocalFile = false))
+            assertTrue(MpvSlotSecurity.isAllowedPlaybackUrl(insideRecording.absolutePath, isVerifiedLocalFile = true))
+            assertTrue(MpvSlotSecurity.isAllowedPlaybackUrl(insideDownload.toURI().toString(), isVerifiedLocalFile = true))
 
             val slot0 = engine.acquireSlot(0)
             val blockedUrls = listOf(
@@ -489,7 +491,7 @@ class V340RemediationDesktopTest {
     @Test
     fun slotCommandDispatcherExecutesBackToBackCommandsInStrictFifoOrder() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val dispatcher = LibMpvPlaybackEngine.SlotCommandDispatcher(scope)
+        val dispatcher = SharedMpvSlotCommandDispatcher(scope)
         val allowDrain = CountDownLatch(1)
         try {
             val executed = CopyOnWriteArrayList<Int>()
@@ -528,7 +530,7 @@ class V340RemediationDesktopTest {
     fun cancelledSlotCommandStopsTheWorkerAndRejectsFurtherCommands() = kotlinx.coroutines.runBlocking {
         val parent = SupervisorJob()
         val scope = CoroutineScope(parent + Dispatchers.IO)
-        val dispatcher = LibMpvPlaybackEngine.SlotCommandDispatcher(scope)
+        val dispatcher = SharedMpvSlotCommandDispatcher(scope)
         try {
             val worker = parent.children.single()
             assertTrue(dispatcher.enqueue { throw kotlinx.coroutines.CancellationException("slot closed") })
@@ -566,19 +568,27 @@ class V340RemediationDesktopTest {
                 tray.setNativeHdrSurfaceEnabled(false)
                 assertFalse(tray.isNativeHdrSurfaceEnabled())
 
-                assertFalse(DesktopTrayManager.copyTextToClipboard("", isHeadless = { false }) {})
-                assertFalse(DesktopTrayManager.copyTextToClipboard("secret", isHeadless = { true }) {})
-                assertFalse(
-                    DesktopTrayManager.copyTextToClipboard("secret", isHeadless = { false }) {
-                        throw IllegalStateException("Clipboard busy")
-                    },
-                )
+                val failingClipboard = object : DesktopSensitiveClipboard.Backend {
+                    override fun copySensitive(text: String): Long? = throw IllegalStateException("Clipboard busy")
+                    override fun clearIfUnchanged(expectedSequence: Long, expectedText: String) = Unit
+                    override fun copyPlain(text: String): Boolean = throw IllegalStateException("Clipboard busy")
+                }
                 var copied: String? = null
-                assertTrue(
-                    DesktopTrayManager.copyTextToClipboard("pair-secret-123", isHeadless = { false }) {
-                        copied = it
-                    },
-                )
+                val capturingClipboard = object : DesktopSensitiveClipboard.Backend {
+                    override fun copySensitive(text: String): Long? {
+                        copied = text
+                        return 1L
+                    }
+                    override fun clearIfUnchanged(expectedSequence: Long, expectedText: String) = Unit
+                    override fun copyPlain(text: String): Boolean {
+                        copied = text
+                        return true
+                    }
+                }
+                assertFalse(DesktopSensitiveClipboard.copyWithBackend("", sensitive = false, isHeadless = { false }, backend = capturingClipboard))
+                assertFalse(DesktopSensitiveClipboard.copyWithBackend("secret", sensitive = false, isHeadless = { true }, backend = capturingClipboard))
+                assertFalse(DesktopSensitiveClipboard.copyWithBackend("secret", sensitive = false, isHeadless = { false }, backend = failingClipboard))
+                assertTrue(DesktopSensitiveClipboard.copyWithBackend("pair-secret-123", sensitive = false, isHeadless = { false }, backend = capturingClipboard))
                 assertEquals("pair-secret-123", copied)
                 tray.finishPreferenceWrites()
                 uiBridge.close()
@@ -655,7 +665,7 @@ class V340RemediationDesktopTest {
             val st = engine.slots.value[0]
             assertEquals(SlotPlaybackStatus.IDLE, st?.status)
             assertFalse(st?.hasMediaItem ?: true)
-            assertFalse(engine.isNativeWidActive(0))
+            assertFalse(engine.isUsingNativeWidSurface(0))
         } finally {
             engine.shutdown()
             tempDir.deleteRecursively()

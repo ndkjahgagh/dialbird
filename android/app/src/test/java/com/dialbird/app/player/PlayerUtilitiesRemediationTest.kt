@@ -926,8 +926,8 @@ class PlayerUtilitiesRemediationTest {
     @Test
     fun mpvDecompositionPreservesSessionSnapshotAndZeroFrameGuard() {
         assertEquals(
+            "gpu-next",
             MpvSurfaceCoordinator.resolveForegroundRestoreVo(false, true, "gpu-next"),
-            AndroidMpvPlaybackEngine.resolveForegroundRestoreVo(false, true, "gpu-next"),
         )
 
         // Lock-free immutable session snapshot state mapping

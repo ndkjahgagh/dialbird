@@ -865,16 +865,6 @@ class VodDownloadManager(
             OfflineSidecarFetcher.sanitizeSubtitleSidecarsJson(rawJson)
 
         /**
-         * Returns a warning when mandatory (forced or explicitly selected) offline subtitles are
-         * missing or unavailable, or `null` when all mandatory tracks are available/acquired (P04).
-         */
-        fun missingMandatorySubtitleWarning(sidecars: List<OfflineSubtitleSidecar>): String? =
-            OfflineSidecarCodec.missingMandatorySubtitleWarning(sidecars)
-
-        fun missingMandatorySubtitleWarning(entry: VodDownloadEntity): String? =
-            OfflineSidecarCodec.missingMandatorySubtitleWarning(entry.subtitleSidecarsJson)
-
-        /**
          * True only when the download media completed AND all mandatory subtitles were acquired
          * locally (optional default tracks never block readiness) (P04).
          */

@@ -879,7 +879,9 @@ extension ApplePlayerSlotHandle {
                             channelCount: resolvedChannels,
                             mimeType: "",
                             isDefault: opt == audioGroup.defaultOption,
-                            trackId: trackId
+                            trackId: trackId,
+                            isForced: false,
+                            isHearingImpaired: false
                         )
                     )
                 }

@@ -44,7 +44,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
-import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -346,8 +345,12 @@ fun resolveDisplayTimeZone(useDeviceLocal: Boolean, manualTimezoneId: String): T
     return TimeZone.getTimeZone(manualTimezoneId.trim())
 }
 
-fun isConfirmKey(key: Key): Boolean =
-    com.dialbird.app.ui.isConfirmKey(key)
+internal fun ChannelEntity.simpleQualityBadge(): String? = when {
+    heightPx >= 2160 -> "4K"
+    heightPx >= 720 -> "HD"
+    heightPx in 1..719 -> "SD"
+    else -> null
+}
 
 @Composable
 fun confidenceColor(confidence: String): Color {
@@ -467,35 +470,33 @@ fun ChannelBadgeOrLogo(
                 complete.await()
             }
         }
-        if (admitted == null) {
-            LocalVectorBadge(code = code, size = size)
-        } else {
-            var loaded by remember(req, loader) {
-                mutableStateOf(loader.memoryCache?.get(MemoryCache.Key(logoUrl)) != null)
+        var loaded by remember(admitted != null) {
+            mutableStateOf(admitted != null && loader.memoryCache?.get(MemoryCache.Key(logoUrl)) != null)
+        }
+        Box(
+            modifier = Modifier.size(size),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (!loaded) {
+                LocalVectorBadge(code = code, size = size)
             }
-            var reportedFailure by remember(req, channel.channelId, channel.sourceId) { mutableStateOf(false) }
-            val latestOnLogoLoadFailed by rememberUpdatedState(onLogoLoadFailed)
-            val painter = rememberAsyncImagePainter(
-                model = req,
-                imageLoader = loader,
-                contentScale = ContentScale.Fit,
-                onState = { state ->
-                    if (state is AsyncImagePainter.State.Success || state is AsyncImagePainter.State.Error) complete.complete(Unit)
-                    loaded = state is AsyncImagePainter.State.Success ||
-                        (state is AsyncImagePainter.State.Loading && state.painter != null)
-                    if (!reportedFailure && shouldReportChannelLogoLoadFailure(logoUrl, state is AsyncImagePainter.State.Error)) {
-                        reportedFailure = true
-                        latestOnLogoLoadFailed?.invoke(channel.channelId, channel.sourceId)
-                    }
-                },
-            )
-            Box(
-                modifier = Modifier.size(size),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (!loaded) {
-                    LocalVectorBadge(code = code, size = size)
-                }
+            if (admitted != null) {
+                var reportedFailure by remember { mutableStateOf(false) }
+                val latestOnLogoLoadFailed by rememberUpdatedState(onLogoLoadFailed)
+                val painter = rememberAsyncImagePainter(
+                    model = req,
+                    imageLoader = loader,
+                    contentScale = ContentScale.Fit,
+                    onState = { state ->
+                        if (state is AsyncImagePainter.State.Success || state is AsyncImagePainter.State.Error) complete.complete(Unit)
+                        loaded = state is AsyncImagePainter.State.Success ||
+                            (state is AsyncImagePainter.State.Loading && state.painter != null)
+                        if (!reportedFailure && shouldReportChannelLogoLoadFailure(logoUrl, state is AsyncImagePainter.State.Error)) {
+                            reportedFailure = true
+                            latestOnLogoLoadFailed?.invoke(channel.channelId, channel.sourceId)
+                        }
+                    },
+                )
                 Box(
                     modifier = if (loaded) {
                         Modifier

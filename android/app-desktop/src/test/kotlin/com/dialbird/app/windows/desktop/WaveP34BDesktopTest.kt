@@ -10,11 +10,11 @@ import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SmbDvrSecretStore
 import com.dialbird.app.data.windows.WindowsPlatformPaths
+import com.dialbird.app.player.SharedMpvOptions
 import com.dialbird.app.plex.PlexEndpointRacer
 import com.dialbird.app.windows.desktop.player.Bt2408WhiteLevelMetadata
 import com.dialbird.app.windows.desktop.player.DisplayHdrCapability
 import com.dialbird.app.windows.desktop.player.LibMpvNative
-import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.app.windows.desktop.player.MpvHdrMetadataExtractor
 import com.dialbird.app.windows.desktop.player.MpvRenderPipeline
 import com.dialbird.app.windows.desktop.player.MpvSlotSecurity
@@ -240,7 +240,7 @@ class WaveP34BDesktopTest {
             edgeType = 2,
         )
         val hdrDim = Bt2408WhiteLevelMetadata.SDR_DEFAULT.copy(isHdr = true, subtitleDimmingFactor = 0.5f)
-        val opts = LibMpvPlaybackEngine.buildMpvCaptionStyleOptions(style, hdrDim)
+        val opts = SharedMpvOptions.buildMpvCaptionStyleOptions(style, hdrDim.subtitleDimmingFactor)
         assertEquals("1.500", opts["sub-scale"])
         assertEquals("0.500/0.500/0.000/1.000", opts["sub-color"])
         assertEquals("background-box", opts["sub-border-style"])

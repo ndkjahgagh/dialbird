@@ -2,41 +2,40 @@ package com.dialbird.app.windows.desktop
 
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.windows.desktop.player.LibMpvNative
-import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.app.windows.desktop.player.MpvHdrMetadataExtractor
+import com.dialbird.app.windows.desktop.player.MpvRenderPipeline
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 class V340AuditFixDesktopTest {
 
     @Test
     fun d38NativeWidAppliesAspectModesWhileOffscreenFboStaysNeutral() {
-        val widFit = LibMpvPlaybackEngine.resolveEffectiveAspectMpvOptions(initializedInWidMode = true, VideoAspectMode.FIT)
+        val widFit = MpvRenderPipeline.resolveEffectiveAspectMpvOptions(initializedInWidMode = true, VideoAspectMode.FIT)
         assertEquals("yes", widFit.keepAspect)
         assertEquals("-1", widFit.videoAspectOverride)
         assertEquals(0.0, widFit.panscan, 0.0001)
 
-        val widFill = LibMpvPlaybackEngine.resolveEffectiveAspectMpvOptions(initializedInWidMode = true, VideoAspectMode.FILL)
+        val widFill = MpvRenderPipeline.resolveEffectiveAspectMpvOptions(initializedInWidMode = true, VideoAspectMode.FILL)
         assertEquals("yes", widFill.keepAspect)
         assertEquals("-1", widFill.videoAspectOverride)
         assertEquals(1.0, widFill.panscan, 0.0001)
 
-        val wid169 = LibMpvPlaybackEngine.resolveEffectiveAspectMpvOptions(initializedInWidMode = true, VideoAspectMode.RATIO_16_9)
+        val wid169 = MpvRenderPipeline.resolveEffectiveAspectMpvOptions(initializedInWidMode = true, VideoAspectMode.RATIO_16_9)
         assertEquals("yes", wid169.keepAspect)
         assertEquals("16:9", wid169.videoAspectOverride)
         assertEquals(0.0, wid169.panscan, 0.0001)
 
-        val wid43 = LibMpvPlaybackEngine.resolveEffectiveAspectMpvOptions(initializedInWidMode = true, VideoAspectMode.RATIO_4_3)
+        val wid43 = MpvRenderPipeline.resolveEffectiveAspectMpvOptions(initializedInWidMode = true, VideoAspectMode.RATIO_4_3)
         assertEquals("yes", wid43.keepAspect)
         assertEquals("4:3", wid43.videoAspectOverride)
         assertEquals(0.0, wid43.panscan, 0.0001)
 
         for (mode in VideoAspectMode.entries) {
-            val fboOpts = LibMpvPlaybackEngine.resolveEffectiveAspectMpvOptions(initializedInWidMode = false, mode)
+            val fboOpts = MpvRenderPipeline.resolveEffectiveAspectMpvOptions(initializedInWidMode = false, mode)
             assertEquals("FBO mode must keep neutral FIT for $mode", widFit, fboOpts)
         }
     }
@@ -119,10 +118,10 @@ class V340AuditFixDesktopTest {
 
     @Test
     fun d39DynamicHdrPropertiesAreObservedWithExpectedMpvFormatsAndTriggerDimensionSync() {
-        val observedNames = LibMpvPlaybackEngine.OBSERVED_MPV_PROPERTIES.map { it.first }
+        val observedNames = MpvHdrMetadataExtractor.OBSERVED_MPV_PROPERTIES.map { it.first }
         assertEquals("Observed mpv property names must be unique", observedNames.distinct().size, observedNames.size)
 
-        val observedByName = LibMpvPlaybackEngine.OBSERVED_MPV_PROPERTIES.toMap()
+        val observedByName = MpvHdrMetadataExtractor.OBSERVED_MPV_PROPERTIES.toMap()
         assertEquals(LibMpvNative.MPV_FORMAT_INT64, observedByName["video-params/dolby-vision-profile"])
         assertEquals(LibMpvNative.MPV_FORMAT_DOUBLE, observedByName["video-params/scene-max-r"])
         assertEquals(LibMpvNative.MPV_FORMAT_DOUBLE, observedByName["video-params/scene-max-g"])
@@ -131,14 +130,19 @@ class V340AuditFixDesktopTest {
 
         for (dynamicHdrProp in listOf(
             "video-params/dolby-vision-profile",
-            "video-params/scene-max-r",
-            "video-params/scene-max-g",
-            "video-params/scene-max-b",
             "video-codec",
         )) {
             assertTrue(
                 "Expected $dynamicHdrProp in VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES",
-                dynamicHdrProp in LibMpvPlaybackEngine.VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES,
+                dynamicHdrProp in MpvHdrMetadataExtractor.VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES,
+            )
+        }
+        // D28 / PLAT-26: per-frame scene-max-{r,g,b} are latched via MpvSceneMaxLatch rather than triggering full format sync.
+        for (sceneMaxProp in MpvHdrMetadataExtractor.SCENE_MAX_PROPERTIES) {
+            assertTrue("Expected $sceneMaxProp in OBSERVED_MPV_PROPERTIES", sceneMaxProp in observedByName)
+            assertFalse(
+                "Expected $sceneMaxProp excluded from VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES",
+                sceneMaxProp in MpvHdrMetadataExtractor.VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES,
             )
         }
     }
@@ -176,11 +180,9 @@ class V340AuditFixDesktopTest {
             initialDir = null,
             title = frenchTitle,
             ownerHwnd = null,
-            bridge = object : Win32WindowStyle.Win32FolderDialogBridge {
-                override fun pickFolder(initialDir: File?, title: String, ownerHwnd: Long?): Win32WindowStyle.ComFolderPickOutcome {
-                    receivedTitle = title
-                    return Win32WindowStyle.ComFolderPickOutcome(completed = true, selectedFile = null)
-                }
+            bridge = Win32WindowStyle.Win32PathDialogBridge { _, title, _ ->
+                receivedTitle = title
+                Win32WindowStyle.ComFolderPickOutcome(completed = true, selectedFile = null)
             },
         )
         assertTrue(comResult.completed)

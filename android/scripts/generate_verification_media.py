@@ -24,6 +24,9 @@ import subprocess
 import sys
 from typing import Any
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from release_common import sha256_bytes as _sha256_bytes, sha256_file as _sha256_file  # noqa: E402
+
 SCHEMA_VERSION = "1.0.0"
 FIXTURE_VERSION = "2026.12.30-g04-v1"
 TS_PACKET_SIZE = 188
@@ -219,6 +222,20 @@ def _synthetic_h264_access_unit(frame_index: int) -> bytes:
     return aud + sps + pps + idr
 
 
+def _emit_pat_pmt(
+    out: bytearray,
+    cc: dict[int, int],
+    pcr_pid: int,
+    streams: list[tuple[int, int]],
+) -> None:
+    pat_cc = cc.get(PAT_PID, 0)
+    cc[PAT_PID] = (pat_cc + 1) & 0x0F
+    pmt_cc = cc.get(PMT_PID, 0)
+    cc[PMT_PID] = (pmt_cc + 1) & 0x0F
+    out.extend(_build_pat_packet(pat_cc))
+    out.extend(_build_pmt_packet(pcr_pid, streams, pmt_cc))
+
+
 def build_audio_only_ts() -> bytes:
     """MPEG-TS containing ONLY an AAC-ADTS audio PID (zero video PID)."""
     cc: dict[int, int] = {}
@@ -226,12 +243,7 @@ def build_audio_only_ts() -> bytes:
     adts_burst = _silent_adts_aac_frame() * 4  # ~85 ms per PES
     for i in range(36):
         if i % 12 == 0:
-            pat_cc = cc.get(PAT_PID, 0)
-            cc[PAT_PID] = (pat_cc + 1) & 0x0F
-            pmt_cc = cc.get(PMT_PID, 0)
-            cc[PMT_PID] = (pmt_cc + 1) & 0x0F
-            out.extend(_build_pat_packet(pat_cc))
-            out.extend(_build_pmt_packet(AUDIO_PID, [(STREAM_TYPE_AAC_ADTS, AUDIO_PID)], pmt_cc))
+            _emit_pat_pmt(out, cc, AUDIO_PID, [(STREAM_TYPE_AAC_ADTS, AUDIO_PID)])
         pts = 90_000 + i * 7_680  # 4 frames * 1024 / 48000 * 90000 = 7680 ticks
         pes = _build_pes_packet(0xC0, pts, adts_burst)
         out.extend(_packetize_pes(AUDIO_PID, pes, cc, pcr_90khz=pts if i % 6 == 0 else None))
@@ -244,12 +256,7 @@ def build_silent_video_ts() -> bytes:
     out = bytearray()
     for i in range(30):
         if i % 10 == 0:
-            pat_cc = cc.get(PAT_PID, 0)
-            cc[PAT_PID] = (pat_cc + 1) & 0x0F
-            pmt_cc = cc.get(PMT_PID, 0)
-            cc[PMT_PID] = (pmt_cc + 1) & 0x0F
-            out.extend(_build_pat_packet(pat_cc))
-            out.extend(_build_pmt_packet(VIDEO_PID, [(STREAM_TYPE_H264, VIDEO_PID)], pmt_cc))
+            _emit_pat_pmt(out, cc, VIDEO_PID, [(STREAM_TYPE_H264, VIDEO_PID)])
         pts = 90_000 + i * 3_000  # 30 fps
         pes = _build_pes_packet(0xE0, pts, _synthetic_h264_access_unit(i))
         out.extend(_packetize_pes(VIDEO_PID, pes, cc, pcr_90khz=pts if i % 5 == 0 else None))
@@ -263,23 +270,15 @@ def build_pts_discontinuity_ts() -> bytes:
     streams = [(STREAM_TYPE_H264, VIDEO_PID), (STREAM_TYPE_AAC_ADTS, AUDIO_PID)]
     adts_chunk = _silent_adts_aac_frame() * 2
 
-    def emit_tables() -> None:
-        pat_cc = cc.get(PAT_PID, 0)
-        cc[PAT_PID] = (pat_cc + 1) & 0x0F
-        pmt_cc = cc.get(PMT_PID, 0)
-        cc[PMT_PID] = (pmt_cc + 1) & 0x0F
-        out.extend(_build_pat_packet(pat_cc))
-        out.extend(_build_pmt_packet(VIDEO_PID, streams, pmt_cc))
-
     # Segment A: PTS 1.0s .. 2.0s
-    emit_tables()
+    _emit_pat_pmt(out, cc, VIDEO_PID, streams)
     for i in range(15):
         pts = 90_000 + i * 3_000
         out.extend(_packetize_pes(VIDEO_PID, _build_pes_packet(0xE0, pts, _synthetic_h264_access_unit(i)), cc, pcr_90khz=pts if i == 0 else None))
         out.extend(_packetize_pes(AUDIO_PID, _build_pes_packet(0xC0, pts, adts_chunk), cc))
 
     # Deliberate +10 minute (+54,000,000 ticks at 90 kHz) PTS jump with TS discontinuity_indicator=1
-    emit_tables()
+    _emit_pat_pmt(out, cc, VIDEO_PID, streams)
     jump_base = 90_000 + 54_000_000
     for i in range(15):
         pts = jump_base + i * 3_000
@@ -671,18 +670,6 @@ def _try_ffmpeg_audio_only(dest: pathlib.Path) -> bool:
 # ---------------------------------------------------------------------------
 # Orchestration & SHA-256 manifest verification
 # ---------------------------------------------------------------------------
-
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def _sha256_file(path: pathlib.Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
 
 def _compute_manifest_digest(artifacts: list[dict[str, Any]]) -> str:
     h = hashlib.sha256()

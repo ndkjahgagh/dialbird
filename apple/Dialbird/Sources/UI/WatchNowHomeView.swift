@@ -280,9 +280,7 @@ struct WatchNowHomeView: View {
                                                     .font(DialbirdTheme.font(11, weight: .bold))
                                                     .foregroundStyle(theme.liveGreen)
                                                 Spacer()
-                                                let gameStatus = (spoilerSafe && (game.isLive || game.isCompleted))
-                                                    ? (game.isLive ? model.loc("common_live") : model.loc("sports_status_final"))
-                                                    : game.statusDetail
+                                                let gameStatus = spoilerSafe ? model.loc("common_live") : game.statusDetail
                                                 Text(gameStatus)
                                                     .font(DialbirdTheme.font(11, weight: .medium))
                                                     .foregroundStyle(theme.textMuted)

@@ -62,6 +62,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Locale
+import com.dialbird.app.ui.setDialbirdContent
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class)
 class PlayerCompactRenderingTest {
@@ -112,36 +114,34 @@ class PlayerCompactRenderingTest {
         var pip by mutableStateOf(false)
         var scrim by mutableStateOf(false)
         var tabletop by mutableStateOf(false)
-        setContent {
-            DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
-                CompositionLocalProvider(
-                    LocalVideoOverlaySurface provides true,
-                    LocalDialbirdColors provides rememberVideoPalette(),
-                    LocalDensity provides Density(1f),
-                    LocalPlatformVideoSurface provides { _, _, _, _, _, _ ->
-                        Box(Modifier.fillMaxSize().background(Color.White))
-                    },
-                ) {
-                    val frame = when {
-                        pip -> Modifier.size(240.dp, 135.dp)
-                        tabletop -> Modifier.size(600.dp, 800.dp)
-                        else -> Modifier.size(720.dp, 360.dp)
-                    }
-                    Box(frame.testTag("radio-frame")) {
-                        PlaybackFrame(
-                            state = MainUiState(
-                                isTvDevice = !tabletop, isInPictureInPictureMode = pip,
-                                singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true, activeChannelId = channel.channelId),
-                            ),
-                            slotsFlow = slots, onVideoBoundsChange = {}, onTabletopChanged = {},
-                            showScrims = scrim, useFoldingOverride = true,
-                            foldingStateOverride = if (tabletop) PlatformFoldingState(
-                                isSeparating = true, isHalfOpenedHorizontal = true, boundsTop = 360, boundsBottom = 380,
-                            ) else null,
-                            videoBackdrop = { PlayerRadioStationOverlay(channel, "News at ten", "", !tabletop, pip) },
-                            content = {},
-                        )
-                    }
+        setDialbirdContent(palette = CinemaGlassLightPalette) {
+            CompositionLocalProvider(
+                LocalVideoOverlaySurface provides true,
+                LocalDialbirdColors provides rememberVideoPalette(),
+                LocalDensity provides Density(1f),
+                LocalPlatformVideoSurface provides { _, _, _, _, _, _ ->
+                    Box(Modifier.fillMaxSize().background(Color.White))
+                },
+            ) {
+                val frame = when {
+                    pip -> Modifier.size(240.dp, 135.dp)
+                    tabletop -> Modifier.size(600.dp, 800.dp)
+                    else -> Modifier.size(720.dp, 360.dp)
+                }
+                Box(frame.testTag("radio-frame")) {
+                    PlaybackFrame(
+                        state = MainUiState(
+                            isTvDevice = !tabletop, isInPictureInPictureMode = pip,
+                            singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true, activeChannelId = channel.channelId),
+                        ),
+                        slotsFlow = slots, onVideoBoundsChange = {}, onTabletopChanged = {},
+                        showScrims = scrim, useFoldingOverride = true,
+                        foldingStateOverride = if (tabletop) PlatformFoldingState(
+                            isSeparating = true, isHalfOpenedHorizontal = true, boundsTop = 360, boundsBottom = 380,
+                        ) else null,
+                        videoBackdrop = { PlayerRadioStationOverlay(channel, "News at ten", "", !tabletop, pip) },
+                        content = {},
+                    )
                 }
             }
         }
@@ -193,18 +193,16 @@ class PlayerCompactRenderingTest {
         val timelineFocus = FocusRequester()
         val playFocus = FocusRequester()
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
-                    Box(Modifier.size(320.dp, 220.dp)) {
-                        PlayerTimelineSection(
-                            activeChannelId = "movie", isTvDevice = false, isLiveStream = false, isSeekable = true,
-                            liveTimeshiftSec = 0, progressState = progress, isRtl = false,
-                            tvTimelineFocusRequester = timelineFocus, playPauseFocusRequester = playFocus,
-                            seekMinus15Label = "-15", seekPlus15Label = "+15",
-                            onSeekTo = { seeks += it }, onSeekRelative = { _, _ -> error("Expected absolute seek") },
-                            onInteraction = {},
-                        )
-                    }
+            DialbirdUiTestHost(extraLocals = listOf(LocalDensity provides Density(1f, 2f))) {
+                Box(Modifier.size(320.dp, 220.dp)) {
+                    PlayerTimelineSection(
+                        activeChannelId = "movie", isTvDevice = false, isLiveStream = false, isSeekable = true,
+                        liveTimeshiftSec = 0, progressState = progress, isRtl = false,
+                        tvTimelineFocusRequester = timelineFocus, playPauseFocusRequester = playFocus,
+                        seekMinus15Label = "-15", seekPlus15Label = "+15",
+                        onSeekTo = { seeks += it }, onSeekRelative = { _, _ -> error("Expected absolute seek") },
+                        onInteraction = {},
+                    )
                 }
             }
         }
@@ -234,23 +232,21 @@ class PlayerCompactRenderingTest {
         var flushes = 0
         var toggles = 0
         setContent {
-            DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
-                CompositionLocalProvider(LocalDensity provides Density(1f)) {
-                    Column(Modifier.size(320.dp, 220.dp).testTag("timeline-host")) {
-                        PlayerTimelineSection(
-                            activeChannelId = "channel",
-                            isTvDevice = tv, isLiveStream = true, isSeekable = true,
-                            liveTimeshiftSec = window, progressState = progress, isRtl = false,
-                            tvTimelineFocusRequester = timelineFocus, playPauseFocusRequester = playFocus,
-                            seekMinus15Label = "-15", seekPlus15Label = "+15",
-                            onSeekTo = { error("Live changes must seek relative to the playing position") },
-                            onSeekRelative = { delta, _ -> seeks += delta }, onInteraction = { keepAlive++ },
-                            coalescedSeekTargetMs = preview,
-                            onCoalescedSeekStep = { delta, _ -> preview = (preview ?: 0L) + delta },
-                            onCoalescedSeekFlush = { flushes++ },
-                        )
-                        PlayPausePill(isPaused = false, focusRequester = playFocus) { toggles++ }
-                    }
+            DialbirdUiTestHost(palette = CinemaGlassLightPalette, extraLocals = listOf(LocalDensity provides Density(1f))) {
+                Column(Modifier.size(320.dp, 220.dp).testTag("timeline-host")) {
+                    PlayerTimelineSection(
+                        activeChannelId = "channel",
+                        isTvDevice = tv, isLiveStream = true, isSeekable = true,
+                        liveTimeshiftSec = window, progressState = progress, isRtl = false,
+                        tvTimelineFocusRequester = timelineFocus, playPauseFocusRequester = playFocus,
+                        seekMinus15Label = "-15", seekPlus15Label = "+15",
+                        onSeekTo = { error("Live changes must seek relative to the playing position") },
+                        onSeekRelative = { delta, _ -> seeks += delta }, onInteraction = { keepAlive++ },
+                        coalescedSeekTargetMs = preview,
+                        onCoalescedSeekStep = { delta, _ -> preview = (preview ?: 0L) + delta },
+                        onCoalescedSeekFlush = { flushes++ },
+                    )
+                    PlayPausePill(isPaused = false, focusRequester = playFocus) { toggles++ }
                 }
             }
         }

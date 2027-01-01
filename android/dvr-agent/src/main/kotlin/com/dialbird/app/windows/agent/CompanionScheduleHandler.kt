@@ -17,10 +17,12 @@ import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDao
 import com.dialbird.app.recording.RecordingDetailCodes
+import com.dialbird.app.recording.RecordingOverlapConflict
 import com.dialbird.app.recording.SmbDeleteResult
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSharedDvrIndex
 import com.dialbird.app.recording.SmbSizeResult
+import com.dialbird.app.recording.computeClampedTrimWindow
 import com.dialbird.app.vm.ExternalProfilePolicy
 import com.dialbird.app.vm.core.DvrScheduleErrorReason
 import com.dialbird.app.vm.core.PendingNasManifestRemoval
@@ -661,7 +663,7 @@ internal class CompanionScheduleHandler(
                             ),
                         )
                     }
-                    val clamped = DvrSchedulePlanner.computeClampedTrimWindow(
+                    val clamped = computeClampedTrimWindow(
                         target = target,
                         trimStart = trim.trimStart,
                         trimEnd = trim.trimEnd,
@@ -814,19 +816,19 @@ internal class CompanionScheduleHandler(
                         quota = quota,
                     )
                 ) {
-                    DvrSchedulePlanner.OverlapConflictKind.CHANNEL_OVERLAP -> failTx(
+                    RecordingOverlapConflict.CHANNEL_OVERLAP -> failTx(
                         ScheduleOutcome.Conflict(
                             "Another recording is already scheduled on this channel at that time",
                             DvrScheduleErrorReason.CHANNEL_SLOT_TAKEN,
                         ),
                     )
-                    DvrSchedulePlanner.OverlapConflictKind.PROVIDER_QUOTA_EXCEEDED -> failTx(
+                    RecordingOverlapConflict.PROVIDER_QUOTA_EXCEEDED -> failTx(
                         ScheduleOutcome.Conflict(
                             "This recording overlaps another recording using all available connections for this provider",
                             DvrScheduleErrorReason.CONNECTION_OVERLAP,
                         ),
                     )
-                    DvrSchedulePlanner.OverlapConflictKind.DEVICE_LIMIT_EXCEEDED -> failTx(
+                    RecordingOverlapConflict.DEVICE_LIMIT_EXCEEDED -> failTx(
                         ScheduleOutcome.Conflict(
                             "At most ${ProviderQuota.DEVICE_LIMIT} concurrent recordings are supported",
                             DvrScheduleErrorReason.DEVICE_LIMIT,
@@ -1244,14 +1246,7 @@ internal class CompanionScheduleHandler(
             if (rows.isEmpty()) break
             for (row in rows) {
                 if (feed.isNotEmpty()) {
-                    if (row.canonicalKey == feed || ChannelFeedKeys.previousCanonicalKey(
-                            ChannelEntity(
-                                row.channelId, row.sourceId, "", title = row.title, tvgName = row.tvgName,
-                                bucket = row.bucket, rawGroup = row.rawGroup, callSign = row.callSign,
-                                canonicalKey = row.canonicalKey,
-                            ),
-                        ) == feed
-                    ) exact.offer(row)
+                    if (row.canonicalKey == feed || ChannelFeedKeys.previousCanonicalKey(row) == feed) exact.offer(row)
                 } else if (row.title.trim().equals(title, ignoreCase = true)) {
                     exact.offer(row)
                 } else if (!exact.found && normalized.isNotEmpty() && normalizeTitle(row.title) == normalized) {

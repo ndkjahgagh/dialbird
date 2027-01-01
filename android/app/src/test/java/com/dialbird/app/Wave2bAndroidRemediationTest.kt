@@ -8,7 +8,6 @@ import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingScheduler
 import com.dialbird.app.recording.RecordingService
 import com.dialbird.app.reminder.ReminderScheduler
-import com.dialbird.app.ui.AndroidPlatformUiBridge
 import com.dialbird.app.ui.VideoBoundsPx
 import com.dialbird.app.ui.shouldBypassSinglePlayerAspectWrapper
 import kotlinx.coroutines.CompletableDeferred
@@ -17,33 +16,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class Wave2bAndroidRemediationTest {
-
-    @Test
-    fun openExternalUrl_validationAllowsOnlyHttpAndHttpsWithNonBlankHost() {
-        assertEquals(
-            "https://example.com/guide?page=1",
-            AndroidPlatformUiBridge.validateExternalHttpUrl("  https://example.com/guide?page=1  "),
-        )
-        assertEquals(
-            "http://example.org/status",
-            AndroidPlatformUiBridge.validateExternalHttpUrl("http://example.org/status"),
-        )
-
-        assertNull(AndroidPlatformUiBridge.validateExternalHttpUrl(""))
-        assertNull(AndroidPlatformUiBridge.validateExternalHttpUrl("   "))
-        assertNull(AndroidPlatformUiBridge.validateExternalHttpUrl("http:calc.exe"))
-        assertNull(AndroidPlatformUiBridge.validateExternalHttpUrl("https:///missing-host"))
-        assertNull(AndroidPlatformUiBridge.validateExternalHttpUrl("javascript:alert(1)"))
-        assertNull(AndroidPlatformUiBridge.validateExternalHttpUrl("file:///sdcard/secret.txt"))
-        assertNull(AndroidPlatformUiBridge.validateExternalHttpUrl("content://com.example/item"))
-        assertNull(AndroidPlatformUiBridge.validateExternalHttpUrl("intent://scan/#Intent;end"))
-        assertNull(AndroidPlatformUiBridge.validateExternalHttpUrl("ftp://example.com/file"))
-    }
 
     @Test
     fun iptvPlayerPool_detectsVendorOmxAndCodec2ExhaustionWithoutHttpFalsePositives() {

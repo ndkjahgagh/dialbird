@@ -161,10 +161,10 @@ class Wave6BDesktopOsIntegrationTest {
                 },
             ),
         )
-        macInhibitor.acquire()
+        macInhibitor.setPlaybackActive(true)
         assertTrue(macInhibitor.isInhibited)
         assertEquals(listOf("caffeinate", "-disu", "-w", "4242"), macCommands.single())
-        macInhibitor.release()
+        macInhibitor.setPlaybackActive(false)
         assertFalse(macInhibitor.isInhibited)
         assertTrue(macProc.destroyed)
         macInhibitor.close()
@@ -190,11 +190,11 @@ class Wave6BDesktopOsIntegrationTest {
                 },
             ),
         )
-        linuxInhibitor.acquire()
+        linuxInhibitor.setPlaybackActive(true)
         assertTrue(linuxInhibitor.isInhibited)
         assertTrue(linuxCommands.any { it.first() == "python3" })
         assertFalse("Must never invoke broken short-lived gdbus ScreenSaver.Inhibit", linuxCommands.any { it.first() == "gdbus" })
-        linuxInhibitor.release()
+        linuxInhibitor.setPlaybackActive(false)
         assertFalse(linuxInhibitor.isInhibited)
         assertTrue("stdin EOF must close Python helper cleanly before SIGTERM", pythonProc.stdinClosed)
         assertFalse("Clean stdin-EOF exit must not require SIGTERM destroy()", pythonProc.destroyed)
@@ -228,11 +228,11 @@ class Wave6BDesktopOsIntegrationTest {
                 },
             ),
         )
-        dualLinuxInhibitor.acquire()
+        dualLinuxInhibitor.setPlaybackActive(true)
         assertTrue(dualLinuxInhibitor.isInhibited)
         assertTrue(dualCommands.any { it.first() == "systemd-inhibit" })
         assertTrue(dualCommands.any { it.first() == "python3" })
-        dualLinuxInhibitor.release()
+        dualLinuxInhibitor.setPlaybackActive(false)
         assertFalse(dualLinuxInhibitor.isInhibited)
         assertTrue(dualSystemdProc.stdinClosed)
         assertTrue(dualPythonProc.stdinClosed)
@@ -627,23 +627,6 @@ class Wave6BDesktopOsIntegrationTest {
                 bridge.close()
                 engine.shutdown()
             }
-
-            // IdleCursorController ~3s auto-hide and immediate restore
-            var clock = 10_000L
-            val cursorCtrl = IdleCursorController(idleTimeoutMs = 3_000L, nowMs = { clock })
-            assertFalse(cursorCtrl.updatePlaybackContext(fullscreen = true, playbackActive = true, timestampMs = clock))
-            clock += 2_900L
-            assertFalse(cursorCtrl.evaluate(clock))
-            clock += 100L
-            assertTrue(cursorCtrl.evaluate(clock))
-            // Mouse motion restores immediately
-            assertTrue(cursorCtrl.onUserActivity(clock))
-            assertFalse(cursorCtrl.isCursorHidden)
-            // Exit fullscreen restores immediately
-            clock += 3_500L
-            assertTrue(cursorCtrl.evaluate(clock))
-            assertFalse(cursorCtrl.updatePlaybackContext(fullscreen = false, playbackActive = true, timestampMs = clock))
-            assertFalse(cursorCtrl.isCursorHidden)
 
             // Single-instance lock + loopback wakeup socket
             val raisedLatch = CountDownLatch(1)

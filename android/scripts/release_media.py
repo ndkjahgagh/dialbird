@@ -1,8 +1,10 @@
 """Verify the native media and localization contents of Dialbird release archives."""
+import argparse
 import base64
 import io
 import json
 import re
+import sys
 import zipfile
 from collections import Counter
 from pathlib import Path, PurePosixPath
@@ -11,15 +13,16 @@ from pathlib import Path, PurePosixPath
 _GPL_MARKERS_CONFIG = Path(__file__).resolve().with_name("gpl-prohibited-markers.json")
 
 
-def _load_forbidden_native_markers() -> tuple[bytes, ...]:
+def _load_gpl_markers_config() -> tuple[tuple[bytes, ...], frozenset[str]]:
     data = json.loads(_GPL_MARKERS_CONFIG.read_text(encoding="utf-8"))
     markers = tuple(item.encode("ascii") for item in data["forbidden_gpl_markers"])
     if not markers:
         raise ValueError(f"Empty forbidden_gpl_markers in {_GPL_MARKERS_CONFIG}")
-    return markers
+    foreign = frozenset(name.casefold() for name in data.get("foreign_windows_offer_files", ()))
+    return markers, foreign
 
 
-FORBIDDEN_NATIVE_MARKERS = _load_forbidden_native_markers()
+FORBIDDEN_NATIVE_MARKERS, FOREIGN_WINDOWS_OFFER_FILES = _load_gpl_markers_config()
 FORBIDDEN_NATIVE_MARKERS_LOWER = tuple(m.lower() for m in FORBIDDEN_NATIVE_MARKERS)
 ENABLED_FEATURES_RE = re.compile(rb"List of enabled features:\s*([^\x00\r\n]+)")
 MPV_CONFIGURATION_RE = re.compile(rb"Configuration:\s*([^\x00\r\n]+)")
@@ -184,3 +187,37 @@ def verify_archive(archive, package, allow_custom_seed=False):
     print(f"{package.name}: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items())))
     for name, literal in sorted(metadata):
         print(f"  {name}: {literal}")
+
+
+def scan_native_files(paths: list[Path]) -> int:
+    if not paths:
+        raise ValueError("No native files supplied to scan")
+    for path in paths:
+        if not path.is_file():
+            raise ValueError(f"Native library not found: {path}")
+        hits = find_forbidden_markers(path.read_bytes(), filename=path.name)
+        if hits:
+            raise ValueError(f"{path}: prohibited media markers or missing LGPL evidence {hits}")
+    print(f"LGPL native marker scan passed across {len(paths)} file(s).")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--scan-files",
+        type=Path,
+        nargs="+",
+        required=True,
+        metavar="FILE",
+        help="Scan native binaries on disk for prohibited GPL/nonfree markers and libmpv -Dgpl=false",
+    )
+    args = parser.parse_args(argv)
+    return scan_native_files(args.scan_files)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as exc:
+        sys.exit(str(exc))

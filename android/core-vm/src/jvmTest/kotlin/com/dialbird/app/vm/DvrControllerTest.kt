@@ -38,10 +38,9 @@ import com.dialbird.app.vm.core.DvrScheduleErrorReason
 import com.dialbird.app.vm.core.DvrScheduleRejectedException
 import com.dialbird.app.vm.core.DvrScheduleUnavailableException
 import com.dialbird.app.vm.core.SmbDvrSecretStore
-import com.dialbird.app.vm.core.Strings
-import com.dialbird.app.vm.core.VmPluralKey
+import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.VmStringKey
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vm.dvr.RecurringSchedule
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,7 +51,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
@@ -90,12 +88,6 @@ class DvrControllerTest {
         trackedOkClients.forEach { it.shutdownForTest() }
         trackedOkClients.clear()
         Dispatchers.resetMain()
-    }
-
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
     }
 
     private class FakeHost : DvrHost {
@@ -169,14 +161,9 @@ class DvrControllerTest {
         override fun clearSmbDvrConfig() { cleared++; cfg = SmbDvrConfig() }
     }
 
-    private object FakeStrings : Strings {
-        override fun str(key: VmStringKey, vararg args: Any) = if (args.isEmpty()) "${key.name}" else "${key.name}:${args.joinToString(",")}"
-        override fun quantity(key: VmPluralKey, count: Int, vararg args: Any) = "${key.name}#$count"
-    }
-
     private class Env(
         val c: DvrController,
-        val ui: FakeUi,
+        val ui: TestUiStateAccess,
         val host: FakeHost,
         val platform: FakePlatform,
         val secrets: FakeSecrets,
@@ -185,7 +172,7 @@ class DvrControllerTest {
 
     private fun TestScope.env(initial: MainUiState = MainUiState(), secrets: FakeSecrets = FakeSecrets()): Env {
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
-        val ui = FakeUi(initial); val host = FakeHost(); val platform = FakePlatform()
+        val ui = TestUiStateAccess(initial); val host = FakeHost(); val platform = FakePlatform()
         val toasts = ToastController(parent, mainImmediate = dispatcher)
         val c = DvrController(
             parent = parent,
@@ -196,7 +183,7 @@ class DvrControllerTest {
             dbProvider = { error("Room must not be touched by these paths") },
             configMutex = Mutex(),
             toasts = toasts,
-            strings = FakeStrings,
+            strings = KeyTokenStrings,
             ioDispatcher = dispatcher,
             mainImmediate = dispatcher,
             nowMs = { NOW_MS },
@@ -245,13 +232,13 @@ class DvrControllerTest {
         val parent = CoroutineScope(SupervisorJob() + mainDisp)
         val saved = recording().copy(status = Recording.COMPLETE)
         val initial = MainUiState(recordings = listOf(saved))
-        val ui = FakeUi(initial)
+        val ui = TestUiStateAccess(initial)
         val owner = initial.activeProfile.id
         val prefs = InMemoryPreferencesStore()
         val platform = FakePlatform()
         val controller = DvrController(
             parent, ui, FakeHost(), platform, FakeSecrets(), { db }, Mutex(),
-            ToastController(parent, mainImmediate = mainDisp), FakeStrings,
+            ToastController(parent, mainImmediate = mainDisp), KeyTokenStrings,
             ioDispatcher = Dispatchers.IO, mainImmediate = mainDisp,
         )
         suspend fun trash(hide: Boolean) = controller.setLocalTrashed(prefs, owner, saved, hide)
@@ -835,7 +822,7 @@ class DvrControllerTest {
             id = "disp", name = "Dispatcharr", sourceType = SourceType.DISPATCHARR.name,
             classificationMode = "CURATED_PASSTHROUGH", enabled = true,
         )
-        val ui = FakeUi(MainUiState(sources = listOf(source), rewindOnResumeSec = 0))
+        val ui = TestUiStateAccess(MainUiState(sources = listOf(source), rewindOnResumeSec = 0))
         val profile = ui.value.activeProfile.id
         val secrets = InMemorySecretStore().apply {
             setSecrets("disp", SourceSecrets(dispatcharrUrl = "https://server.invalid", dispatcharrApiToken = "fixture"))
@@ -857,7 +844,7 @@ class DvrControllerTest {
         }.build())
         val controller = DvrController(
             parent, ui, FakeHost(), FakePlatform(), FakeSecrets(), { db }, Mutex(),
-            ToastController(parent, mainImmediate = mainDisp), FakeStrings,
+            ToastController(parent, mainImmediate = mainDisp), KeyTokenStrings,
             ioDispatcher = Dispatchers.IO, mainImmediate = mainDisp,
             sourceSecretProvider = secrets, dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
         )
@@ -975,7 +962,7 @@ class DvrControllerTest {
         try {
             val blockedCh = channel("c-blocked").copy(sourceId = "disp-1", title = "Blocked Sports", bucket = "Adult")
             val allowedCh = channel("c-allowed").copy(sourceId = "disp-1", title = "Allowed News", bucket = "News")
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     parent = ParentRules(enabled = true, unlocked = false, groups = setOf("Adult")),
                     sources = listOf(
@@ -1010,7 +997,7 @@ class DvrControllerTest {
                 dbProvider = { error("no Room needed") },
                 configMutex = Mutex(),
                 toasts = ToastController(parent, mainImmediate = mainDisp),
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,
                 nowMs = { NOW_MS },
@@ -1109,7 +1096,7 @@ class DvrControllerTest {
         }.build())
         val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dvr-disp-stop-main")
         val parent = CoroutineScope(SupervisorJob() + mainDisp)
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 sources = listOf(
                     PlaylistSourceEntity(
@@ -1122,7 +1109,7 @@ class DvrControllerTest {
         val toasts = ToastController(parent, mainImmediate = mainDisp)
         val c = DvrController(
             parent = parent, ui = ui, host = FakeHost(), platform = FakePlatform(), secretStore = FakeSecrets(),
-            dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = FakeStrings,
+            dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = KeyTokenStrings,
             ioDispatcher = Dispatchers.IO, mainImmediate = mainDisp, nowMs = { NOW_MS },
             sourceSecretProvider = secretsProvider, dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
         )
@@ -1203,11 +1190,11 @@ class DvrControllerTest {
             id = "disp-1", name = "Dispatcharr", sourceType = SourceType.DISPATCHARR.name,
             classificationMode = "CURATED_PASSTHROUGH", enabled = true,
         )
-        val ui = FakeUi(MainUiState(sources = listOf(source)))
+        val ui = TestUiStateAccess(MainUiState(sources = listOf(source)))
         val c = DvrController(
             parent = parent, ui = ui, host = FakeHost(), platform = FakePlatform(), secretStore = FakeSecrets(),
             dbProvider = { error("no Room needed") }, configMutex = Mutex(),
-            toasts = ToastController(parent, mainImmediate = mainDisp), strings = FakeStrings,
+            toasts = ToastController(parent, mainImmediate = mainDisp), strings = KeyTokenStrings,
             ioDispatcher = Dispatchers.IO, mainImmediate = mainDisp, nowMs = { NOW_MS },
             sourceSecretProvider = secretsProvider, dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
         )
@@ -1275,7 +1262,7 @@ class DvrControllerTest {
 
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
         val ch = channel("c-live").copy(sourceId = "disp-1", title = "Sports HD", tvgId = "sports.hd", tvgIdLower = "sports.hd")
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 sources = listOf(
                     PlaylistSourceEntity(
@@ -1306,7 +1293,7 @@ class DvrControllerTest {
             dbProvider = { error("no Room needed") },
             configMutex = Mutex(),
             toasts = ToastController(parent, mainImmediate = dispatcher),
-            strings = FakeStrings,
+            strings = KeyTokenStrings,
             ioDispatcher = dispatcher,
             mainImmediate = dispatcher,
             nowMs = { now.get() },
@@ -1404,7 +1391,7 @@ class DvrControllerTest {
                 ),
             )
 
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     allEnabledChannels = listOf(ch),
                     sources = db.playlistSourceDao().getAll(),
@@ -1432,7 +1419,7 @@ class DvrControllerTest {
                 dbProvider = { db },
                 configMutex = Mutex(),
                 toasts = ToastController(parent, mainImmediate = mainDisp),
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,
                 nowMs = {
@@ -1479,14 +1466,14 @@ class DvrControllerTest {
             val toasts = ToastController(parent, mainImmediate = mainDisp)
             val c = DvrController(
                 parent = parent,
-                ui = FakeUi(MainUiState()),
+                ui = TestUiStateAccess(MainUiState()),
                 host = FakeHost(),
                 platform = FakePlatform(),
                 secretStore = FakeSecrets(),
                 dbProvider = { db },
                 configMutex = Mutex(),
                 toasts = toasts,
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,
                 nowMs = { NOW_MS },
@@ -1534,14 +1521,14 @@ class DvrControllerTest {
             db.autoDvrRuleDao().upsert(original)
             val c = DvrController(
                 parent = parent,
-                ui = FakeUi(MainUiState(autoDvrRules = listOf(original))),
+                ui = TestUiStateAccess(MainUiState(autoDvrRules = listOf(original))),
                 host = FakeHost(),
                 platform = FakePlatform(),
                 secretStore = FakeSecrets(),
                 dbProvider = { db },
                 configMutex = Mutex(),
                 toasts = ToastController(parent, mainImmediate = mainDisp),
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,
                 nowMs = { NOW_MS },
@@ -1631,14 +1618,14 @@ class DvrControllerTest {
             onToasts(toasts)
             val c = DvrController(
                 parent = parent,
-                ui = FakeUi(MainUiState(allEnabledChannels = listOf(ch), sources = db.playlistSourceDao().getAll())),
+                ui = TestUiStateAccess(MainUiState(allEnabledChannels = listOf(ch), sources = db.playlistSourceDao().getAll())),
                 host = FakeHost(),
                 platform = platform,
                 secretStore = FakeSecrets(),
                 dbProvider = { db },
                 configMutex = Mutex(),
                 toasts = toasts,
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,
                 nowMs = { NOW_MS },
@@ -1929,11 +1916,11 @@ class DvrControllerTest {
             classificationMode = "CURATED_PASSTHROUGH",
             enabled = true,
         )
-        val ui = FakeUi(MainUiState(sources = listOf(src)))
+        val ui = TestUiStateAccess(MainUiState(sources = listOf(src)))
         val toasts = ToastController(parent, mainImmediate = mainDisp)
         val c = DvrController(
             parent = parent, ui = ui, host = FakeHost(), platform = FakePlatform(), secretStore = FakeSecrets(),
-            dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = FakeStrings,
+            dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = KeyTokenStrings,
             ioDispatcher = Dispatchers.IO, mainImmediate = mainDisp, nowMs = { NOW_MS },
             sourceSecretProvider = secretsProvider, dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
         )
@@ -2022,11 +2009,11 @@ class DvrControllerTest {
         val host = FakeHost().apply { raw[channel.channelId] = channel }
         val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dvr-disp-jwt-main")
         val parent = CoroutineScope(SupervisorJob() + mainDisp)
-        val ui = FakeUi(MainUiState(sources = listOf(src), allEnabledChannels = listOf(channel)))
+        val ui = TestUiStateAccess(MainUiState(sources = listOf(src), allEnabledChannels = listOf(channel)))
         val toasts = ToastController(parent, mainImmediate = mainDisp)
         val c = DvrController(
             parent = parent, ui = ui, host = host, platform = FakePlatform(), secretStore = FakeSecrets(),
-            dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = FakeStrings,
+            dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = KeyTokenStrings,
             ioDispatcher = Dispatchers.IO, mainImmediate = mainDisp, nowMs = { NOW_MS },
             sourceSecretProvider = secretsProvider, dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
         )
@@ -2068,7 +2055,7 @@ class DvrControllerTest {
         }
         val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("dvr-disp-fallback-main")
         val parent = CoroutineScope(SupervisorJob() + mainDisp)
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 activeProfile = UserProfileEntity(id = "kids", name = "Kids", isKidsProfile = true, allowedGroupsJson = """["Kids"]"""),
                 allEnabledChannels = listOf(allowedCh, blockedCh),
@@ -2077,7 +2064,7 @@ class DvrControllerTest {
         val toasts = ToastController(parent, mainImmediate = mainDisp)
         val c = DvrController(
             parent = parent, ui = ui, host = host, platform = FakePlatform(), secretStore = FakeSecrets(),
-            dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = FakeStrings,
+            dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = KeyTokenStrings,
             ioDispatcher = Dispatchers.IO, mainImmediate = mainDisp, nowMs = { NOW_MS },
         )
         try {

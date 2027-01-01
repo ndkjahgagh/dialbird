@@ -198,15 +198,12 @@ class D05D06RecordingAndReminderHardeningTest {
         val prefs = InMemorySharedPreferences()
         val ctx = PrefsContext(prefs)
 
-        assertFalse(RecordingScheduler.needsRecordingReconcile(ctx))
         assertNull(RecordingScheduler.readPendingReconcileAction(ctx))
 
         RecordingScheduler.markNeedsRecordingReconcile(ctx, Intent.ACTION_BOOT_COMPLETED)
-        assertTrue(RecordingScheduler.needsRecordingReconcile(ctx))
         assertEquals(Intent.ACTION_BOOT_COMPLETED, RecordingScheduler.readPendingReconcileAction(ctx))
 
         RecordingScheduler.clearNeedsRecordingReconcile(ctx)
-        assertFalse(RecordingScheduler.needsRecordingReconcile(ctx))
         assertNull(RecordingScheduler.readPendingReconcileAction(ctx))
 
         assertTrue(RecordingReconcileWorker.shouldUseExpeditedReconcile(Build.VERSION_CODES.S))

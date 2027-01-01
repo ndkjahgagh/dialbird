@@ -196,7 +196,7 @@ struct ProfilePickerSheet: View {
                         } label: {
                             DialbirdSurfaceCard(isSelected: isActive, padding: 16) {
                                 VStack(spacing: 10) {
-                                    profileAvatar(profile, size: 58)
+                                    RailAvatar(name: profile.name, color: profile.avatarColor, size: 58)
                                     Text(profile.name)
                                         .font(DialbirdTheme.font(15, weight: .bold))
                                         .foregroundStyle(theme.textPrimary)
@@ -239,7 +239,7 @@ struct ProfilePickerSheet: View {
         Form {
             Section {
                 HStack(spacing: 12) {
-                    profileAvatar(target, size: 44)
+                    RailAvatar(name: target.name, color: target.avatarColor, size: 44)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(target.name)
                             .font(DialbirdTheme.font(16, weight: .bold))
@@ -350,7 +350,7 @@ struct ProfilePickerSheet: View {
                 Section(model.loc("profile_list_header")) {
                     ForEach(st.profiles, id: \.id) { profile in
                         HStack(spacing: 12) {
-                            profileAvatar(profile, size: 36)
+                            RailAvatar(name: profile.name, color: profile.avatarColor, size: 36)
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
                                     Text(profile.name)
@@ -505,19 +505,6 @@ struct ProfilePickerSheet: View {
         }
     }
 
-    @ViewBuilder
-    private func profileAvatar(_ profile: UserProfileEntity, size: CGFloat) -> some View {
-        let initial = String(profile.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased()
-        ZStack {
-            Circle()
-                .fill(DialbirdTheme.color(hex: profile.avatarColor))
-            Text(initial.isEmpty ? "D" : initial)
-                .font(DialbirdTheme.font(size * 0.42, weight: .bold))
-                .foregroundStyle(DialbirdTheme.usesDarkForeground(hex: profile.avatarColor) ? Color.black : Color.white)
-        }
-        .frame(width: size, height: size)
-    }
-
     private func handleProfileTap(_ profile: UserProfileEntity, state st: MainUiState) {
         if profile.id == st.activeProfile.id && !st.isProfileSelectionRequired {
             model.dismissProfilePicker()
@@ -597,7 +584,7 @@ struct ProfilePickerSheet: View {
         Form {
             Section {
                 HStack(spacing: 12) {
-                    profileAvatar(target, size: 44)
+                    RailAvatar(name: target.name, color: target.avatarColor, size: 44)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(target.name)
                             .font(DialbirdTheme.font(16, weight: .bold))

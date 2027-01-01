@@ -368,46 +368,11 @@ final class AppleSmbAndDvrTests: XCTestCase {
         XCTAssertNil(httpFallbackPlan.activeFallbackUrl)
         XCTAssertTrue(httpFallbackPlan.fallbackAttempted)
 
-        let baseCfg = SlotPlaybackConfig(
+        let baseCfg = AppleTestFixtures.makeSlotConfig(
             channelId: "rk_1",
             isLive: false,
-            isMultiView: false,
-            forcedFormat: .auto,
-            playWhenReady: true,
             startPositionMs: KotlinLong(value: 10_000),
-            isVodReplay: false,
-            bypassVodDiskCache: true,
-            preserveTrackOverrides: false,
-            preferExtensionAudio: false,
-            enableMediaSession: true,
-            engineConfig: PlayerEngineConfig(
-                liveBufferProfile: .normal,
-                audioOutputMode: .auto,
-                videoDecoderMode: .hardware,
-                abrPolicy: .autoAbr,
-                tunneledPlayback: false,
-                stereoDownmix: false,
-                afrMode: .seamlessOnly,
-                audioSyncOffsetMs: 0,
-                multiViewTileCount: 1,
-                liveBackBufferMs: 0,
-                liveTimeshiftSec: 0,
-                broadcastLoudnessMode: .off,
-                audioGainPercent: 100,
-                playbackEnginePreference: .auto,
-                doviProfile7Mode: DoviProfile7Mode.companion.fromString(raw: "CONVERT_TO_8_1"),
-                pgsHdrBrightnessPercent: 70,
-                useLibassForAss: true,
-                forceTrueHdPassthrough: false,
-                plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
-                plexSubtitlePolicy: .clientSideNeverBurn
-            ),
-            aspectMode: .fit,
-            videoDecoderOverride: nil,
-            loudnessMode: .off,
-            backupDnsAttempted: false,
-            externalSubtitles: [],
-            subtitlesDisabled: false
+            enableMediaSession: true
         )
         let resumed = ApplePlexSmbPlaybackPlanner.copyConfig(baseCfg, resumePositionMs: 42_000)
         XCTAssertEqual(resumed.startPositionMs?.int64Value, 42_000)
@@ -828,7 +793,7 @@ final class AppleSmbAndDvrTests: XCTestCase {
             // A loaded simulator may need more than one interval to bind a fresh port.
             var raw: String?
             for _ in 0..<5 {
-                raw = client.playbackLoopbackUrl(recordingId: "rec-42", partIndex: 0)
+                raw = client.playbackManifest(recordingId: "rec-42", item: nil, count: 1, expectedServer: record)?.first?.streamUrl
                 if raw != nil { break }
             }
             let text = try XCTUnwrap(raw, "Companion loopback listener did not become ready")
@@ -841,7 +806,7 @@ final class AppleSmbAndDvrTests: XCTestCase {
         let firstLoopUrl = try registeredPartZero()
         var stalePairing = record
         stalePairing.bearerToken = "previous"
-        XCTAssertNil(client.playbackLoopbackUrl(recordingId: "rec-42", expectedServer: stalePairing))
+        XCTAssertNil(client.playbackManifest(recordingId: "rec-42", item: nil, count: 1, expectedServer: stalePairing))
         XCTAssertTrue(client.isRegisteredLoopbackUrl(firstLoopUrl))
 
         var replayLocked = false
@@ -851,33 +816,11 @@ final class AppleSmbAndDvrTests: XCTestCase {
             smbSecretProvider: { nil },
             isCompanionReplayLockedProvider: { replayLocked }
         )
-        let activeCompanionRec = Recording(
+        let activeCompanionRec = AppleTestFixtures.makeRecording(
             id: "rec-42",
-            channelId: "ch-1",
-            sourceId: "src-1",
-            channelTitle: "News",
-            groupKey: "grp",
-            feedKey: "feed",
             title: "Live Bulletin",
-            startMs: 1_000,
-            endMs: 2_000,
             status: Recording.Companion.shared.ACTIVE,
-            detail: "",
-            safDocumentUri: nil,
-            prePaddingMinutes: 0,
-            postPaddingMinutes: 0,
-            detailCode: nil,
-            smbRelativePath: nil,
-            adMarkersJson: nil,
-            failoverCount: 0,
-            originDevice: "Windows Companion",
-            smbTargetId: nil,
-            contentRating: "",
-            autoRuleId: nil,
-            userOverridden: false,
-            programUid: "",
-            alarmRevision: 0,
-            appliedAlarmRevision: 0
+            originDevice: "Windows Companion"
         )
         XCTAssertTrue(bridge.isChasePlayReady(item: activeCompanionRec))
         // Use explicit part metadata so this test never probes the dummy LAN server.
@@ -944,33 +887,11 @@ final class AppleSmbAndDvrTests: XCTestCase {
         )
 
         func makeRec(id: String, status: String, originDevice: String?, smbPath: String? = nil) -> Recording {
-            Recording(
+            AppleTestFixtures.makeRecording(
                 id: id,
-                channelId: "ch-1",
-                sourceId: "src-1",
-                channelTitle: "News",
-                groupKey: "grp",
-                feedKey: "feed",
-                title: "Evening News",
-                startMs: 1_000,
-                endMs: 2_000,
                 status: status,
-                detail: "",
-                safDocumentUri: nil,
-                prePaddingMinutes: 0,
-                postPaddingMinutes: 0,
-                detailCode: nil,
                 smbRelativePath: smbPath,
-                adMarkersJson: nil,
-                failoverCount: 0,
-                originDevice: originDevice,
-                smbTargetId: nil,
-                contentRating: "",
-                autoRuleId: nil,
-                userOverridden: false,
-                programUid: "",
-                alarmRevision: 0,
-                appliedAlarmRevision: 0
+                originDevice: originDevice
             )
         }
 

@@ -7,7 +7,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -68,8 +67,6 @@ import com.dialbird.app.ui.settings.UserSyncSettingsCard
 import com.dialbird.app.ui.settings.rememberUserSyncDrafts
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.CinemaGlassLightPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.resolveChannelLogoPlateColor
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.a11y_next_part
@@ -266,19 +263,15 @@ class SharedUiRemediationTest {
         )
 
         val offlineLabel = runBlocking { getString(Res.string.common_offline) }
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
-                    Box(Modifier.size(width = 500.dp, height = 160.dp)) {
-                        ChannelGuideRow(
-                            channel = ch,
-                            programs = listOf(prog),
-                            nowSec = 1_500L,
-                            isUnhealthy = true,
-                            onClick = {},
-                        )
-                    }
-                }
+        setDialbirdContent(palette = CinemaGlassLightPalette) {
+            Box(Modifier.size(width = 500.dp, height = 160.dp)) {
+                ChannelGuideRow(
+                    channel = ch,
+                    programs = listOf(prog),
+                    nowSec = 1_500L,
+                    isUnhealthy = true,
+                    onClick = {},
+                )
             }
         }
         waitForIdle()
@@ -403,22 +396,16 @@ class SharedUiRemediationTest {
         )
 
         var singleDismissed = false
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        ProfilePickerDialog(
-                            state = MainUiState(
-                                activeProfile = adult,
-                                profiles = listOf(adult),
-                                showProfilePicker = true,
-                            ),
-                            onSwitchProfile = { _, _, _ -> true },
-                            onDismiss = { singleDismissed = true },
-                        )
-                    }
-                }
-            }
+        setDialbirdContent {
+            ProfilePickerDialog(
+                state = MainUiState(
+                    activeProfile = adult,
+                    profiles = listOf(adult),
+                    showProfilePicker = true,
+                ),
+                onSwitchProfile = { _, _, _ -> true },
+                onDismiss = { singleDismissed = true },
+            )
         }
         waitForIdle()
         assertTrue("Single-profile household should auto-skip ProfilePickerDialog", singleDismissed)
@@ -438,25 +425,19 @@ class SharedUiRemediationTest {
             isKidsProfile = true,
         )
         var switchCalls = 0
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        ProfilePickerDialog(
-                            state = MainUiState(
-                                activeProfile = kids,
-                                profiles = listOf(adult, kids),
-                                showProfilePicker = true,
-                            ),
-                            onSwitchProfile = { _, _, _ ->
-                                switchCalls++
-                                true
-                            },
-                            onDismiss = {},
-                        )
-                    }
-                }
-            }
+        setDialbirdContent {
+            ProfilePickerDialog(
+                state = MainUiState(
+                    activeProfile = kids,
+                    profiles = listOf(adult, kids),
+                    showProfilePicker = true,
+                ),
+                onSwitchProfile = { _, _, _ ->
+                    switchCalls++
+                    true
+                },
+                onDismiss = {},
+            )
         }
         val pickerTitle = runBlocking { getString(Res.string.profiles_picker_title) }
         val unlockKidsTitle = runBlocking { getString(Res.string.profiles_kids_exit_pin_title) }
@@ -478,20 +459,16 @@ class SharedUiRemediationTest {
             JellyfinMediaSegment(id = "seg-intro", type = MediaSegmentType.INTRO, startMs = 1_000L, endMs = 30_000L),
         )
         var skipClicks = 0
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    Box(Modifier.size(640.dp, 360.dp)) {
-                        PlayerSkipSegmentOverlay(
-                            segment = activeSegment,
-                            showOsd = false,
-                            isTvDevice = false,
-                            localOsdInteractive = false,
-                            restoreSurfaceFocus = null,
-                            onSkipSegment = { skipClicks++ },
-                        )
-                    }
-                }
+        setDialbirdContent {
+            Box(Modifier.size(640.dp, 360.dp)) {
+                PlayerSkipSegmentOverlay(
+                    segment = activeSegment,
+                    showOsd = false,
+                    isTvDevice = false,
+                    localOsdInteractive = false,
+                    restoreSurfaceFocus = null,
+                    onSkipSegment = { skipClicks++ },
+                )
             }
         }
         waitForIdle()
@@ -524,22 +501,16 @@ class SharedUiRemediationTest {
         var selectedStart = -1L
         var selectedMinutes = -1
         val fixedNowSec = 1_700_000_000L
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        GoBackToCatchupDialog(
-                            channelTitle = "News HD",
-                            nowEpochSecProvider = { fixedNowSec },
-                            onSelectLookback = { startEpochSec, durationMinutes ->
-                                selectedStart = startEpochSec
-                                selectedMinutes = durationMinutes
-                            },
-                            onDismiss = {},
-                        )
-                    }
-                }
-            }
+        setDialbirdContent {
+            GoBackToCatchupDialog(
+                channelTitle = "News HD",
+                nowEpochSecProvider = { fixedNowSec },
+                onSelectLookback = { startEpochSec, durationMinutes ->
+                    selectedStart = startEpochSec
+                    selectedMinutes = durationMinutes
+                },
+                onDismiss = {},
+            )
         }
         waitForIdle()
         onNodeWithText(label15m).assertIsDisplayed()
@@ -564,40 +535,34 @@ class SharedUiRemediationTest {
         val syncNowLabel = runBlocking { getString(Res.string.settings_user_sync_now_btn) }
         var testClicks = 0
         var syncClicks = 0
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        Box(Modifier.size(960.dp, 900.dp).verticalScroll(rememberScrollState())) {
-                            UserSyncSettingsCard(
-                                syncConfig = UserSyncConfig(
-                                    enabled = true,
-                                    backend = UserSyncBackend.WEBDAV,
-                                    webDavBaseUrl = "https://nas.example.invalid/dav",
-                                ),
-                                syncStatus = UserSyncStatus(
-                                    isConfigured = true,
-                                    lastSyncEpochMs = 1_700_000_000_000L,
-                                    lastSyncSummary = "Synced 2 profiles",
-                                    lastSyncError = null,
-                                ),
-                                smbDvr = SmbDvrUiState(),
-                                activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                use24HourTime = true,
-                                activeLocale = Locale.ENGLISH,
-                                onConfigureSmbDvr = {},
-                                onSaveSyncConfig = { _, _, _ -> true },
-                                onTestConnection = { testClicks++ },
-                                onSyncNow = { syncClicks++ },
-                                syncPinOwner = null,
-                                hasParentOrAdminPin = false,
-                                onConfirmProfileSync = { _, _ -> error("No profile changes pending") },
-                                onDismissProfileSync = {},
-                                onClearSync = {},
-                            )
-                        }
-                    }
-                }
+        setDialbirdContent {
+            Box(Modifier.size(960.dp, 900.dp).verticalScroll(rememberScrollState())) {
+                UserSyncSettingsCard(
+                    syncConfig = UserSyncConfig(
+                        enabled = true,
+                        backend = UserSyncBackend.WEBDAV,
+                        webDavBaseUrl = "https://nas.example.invalid/dav",
+                    ),
+                    syncStatus = UserSyncStatus(
+                        isConfigured = true,
+                        lastSyncEpochMs = 1_700_000_000_000L,
+                        lastSyncSummary = "Synced 2 profiles",
+                        lastSyncError = null,
+                    ),
+                    smbDvr = SmbDvrUiState(),
+                    activeTimeZone = TimeZone.getTimeZone("UTC"),
+                    use24HourTime = true,
+                    activeLocale = Locale.ENGLISH,
+                    onConfigureSmbDvr = {},
+                    onSaveSyncConfig = { _, _, _ -> true },
+                    onTestConnection = { testClicks++ },
+                    onSyncNow = { syncClicks++ },
+                    syncPinOwner = null,
+                    hasParentOrAdminPin = false,
+                    onConfirmProfileSync = { _, _ -> error("No profile changes pending") },
+                    onDismissProfileSync = {},
+                    onClearSync = {},
+                )
             }
         }
         waitForIdle()
@@ -621,40 +586,34 @@ class SharedUiRemediationTest {
         val approval = mutableListOf<Pair<String?, Long>>()
         val dismissals = mutableListOf<Long>()
         var reviewId by mutableStateOf(11L)
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        Box(Modifier.size(960.dp, 900.dp).verticalScroll(rememberScrollState())) {
-                            UserSyncSettingsCard(
-                                syncConfig = UserSyncConfig(),
-                                syncStatus = UserSyncStatus(
-                                    isConfigured = true,
-                                    pendingParentalReviewId = reviewId,
-                                    pendingParentalRelaxations = listOf(
-                                        SyncParentalRelaxation("kids", "Junior", SyncParentalRelaxationKind.DELETE_KIDS_PROFILE),
-                                    ),
-                                ),
-                                smbDvr = SmbDvrUiState(),
-                                activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                use24HourTime = true,
-                                activeLocale = Locale.ENGLISH,
-                                onConfigureSmbDvr = {},
-                                onSaveSyncConfig = { _, _, _ -> false },
-                                onTestConnection = {},
-                                onSyncNow = { error("Approval is separate from Sync Now") },
-                                syncPinOwner = null,
-                                hasParentOrAdminPin = true,
-                                onConfirmProfileSync = { submitted, id ->
-                                    approval += submitted to id
-                                    UserSyncResult.Failed("Try a different PIN")
-                                },
-                                onDismissProfileSync = { dismissals += it },
-                                onClearSync = { error("Dismiss must leave the configuration intact") },
-                            )
-                        }
-                    }
-                }
+        setDialbirdContent {
+            Box(Modifier.size(960.dp, 900.dp).verticalScroll(rememberScrollState())) {
+                UserSyncSettingsCard(
+                    syncConfig = UserSyncConfig(),
+                    syncStatus = UserSyncStatus(
+                        isConfigured = true,
+                        pendingParentalReviewId = reviewId,
+                        pendingParentalRelaxations = listOf(
+                            SyncParentalRelaxation("kids", "Junior", SyncParentalRelaxationKind.DELETE_KIDS_PROFILE),
+                        ),
+                    ),
+                    smbDvr = SmbDvrUiState(),
+                    activeTimeZone = TimeZone.getTimeZone("UTC"),
+                    use24HourTime = true,
+                    activeLocale = Locale.ENGLISH,
+                    onConfigureSmbDvr = {},
+                    onSaveSyncConfig = { _, _, _ -> false },
+                    onTestConnection = {},
+                    onSyncNow = { error("Approval is separate from Sync Now") },
+                    syncPinOwner = null,
+                    hasParentOrAdminPin = true,
+                    onConfirmProfileSync = { submitted, id ->
+                        approval += submitted to id
+                        UserSyncResult.Failed("Try a different PIN")
+                    },
+                    onDismissProfileSync = { dismissals += it },
+                    onClearSync = { error("Dismiss must leave the configuration intact") },
+                )
             }
         }
         waitForIdle()
@@ -684,38 +643,32 @@ class SharedUiRemediationTest {
         var nextSaveSucceeds = false
         val savedPasswords = mutableListOf<String?>()
 
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        Box(Modifier.size(960.dp, 900.dp).verticalScroll(rememberScrollState())) {
-                            UserSyncSettingsCard(
-                                syncConfig = UserSyncConfig(
-                                    enabled = true,
-                                    backend = UserSyncBackend.WEBDAV,
-                                    webDavBaseUrl = "https://nas.example.invalid/dav",
-                                ),
-                                syncStatus = UserSyncStatus(),
-                                smbDvr = SmbDvrUiState(),
-                                activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                use24HourTime = true,
-                                activeLocale = Locale.ENGLISH,
-                                onConfigureSmbDvr = {},
-                                onSaveSyncConfig = { _, pass, _ ->
-                                    savedPasswords += pass
-                                    nextSaveSucceeds
-                                },
-                                onTestConnection = {},
-                                onSyncNow = {},
-                                syncPinOwner = null,
-                                hasParentOrAdminPin = false,
-                                onConfirmProfileSync = { _, _ -> error("No profile changes pending") },
-                                onDismissProfileSync = {},
-                                onClearSync = {},
-                            )
-                        }
-                    }
-                }
+        setDialbirdContent {
+            Box(Modifier.size(960.dp, 900.dp).verticalScroll(rememberScrollState())) {
+                UserSyncSettingsCard(
+                    syncConfig = UserSyncConfig(
+                        enabled = true,
+                        backend = UserSyncBackend.WEBDAV,
+                        webDavBaseUrl = "https://nas.example.invalid/dav",
+                    ),
+                    syncStatus = UserSyncStatus(),
+                    smbDvr = SmbDvrUiState(),
+                    activeTimeZone = TimeZone.getTimeZone("UTC"),
+                    use24HourTime = true,
+                    activeLocale = Locale.ENGLISH,
+                    onConfigureSmbDvr = {},
+                    onSaveSyncConfig = { _, pass, _ ->
+                        savedPasswords += pass
+                        nextSaveSucceeds
+                    },
+                    onTestConnection = {},
+                    onSyncNow = {},
+                    syncPinOwner = null,
+                    hasParentOrAdminPin = false,
+                    onConfirmProfileSync = { _, _ -> error("No profile changes pending") },
+                    onDismissProfileSync = {},
+                    onClearSync = {},
+                )
             }
         }
         waitForIdle()
@@ -780,41 +733,39 @@ class SharedUiRemediationTest {
         val offLabel = runBlocking { getString(Res.string.common_off) }
         var resolvedOff = ""
         var resolvedLibass = ""
-        setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                resolvedOff = resolveStatsSubtitleRendererLabel(
-                    engineBackend = "libmpv",
-                    subtitleTracks = listOf(
-                        MediaTrackOption(
-                            groupIndex = 0,
-                            trackIndex = 0,
-                            label = "Off",
-                            language = "",
-                            isSelected = true,
-                            trackType = 3,
-                            trackId = "off",
-                        ),
+        setDialbirdContent {
+            resolvedOff = resolveStatsSubtitleRendererLabel(
+                engineBackend = "libmpv",
+                subtitleTracks = listOf(
+                    MediaTrackOption(
+                        groupIndex = 0,
+                        trackIndex = 0,
+                        label = "Off",
+                        language = "",
+                        isSelected = true,
+                        trackType = 3,
+                        trackId = "off",
                     ),
-                    useLibassForAss = true,
-                    pgsHdrBrightnessPercent = 100,
-                )
-                resolvedLibass = resolveStatsSubtitleRendererLabel(
-                    engineBackend = "libmpv",
-                    subtitleTracks = listOf(
-                        MediaTrackOption(
-                            groupIndex = 0,
-                            trackIndex = 1,
-                            label = "English",
-                            language = "en",
-                            isSelected = true,
-                            trackType = 3,
-                            trackId = "0:1",
-                        ),
+                ),
+                useLibassForAss = true,
+                pgsHdrBrightnessPercent = 100,
+            )
+            resolvedLibass = resolveStatsSubtitleRendererLabel(
+                engineBackend = "libmpv",
+                subtitleTracks = listOf(
+                    MediaTrackOption(
+                        groupIndex = 0,
+                        trackIndex = 1,
+                        label = "English",
+                        language = "en",
+                        isSelected = true,
+                        trackType = 3,
+                        trackId = "0:1",
                     ),
-                    useLibassForAss = true,
-                    pgsHdrBrightnessPercent = 100,
-                )
-            }
+                ),
+                useLibassForAss = true,
+                pgsHdrBrightnessPercent = 100,
+            )
         }
         waitForIdle()
         assertEquals(offLabel, resolvedOff)
@@ -823,10 +774,8 @@ class SharedUiRemediationTest {
 
     @Test
     fun profileAvatarBadgePreservesFullAstralEmojiGrapheme() = runComposeUiTest {
-        setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                ProfileAvatarBadge(name = "👶 Kids", avatarColorHex = "#38BDF8")
-            }
+        setDialbirdContent {
+            ProfileAvatarBadge(name = "👶 Kids", avatarColorHex = "#38BDF8")
         }
         waitForIdle()
         onNodeWithText("👶").assertIsDisplayed()

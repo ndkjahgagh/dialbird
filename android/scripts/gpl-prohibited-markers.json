@@ -2,7 +2,6 @@
   "schema_version": 1,
   "positive_lgpl_marker": "-Dgpl=false",
   "enabled_features_header": "List of enabled features:",
-  "mpv_configuration_header": "Configuration:",
   "forbidden_gpl_markers": [
     "--enable-gpl",
     "--enable-nonfree",

@@ -1,7 +1,5 @@
 package com.dialbird.app.ui
 
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.remember
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
@@ -13,9 +11,6 @@ import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import com.dialbird.app.sports.GameFeedOption
 import com.dialbird.app.ui.sports.BroadcastPickerDialog
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import java.util.Locale
 import kotlinx.coroutines.runBlocking
@@ -33,21 +28,12 @@ class MultiViewBroadcastPickerTest {
         var added = -1
         var watched = -1
         runDesktopComposeUiTest(width = 1280, height = 920) {
-            setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            BroadcastPickerDialog(
-                                title = "Home vs Away", feeds = feeds, recommendedIndex = 0, activeIndex = 0,
-                                isInPlayer = false, unhealthyIds = setOf("Offline"),
-                                onSelectFeed = { watched = it }, onAddToMultiView = { added = it }, onDismiss = {},
-                            )
-                        }
-                    }
-                }
+            setDialbirdContent(isTv = true) {
+                BroadcastPickerDialog(
+                    title = "Home vs Away", feeds = feeds, recommendedIndex = 0, activeIndex = 0,
+                    isInPlayer = false, unhealthyIds = setOf("Offline"),
+                    onSelectFeed = { watched = it }, onAddToMultiView = { added = it }, onDismiss = {},
+                )
             }
             waitForIdle()
             onNodeWithContentDescription("$add, Offline").assertDoesNotExist()

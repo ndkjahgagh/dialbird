@@ -40,10 +40,8 @@ import com.dialbird.app.vm.DvrHost
 import com.dialbird.app.vm.ToastController
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.SmbDvrSecretStore
-import com.dialbird.app.vm.core.Strings
-import com.dialbird.app.vm.core.UiStateAccess
-import com.dialbird.app.vm.core.VmPluralKey
-import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.core.KeyTokenStrings
+import com.dialbird.app.vm.core.TestUiStateAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -51,7 +49,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -560,12 +557,6 @@ class EpgAndNasScaleBenchmarkTest {
         }
     }
 
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
-
     private class CapturingDvrHost : DvrHost {
         val deletedProgress = CopyOnWriteArrayList<Triple<String, String, Long>>()
         override fun openSettings() = Unit
@@ -607,11 +598,6 @@ class EpgAndNasScaleBenchmarkTest {
         override fun clearSmbDvrConfig() { cfg = SmbDvrConfig() }
     }
 
-    private object StubStrings : Strings {
-        override fun str(key: VmStringKey, vararg args: Any) = key.name
-        override fun quantity(key: VmPluralKey, count: Int, vararg args: Any) = "${key.name}#$count"
-    }
-
     private class StubIndexSmbTransport(
         private val indexJson: String,
     ) : SmbPlatformTransport {
@@ -651,7 +637,7 @@ class EpgAndNasScaleBenchmarkTest {
         }
     }
 
-    private suspend fun awaitNasSyncIdle(parent: CoroutineScope, controller: DvrController, ui: FakeUi) {
+    private suspend fun awaitNasSyncIdle(parent: CoroutineScope, controller: DvrController, ui: TestUiStateAccess) {
         val existingJobs = parent.coroutineContext[Job]?.children?.flatMap { it.children }?.toSet().orEmpty()
         controller.syncSharedNasDvrLibrary(silent = true)
         val launched = parent.coroutineContext[Job]?.children?.flatMap { it.children }
@@ -714,7 +700,7 @@ class EpgAndNasScaleBenchmarkTest {
             .build()
         val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("nas-scale-m$deletedCount")
         val parent = CoroutineScope(SupervisorJob() + mainDisp)
-        val ui = FakeUi()
+        val ui = TestUiStateAccess()
         val host = CapturingDvrHost()
         var controller: DvrController? = null
         setSmbTestTransport(StubIndexSmbTransport(SmbSharedDvrIndex.encodeIndex(index)))
@@ -729,7 +715,7 @@ class EpgAndNasScaleBenchmarkTest {
                 dbProvider = { db },
                 configMutex = Mutex(),
                 toasts = ToastController(parent, mainImmediate = mainDisp),
-                strings = StubStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,
                 nowMs = { 1_700_010_000_000L },
@@ -821,13 +807,13 @@ class EpgAndNasScaleBenchmarkTest {
             assertNull(db.recordingDao().find(deletedIds.last()))
             assertTrue(
                 db.playbackProgressDao()
-                    .getByKeyAllProfiles(PlaybackProgressEntity.buildKey("recording", deletedIds.first()))
+                    .getByKeysAllProfiles(listOf(PlaybackProgressEntity.buildKey("recording", deletedIds.first())))
                     .isEmpty(),
                 "[M=$deletedCount] First deleted recording must have zero remaining progress rows",
             )
             assertTrue(
                 db.playbackProgressDao()
-                    .getByKeyAllProfiles(PlaybackProgressEntity.buildKey("recording", deletedIds.last()))
+                    .getByKeysAllProfiles(listOf(PlaybackProgressEntity.buildKey("recording", deletedIds.last())))
                     .isEmpty(),
                 "[M=$deletedCount] Last deleted recording must have zero remaining progress rows",
             )
@@ -835,7 +821,7 @@ class EpgAndNasScaleBenchmarkTest {
             val sampleSurvivor = survivingIds.first()
             assertNotNull(db.recordingDao().find(sampleSurvivor), "[M=$deletedCount] Surviving recording must stay")
             val survivorProgress = db.playbackProgressDao()
-                .getByKeyAllProfiles(PlaybackProgressEntity.buildKey("recording", sampleSurvivor))
+                .getByKeysAllProfiles(listOf(PlaybackProgressEntity.buildKey("recording", sampleSurvivor)))
             assertEquals(
                 2,
                 survivorProgress.size,

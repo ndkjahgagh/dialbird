@@ -13,7 +13,6 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelGuideAliasRow
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
-import com.dialbird.app.data.db.EpgProgramDepthRow
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runInWriteTransaction
@@ -1023,8 +1022,8 @@ class SyncRepository(
                 epgUrls = epgUrls,
                 ua = ua,
                 activeTvgIdsLower = guideCtx.activeTvgIdsLower,
-                displayNameToTvgIdLower = guideAliases(srcRows),
-                fallbackTargets = guideFallbackTargets(srcRows),
+                displayNameToTvgIdLower = EpgSyncCoordinator.guideAliases(srcRows),
+                fallbackTargets = EpgSyncCoordinator.guideFallbackTargets(srcRows),
                 sourceLocalIds = EpgSyncCoordinator.sourceLocalGuideIds(srcRows),
                 maxCatchupDays = guideCtx.maxCatchupDays,
                 futureHours = guideCtx.futureHours,
@@ -1155,8 +1154,8 @@ class SyncRepository(
                         epgUrls = epgUrls,
                         ua = ua,
                         activeTvgIdsLower = activeTvgIdsLower,
-                        displayNameToTvgIdLower = guideAliases(srcRows),
-                        fallbackTargets = guideFallbackTargets(srcRows),
+                        displayNameToTvgIdLower = EpgSyncCoordinator.guideAliases(srcRows),
+                        fallbackTargets = EpgSyncCoordinator.guideFallbackTargets(srcRows),
                         sourceLocalIds = EpgSyncCoordinator.sourceLocalGuideIds(srcRows),
                         maxCatchupDays = maxCatchupDays,
                         futureHours = futureHours,
@@ -1779,14 +1778,6 @@ class SyncRepository(
         }
     }
 
-    // A 304 describes the provider's complete document. The locally cached subset also depends
-    // on import filters and the rolling time window, even when the provider's ETag is unchanged.
-    private fun guideAliases(channels: List<ChannelGuideAliasRow>): Map<String, String> =
-        EpgSyncCoordinator.guideAliases(channels)
-
-    private fun guideFallbackTargets(channels: List<ChannelGuideAliasRow>): List<XmltvFallbackTarget> =
-        EpgSyncCoordinator.guideFallbackTargets(channels)
-
     private fun readExtraEpgScope(id: String): String {
         val prefs = extraEpgScopePrefs ?: return extraEpgScopesFallback[id].orEmpty()
         return runCatching { prefs.getString(id, "").orEmpty() }.getOrDefault("")
@@ -1910,8 +1901,8 @@ class SyncRepository(
                 val maxCatchupDays = guideCtx.maxCatchupDays
                 val futureHours = guideCtx.futureHours
                 val catchupDaysById = guideCtx.catchupDaysById
-                val displayNameToTvgIdLower = guideAliases(aliasRows)
-                val fallbackTargets = guideFallbackTargets(aliasRows)
+                val displayNameToTvgIdLower = EpgSyncCoordinator.guideAliases(aliasRows)
+                val fallbackTargets = EpgSyncCoordinator.guideFallbackTargets(aliasRows)
                 val ua = StreamUrlResolver.sanitizeHeaderValue(globalDefaultUserAgent)
                     .ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
                 val nowEpochMs = clockNowMs()
@@ -2424,15 +2415,5 @@ class SyncRepository(
 
         @Volatile
         var hasRunningRecordingsHook: () -> Boolean = { false }
-
-        fun bumpCatalogRevision() {
-            catalogPublications.update { it + 1 }
-        }
-
-        /** Pure schedule-depth, single-block, and inferred-end metrics calculator (Live Dispatcharr). */
-        fun computeGuideDepthMetrics(
-            rows: List<EpgProgramDepthRow>,
-            nowEpochSec: Long,
-        ): GuideDepthMetrics = EpgSyncCoordinator.computeGuideDepthMetrics(rows, nowEpochSec)
     }
 }

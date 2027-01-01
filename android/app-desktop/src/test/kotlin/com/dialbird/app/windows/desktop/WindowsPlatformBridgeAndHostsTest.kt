@@ -5,6 +5,7 @@ import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.desktop.DesktopOs
+import com.dialbird.app.data.smb.SmbLoopbackHttpProxy
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.player.api.SlotPlaybackConfig
@@ -26,47 +27,11 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
-import java.net.URI
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
 class WindowsPlatformBridgeAndHostsTest {
-
-    @Test
-    fun openExternalUrlRejectsOpaqueAndNonHttpUrisAndAcceptsHttpAndHttps() {
-        val launched = ArrayList<URI>()
-        val rejectCases = listOf(
-            "",
-            "   ",
-            "http:calc.exe",
-            "https:calc.exe",
-            "javascript:alert(1)",
-            "file:///C:/Windows/win.ini",
-            "ftp://example.com/file",
-            "ms-msdt:/id",
-        )
-        for (bad in rejectCases) {
-            assertNull("Expected URI rejected: '$bad'", WindowsPlatformUiBridge.parseSafeExternalUri(bad))
-            assertFalse(
-                "Expected openExternalUrl false for '$bad'",
-                WindowsPlatformUiBridge.validateAndOpenExternalUrl(bad) {
-                    launched.add(it)
-                    true
-                },
-            )
-        }
-        assertTrue(launched.isEmpty())
-
-        assertTrue(
-            WindowsPlatformUiBridge.validateAndOpenExternalUrl("https://example.com/guide?ch=1") {
-                launched.add(it)
-                true
-            },
-        )
-        assertEquals(1, launched.size)
-        assertEquals("example.com", launched.first().host)
-    }
 
     @Test
     fun strictHttpsPrefRoundTripsBetweenSyncAndHydrate() {
@@ -127,11 +92,11 @@ class WindowsPlatformBridgeAndHostsTest {
         )
 
         // Range end < start must return null (HTTP 416)
-        assertNull(WindowsSavedRecordingPlayer.parseByteRange("bytes=200-100", 1024L))
-        assertNull(WindowsSavedRecordingPlayer.parseByteRange("bytes=2048-", 1024L))
-        val valid = WindowsSavedRecordingPlayer.parseByteRange("bytes=100-199", 1024L)
+        assertNull(SmbLoopbackHttpProxy.parseByteRange("bytes=200-100", 1024L))
+        assertNull(SmbLoopbackHttpProxy.parseByteRange("bytes=2048-", 1024L))
+        val valid = SmbLoopbackHttpProxy.parseByteRange("bytes=100-199", 1024L)
         assertNotNull(valid)
-        assertEquals(Triple(100L, 199L, true), valid)
+        assertEquals(SmbLoopbackHttpProxy.ByteRangeSpec(100L, 199L), valid)
     }
 
     @Test
@@ -287,12 +252,10 @@ class WindowsPlatformBridgeAndHostsTest {
             initialDir = File("C:\\Temp"),
             title = "Sélectionner le dossier d'enregistrements",
             ownerHwnd = 12345L,
-            bridge = object : Win32WindowStyle.Win32FolderDialogBridge {
-                override fun pickFolder(initialDir: File?, title: String, ownerHwnd: Long?): Win32WindowStyle.ComFolderPickOutcome {
-                    capturedOwner = ownerHwnd
-                    capturedTitle = title
-                    return Win32WindowStyle.ComFolderPickOutcome(completed = true, selectedFile = File("C:\\Picked"))
-                }
+            bridge = Win32WindowStyle.Win32PathDialogBridge { _, title, ownerHwnd ->
+                capturedOwner = ownerHwnd
+                capturedTitle = title
+                Win32WindowStyle.ComFolderPickOutcome(completed = true, selectedFile = File("C:\\Picked"))
             },
         )
         assertEquals(12345L, capturedOwner)

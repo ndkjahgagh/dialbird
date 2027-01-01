@@ -1,10 +1,7 @@
 package com.dialbird.app
 
-import com.dialbird.app.data.db.VodDownloadDao
-import com.dialbird.app.data.db.VodDownloadEntity
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.map
+import com.dialbird.app.data.db.DialbirdDatabase
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okio.Buffer
 import okio.FileHandle
@@ -16,6 +13,9 @@ import okio.ForwardingSource
 import okio.Path
 import okio.Sink
 import okio.Source
+import java.io.File
+import java.net.InetAddress
+import java.nio.file.Files
 
 /**
  * Thread-safe Okio [ForwardingFileSystem] wrapper for concurrent [kotlinx.coroutines.Dispatchers.IO]
@@ -128,85 +128,43 @@ internal inline fun <T> OkHttpClient.useForTest(block: (OkHttpClient) -> T): T =
     closeForTest()
 }
 
-/**
- * Shared thread-safe [VodDownloadDao] fake matching real Room semantics:
- * live [MutableStateFlow]-backed [observeForProfile] and `ORDER BY updatedAtEpochMs DESC`.
- */
-internal class SharedFakeVodDownloadDao : VodDownloadDao {
-    private val lock = Any()
-    private val rows = MutableStateFlow<Map<String, VodDownloadEntity>>(emptyMap())
-
-    override fun observeForProfile(profileId: String): Flow<List<VodDownloadEntity>> =
-        rows.map { map ->
-            map.values
-                .filter { it.profileId == profileId }
-                .sortedByDescending { it.updatedAtEpochMs }
-        }
-
-    override suspend fun getForProfile(profileId: String): List<VodDownloadEntity> =
-        rows.value.values
-            .filter { it.profileId == profileId }
-            .sortedByDescending { it.updatedAtEpochMs }
-
-    override suspend fun completedPlexEpisodes(
-        profileId: String, server: String, series: String?, user: String?,
-    ): List<VodDownloadEntity> = getForProfile(profileId).filter {
-        it.sourceId == "plex" && it.itemKind == "plex_episode" && it.status == VodDownloadEntity.STATUS_COMPLETED &&
-            it.plexServerMachineId == server && (series == null || it.seriesId == series) &&
-            (user == null || it.plexUserUuid == user)
+/** Shared deterministic OkHttp [Dns] fixture for offline/SSRF unit tests. */
+internal fun fakePublicDns(
+    lanHosts: Set<String> = emptySet(),
+    publicIp: String = "203.0.113.42",
+    lanIp: String = "192.168.0.50",
+    overrides: Map<String, String> = emptyMap(),
+): Dns = object : Dns {
+    override fun lookup(hostname: String): List<InetAddress> = when {
+        hostname in overrides -> listOf(InetAddress.getByName(overrides.getValue(hostname)))
+        hostname in lanHosts || hostname.startsWith("192-168-0-50.") ->
+            listOf(InetAddress.getByName(lanIp))
+        else -> listOf(InetAddress.getByName(publicIp))
     }
+}
 
-    override suspend fun getAll(): List<VodDownloadEntity> =
-        rows.value.values.sortedByDescending { it.updatedAtEpochMs }
-
-    override suspend fun getById(downloadId: String): VodDownloadEntity? =
-        rows.value[downloadId]
-
-    override suspend fun findDownloadIdIgnoringCase(downloadId: String): VodDownloadEntity? =
-        getAll().firstOrNull { it.downloadId.equals(downloadId, ignoreCase = true) }
-
-    override suspend fun findAllByItem(itemKind: String, itemId: String, profileId: String): List<VodDownloadEntity> =
-        rows.value.values
-            .filter { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId }
-            .sortedByDescending { it.updatedAtEpochMs }
-
-    override suspend fun upsert(entity: VodDownloadEntity) {
-        synchronized(lock) {
-            rows.value = rows.value + (entity.downloadId to entity)
-        }
+/** Opens an in-memory [DialbirdDatabase] for the duration of [block] and guarantees closure. */
+internal inline fun <T> withInMemoryDb(block: (DialbirdDatabase) -> T): T {
+    val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+    return try {
+        block(db)
+    } finally {
+        db.close()
     }
+}
 
-    override suspend fun updateProgress(
-        downloadId: String,
-        bytesDownloaded: Long,
-        totalBytes: Long,
-        status: String,
-        errorDetail: String,
-        updatedAtEpochMs: Long,
-    ) {
-        synchronized(lock) {
-            val cur = rows.value[downloadId] ?: return
-            rows.value = rows.value + (
-                downloadId to cur.copy(
-                    bytesDownloaded = bytesDownloaded,
-                    totalBytes = totalBytes,
-                    status = status,
-                    errorDetail = errorDetail,
-                    updatedAtEpochMs = updatedAtEpochMs,
-                )
-                )
-        }
-    }
-
-    override suspend fun deleteById(downloadId: String) {
-        synchronized(lock) {
-            rows.value = rows.value - downloadId
-        }
-    }
-
-    override suspend fun deleteForProfile(profileId: String) {
-        synchronized(lock) {
-            rows.value = rows.value.filterValues { it.profileId != profileId }
-        }
+/** Opens a file-backed [DialbirdDatabase] in a temp directory and cleans up both DB and directory. */
+internal inline fun <T> withTempDb(
+    prefix: String,
+    dbName: String = "dialbird.db",
+    block: (DialbirdDatabase, File) -> T,
+): T {
+    val dir = Files.createTempDirectory(prefix).toFile()
+    val db = DialbirdDatabase.buildJvmDatabase(File(dir, dbName))
+    return try {
+        block(db, dir)
+    } finally {
+        db.close()
+        dir.deleteRecursively()
     }
 }

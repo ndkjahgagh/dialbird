@@ -103,7 +103,7 @@ class Wave0RoomV24ContractsTest {
 
                 val abandoned = assertNotNull(outbox.getByKey("default", "u1", "srv1", "k_abandoned"))
                 assertEquals(PlexOfflineProgressOutboxEntity.SYNC_STATE_ABANDONED, abandoned.syncState)
-                assertEquals(listOf("k_pending"), outbox.listPendingForServer("srv1").map { it.ratingKey })
+                assertEquals(listOf("k_pending"), outbox.getPendingOwnerBatch("srv1", "u1", 200).map { it.ratingKey })
             } finally {
                 db.close()
             }
@@ -146,9 +146,8 @@ class Wave0RoomV24ContractsTest {
             assertEquals(1, outbox.markRetryableFailureIfRevisionMatches("default", "u1", row1.serverMachineId, "item-1", 1_000L, 1L, "MARK_WATCHED", 404, "HTTP 404", true))
             assertEquals(0, outbox.markBlockedIfRevisionMatches("default", "u1", row1.serverMachineId, "item-1", 1_000L, 1L, "MARK_WATCHED", 404, "HTTP 404"))
             assertEquals(1, outbox.markBlockedIfRevisionMatches("default", "u1", row1.serverMachineId, "item-1", 1_000L, 2L, "MARK_WATCHED", 404, "HTTP 404"))
-            assertEquals(0, outbox.listPendingForServer(row1.serverMachineId).size)
+            assertEquals(0, outbox.getPendingOwnerBatch(row1.serverMachineId, "u1", 200).size)
             assertEquals(1, outbox.listBlockedForServer(row1.serverMachineId).size)
-            assertEquals(1, outbox.countUnresolvedForItem(row1.serverMachineId, "u1", "default", "item-1"))
             assertTrue(outbox.hasPendingForDownload("default", "u1", row1.serverMachineId, "item-1"))
             // retryBlockedRow enforces queueRevision & monotonic MAX(lastAttemptEpochMs, :nowMs).
             assertEquals(0, outbox.retryBlockedRow("default", "u1", row1.serverMachineId, "item-1", 1_000L, 2L, 4_000L))
@@ -168,7 +167,7 @@ class Wave0RoomV24ContractsTest {
             assertEquals(0, outbox.markConflictIfRevisionMatches("default", "u1", row2.serverMachineId, "item-2", 2_000L, 9L, true, 120_000L, 1_999L, "diverged"))
             assertEquals(1, outbox.markConflictIfRevisionMatches("default", "u1", row2.serverMachineId, "item-2", 2_000L, 0L, true, 120_000L, 1_999L, "diverged"))
             assertEquals(1, outbox.listConflicts().size)
-            assertEquals(0, outbox.listPendingForServer(row2.serverMachineId).size)
+            assertEquals(0, outbox.getPendingOwnerBatch(row2.serverMachineId, "u1", 200).size)
             // Stale updatedAtEpochMs AND stale queueRevision must be rejected (S04).
             assertEquals(0, outbox.resolveConflictUseLocal("default", "u1", row2.serverMachineId, "item-2", 1_999L, 1L, 3_000L))
             assertEquals(0, outbox.resolveConflictUseLocal("default", "u1", row2.serverMachineId, "item-2", 2_000L, 0L, 3_000L))
@@ -289,7 +288,7 @@ class Wave0RoomV24ContractsTest {
                     profileId = "kids",
                 ),
             )
-            assertEquals(2, progDao.getByKeyAllProfiles("recording:rec-1").size)
+            assertEquals(2, progDao.getByKeysAllProfiles(listOf("recording:rec-1")).size)
             assertEquals(501, progDao.getByKeysAllProfiles(keys).size)
             val plan = mutableListOf<String>()
             db.useReaderConnection { conn ->
@@ -388,8 +387,6 @@ class Wave0RoomV24ContractsTest {
                     EpgProgramEntity(sourceId = "src-1", tvgIdLower = "c2", startEpochSec = 100L, endEpochSec = 3700L, title = "B", feedKey = 11L),
                 ),
             )
-            assertEquals(2, epgDao.countLiveProgramsForFeed("src-1", 11L))
-            assertEquals(2, epgDao.countDistinctLiveChannelsForFeed("src-1", 11L, 0L, 5000L))
             assertEquals(2, epgDao.listLiveWindowForFeed("src-1", 11L, 0L, 5000L).size)
         } finally {
             db.close()

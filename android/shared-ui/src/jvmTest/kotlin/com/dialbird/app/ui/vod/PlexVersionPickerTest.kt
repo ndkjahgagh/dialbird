@@ -1,6 +1,5 @@
 package com.dialbird.app.ui.vod
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
@@ -19,14 +18,8 @@ import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexMediaStream
 import com.dialbird.app.plex.PlexMediaVersion
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.LocalPlatformArtworkHost
 import com.dialbird.app.ui.PlatformArtworkHost
-import com.dialbird.app.ui.PlatformUiBridge
-import com.dialbird.app.ui.ProvidePlatformBackHost
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.withTestDialbirdStore
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.runBlocking
@@ -37,6 +30,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Locale
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class)
 class PlexVersionPickerTest {
@@ -89,33 +83,25 @@ class PlexVersionPickerTest {
     ) {
         store.uiStateAccess.update { it.copy(enabledModules = it.enabledModules.copy(plex = true)) }
         setContent {
-            CompositionLocalProvider(
-                LocalIsTvDevice provides true,
-                LocalPlatformArtworkHost provides artwork,
-                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-            ) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        PlexDetailDialog(
-                            viewModel = store,
-                            item = item,
-                            state = MainUiState(
-                                enabledModules = EnabledAppModules(plex = true),
-                                plex = PlexUiState(isConfigured = true, serverMachineId = "srv-1"),
-                            ),
-                            imageLoader = loader,
-                            retryGeneration = 0,
-                            onLoadChildren = {},
-                            onPlay = { target, _, _, _, _, audioId, subId, auto ->
-                                onSubtitles(subId, auto)
-                                onPlay(target, audioId)
-                            },
-                            onDownload = { _, _ -> },
-                            onToggleSmartRule = { _, _ -> },
-                            onDismiss = {},
-                        )
-                    }
-                }
+            DialbirdUiTestHost(isTv = true, extraLocals = listOf(LocalPlatformArtworkHost provides artwork)) {
+                PlexDetailDialog(
+                    viewModel = store,
+                    item = item,
+                    state = MainUiState(
+                        enabledModules = EnabledAppModules(plex = true),
+                        plex = PlexUiState(isConfigured = true, serverMachineId = "srv-1"),
+                    ),
+                    imageLoader = loader,
+                    retryGeneration = 0,
+                    onLoadChildren = {},
+                    onPlay = { target, _, _, _, _, audioId, subId, auto ->
+                        onSubtitles(subId, auto)
+                        onPlay(target, audioId)
+                    },
+                    onDownload = { _, _ -> },
+                    onToggleSmartRule = { _, _ -> },
+                    onDismiss = {},
+                )
             }
         }
         waitForIdle()

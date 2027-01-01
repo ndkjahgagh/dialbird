@@ -206,31 +206,6 @@ function Find-WinSdkTool([string]$toolName, [string]$localPath) {
         Select-Object -First 1 -ExpandProperty FullName
 }
 
-function Find-ForbiddenMarkersInFile([string]$filePath, [string[]]$markers) {
-    if (-not $markers.Count) { return }
-    $encoding = [Text.Encoding]::GetEncoding(28591) # One character per byte, including bytes above 0x7f.
-    $overlap = ($markers | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum - 1
-    $found = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $buffer = New-Object byte[] (256 * 1024)
-    $tail = ""
-    $stream = [IO.File]::OpenRead($filePath)
-    try {
-        while (($count = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
-            $window = $tail + $encoding.GetString($buffer, 0, $count)
-            foreach ($marker in $markers) {
-                if ($window.IndexOf($marker, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                    [void]$found.Add($marker)
-                }
-            }
-            if ($found.Count -eq $markers.Count) { break }
-            $tail = $window.Substring([Math]::Max(0, $window.Length - $overlap))
-        }
-    } finally {
-        $stream.Dispose()
-    }
-    return @($found)
-}
-
 $mpvToolsDir = Join-Path $windowsDir ".tools\mpv-lgpl"
 $libmpvDll = Join-Path $mpvToolsDir "libmpv-2.dll"
 if (-not (Test-Path $libmpvDll)) {
@@ -296,50 +271,32 @@ function Invoke-DialbirdSignTool {
     throw "SignTool failed ($LASTEXITCODE) while signing $FilePath"
 }
 
-# 1. Assert strict LGPL libmpv-2.dll & companion DLLs (no GPL or nonfree build markers).
+# 1. Assert strict LGPL libmpv-2.dll & companion DLLs once via canonical Python release_media / verify_windows_lgpl_release.
 Write-Host "Verifying LGPL-only libmpv-2.dll: $libmpvDll"
+$verifyWindowsLgplPy = Join-Path $scriptDir "verify_windows_lgpl_release.py"
 $gplMarkersConfigPath = Join-Path $androidDir "scripts\gpl-prohibited-markers.json"
 if (-not (Test-Path -LiteralPath $gplMarkersConfigPath -PathType Leaf)) {
     throw "REFUSING TO PACKAGE: Canonical GPL marker table missing: $gplMarkersConfigPath"
 }
 $gplMarkersConfig = Get-Content -LiteralPath $gplMarkersConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-$gplMarkers = @($gplMarkersConfig.forbidden_gpl_markers)
-if ($gplMarkers.Count -eq 0) {
-    throw "REFUSING TO PACKAGE: Canonical GPL marker table is empty: $gplMarkersConfigPath"
-}
 $foreignWindowsOfferFiles = @($gplMarkersConfig.foreign_windows_offer_files | ForEach-Object { $_.ToLowerInvariant() })
+$dllPreflight = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList @(
+    "-B", $verifyWindowsLgplPy, "--verify-local", "--dll", $libmpvDll
+)
+if ($dllPreflight.ExitCode -ne 0) {
+    $detail = if ($dllPreflight.Output) { ": $($dllPreflight.Output)" } else { "" }
+    throw "REFUSING TO PACKAGE: verify_windows_lgpl_release.py failed on $libmpvDll (exit $($dllPreflight.ExitCode))$detail"
+}
+if ($dllPreflight.Output) {
+    Write-Host $dllPreflight.Output
+}
 $nativeInventory = Get-Content -LiteralPath (Join-Path $androidDir "app-desktop\src\main\resources\licenses\WINDOWS-NATIVE-INVENTORY.json") -Raw -Encoding UTF8 | ConvertFrom-Json
 $dllsToScan = @(Get-Item -LiteralPath $libmpvDll)
 if ($nativeInventory.PSObject.Properties["companion_dlls"]) {
     foreach ($pin in $nativeInventory.companion_dlls.PSObject.Properties) {
-        if ($pin.Name -notmatch '^[a-zA-Z0-9_.+-]+\.dll$' -or $pin.Name -eq "libmpv-2.dll" -or $pin.Value -notmatch '^[a-fA-F0-9]{64}$') {
-            throw "Invalid companion DLL inventory entry"
-        }
-        $companion = Get-Item -LiteralPath (Join-Path $mpvToolsDir $pin.Name)
-        if ((Get-FileHash -LiteralPath $companion.FullName -Algorithm SHA256).Hash -ne $pin.Value) {
-            throw "Companion DLL hash mismatch for $($pin.Name)"
-        }
-        $dllsToScan += $companion
+        $dllsToScan += Get-Item -LiteralPath (Join-Path $mpvToolsDir $pin.Name)
     }
 }
-foreach ($dllFile in $dllsToScan) {
-    $hits = Find-ForbiddenMarkersInFile -filePath $dllFile.FullName -markers $gplMarkers
-    if ($hits.Count -gt 0) {
-        throw "REFUSING TO PACKAGE: Found forbidden GPL/nonfree marker(s) '$($hits -join ', ')' in $($dllFile.FullName)"
-    }
-    if ($dllFile.Name.ToLowerInvariant().StartsWith("libmpv")) {
-        $dllText = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($dllFile.FullName))
-        $featM = [regex]::Match($dllText, 'List of enabled features:\s*([^\x00\r\n]+)')
-        if ($featM.Success -and (($featM.Groups[1].Value -split '\s+') -contains 'gpl')) {
-            throw "REFUSING TO PACKAGE: Found forbidden mpv 'gpl' feature token in $($dllFile.FullName)"
-        }
-        $cfgM = [regex]::Match($dllText, 'Configuration:\s*([^\x00\r\n]+)')
-        if (-not $cfgM.Success -or $cfgM.Groups[1].Value.IndexOf('-Dgpl=false', [System.StringComparison]::Ordinal) -lt 0) {
-            throw "REFUSING TO PACKAGE: Missing positive LGPL evidence ('Configuration: ... -Dgpl=false') in $($dllFile.FullName)"
-        }
-    }
-}
-Write-Host "LGPL assertion passed across $($dllsToScan.Count) DLL(s) (no prohibited encoder or build markers detected)."
 
 # 2. Stage Gradle JARs via a free temporary subst drive (avoids KMP/KSP comma-in-path bug).
 if (-not $SkipGradleStage) {
@@ -374,7 +331,6 @@ if (-not $mainJar) {
 }
 # Packaging gate: the desktop jar must carry the shared assets copied from android/app/src/main/assets
 # (sports/markets config for Cities & Leagues, and the LAN playlist editor page).
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 $mainJarPath = Join-Path $jpackageInputDir $mainJar
 $jarZip = [System.IO.Compression.ZipFile]::OpenRead($mainJarPath)
 try {
@@ -506,11 +462,9 @@ $jpkgArgs = @(
     "--java-options", "-Dfile.encoding=UTF-8 -Xmx1536m",
     "--add-launcher", "dialbird-dvr-agent=$agentPropsFile",
     "--runtime-image", $customRuntime,
-    "--dest", $appImageParent
+    "--dest", $appImageParent,
+    "--icon", $iconFile
 )
-if (Test-Path $iconFile) {
-    $jpkgArgs += @("--icon", $iconFile)
-}
 
 Write-Host "Running jpackage --type app-image..."
 & $jpackageExe @jpkgArgs
@@ -603,67 +557,9 @@ $publisherExplicit = $PSBoundParameters.ContainsKey("Publisher")
 $txId = [System.Guid]::NewGuid().ToString("N")
 $stagedMsixPath = Join-Path $buildDir "DialbirdDesktop.staged.$txId.msix"
 $outputParent = Split-Path -Parent $outputFullPath
-function Publish-VerifiedOutputs {
-    param([object[]]$Outputs, [string]$Transaction)
-    $locks = @()
-    $changes = @()
-    try {
-        $directories = $Outputs | ForEach-Object { Split-Path -Parent $_.Destination } | Sort-Object -Unique
-        foreach ($directory in $directories) {
-            $locks += Enter-ReleasePublishLock -Directory $directory
-        }
-        Assert-DialbirdPackagePaths
-        foreach ($product in $Outputs) {
-            $dest = $product.Destination
-            $source = $product.Source
-            if ((Get-FileHash -LiteralPath $source -Algorithm SHA256 -ErrorAction Stop).Hash -ne $product.Hash) {
-                throw "Staged product changed before promotion: $source"
-            }
-            $backup = "$dest.bak.$Transaction"
-            $change = [pscustomobject]@{ Destination = $dest; Backup = $backup; New = $false }
-            if ([IO.File]::Exists($dest)) {
-                $changes += $change
-                [IO.File]::Replace($source, $dest, $backup)
-            } else {
-                [IO.File]::Move($source, $dest)
-                $change.New = $true
-                $changes += $change
-            }
-            if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256 -ErrorAction Stop).Hash -ne $product.Hash) {
-                throw "Promoted product hash mismatch: $dest"
-            }
-        }
-    } catch {
-        $failure = $_
-        foreach ($change in $changes) {
-            try {
-                if ($change.New) {
-                    [IO.File]::Delete($change.Destination)
-                } elseif ([IO.File]::Exists($change.Backup)) {
-                    if ([IO.File]::Exists($change.Destination)) {
-                        [IO.File]::Replace($change.Backup, $change.Destination, [NullString]::Value)
-                    } else {
-                        [IO.File]::Move($change.Backup, $change.Destination)
-                    }
-                }
-            } catch {
-                Write-Warning "Rollback requires manual recovery for $($change.Destination) from $($change.Backup): $_"
-            }
-        }
-        throw $failure
-    } finally {
-        foreach ($heldLock in $locks) { $heldLock.Dispose() }
-    }
-    foreach ($change in $changes) {
-        try { [IO.File]::Delete($change.Backup) } catch {
-            Write-Warning "Verified outputs published. Could not remove $($change.Backup): $_"
-        }
-        Write-Host "SUCCESS: Built $($change.Destination)"
-    }
-}
 $pendingOutputs = @()
 $promoteTempPath = Join-Path $outputParent ".DialbirdDesktop.$txId.tmp.msix"
-$stagedPortablePath = Join-Path $buildDir "DialbirdDesktop.staged.$txId.portable.zip"
+$stagedPortablePath = ""
 $portableLayoutDir = Join-Path $buildDir "portable-stage.$txId"
 
 try {
@@ -724,7 +620,6 @@ try {
     if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
         throw "Invalid MSIX Version '$Version' (expected A.B.C.D)"
     }
-    $verifyWindowsLgplPy = Join-Path $scriptDir "verify_windows_lgpl_release.py"
     $stagedInventoryPath = Join-Path $dstLicenses "WINDOWS-NATIVE-INVENTORY.json"
     $stagedNoticesPath = Join-Path $dstLicenses "THIRD-PARTY-NOTICES.txt"
     $appVersionShort = $Version -replace '^(\d+\.\d+\.\d+)\.\d+$', '$1'
@@ -747,44 +642,33 @@ try {
         }
     }
     Write-Host "Running Windows LGPL preflight verifier on staged layout..."
-    $lgplLocalArgs = @(
+    $lgplStageArgs = @(
         "-B", $verifyWindowsLgplPy,
         "--verify-local",
+        "--skip-local-dll",
         "--inventory", $stagedInventoryPath,
-        "--notices", $stagedNoticesPath,
-        "--dll", $libmpvDll
+        "--notices", $stagedNoticesPath
     )
-    $lgplLocalResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList $lgplLocalArgs
-    if ($lgplLocalResult.ExitCode -ne 0) {
-        $detail = if ($lgplLocalResult.Output) { ": $($lgplLocalResult.Output)" } else { "" }
-        throw "verify_windows_lgpl_release.py --verify-local failed on staged layout (exit $($lgplLocalResult.ExitCode))$detail"
-    }
-    if ($lgplLocalResult.Output) {
-        Write-Host $lgplLocalResult.Output
-    }
     if ($hasAllReleaseSourceParams) {
         Write-Host "Verifying Windows LGPL companion source materials & staging WINDOWS-NATIVE-SOURCE-OFFER.txt..."
-        $lgplMaterialsArgs = @(
-            "-B", $verifyWindowsLgplPy,
+        $lgplStageArgs += @(
             "--verify-materials", $materialsFullPath,
-            "--inventory", $stagedInventoryPath,
-            "--notices", $stagedNoticesPath,
             "--expected-sha256", $ReleaseSourceMaterialsSha256.Trim(),
             "--source-url", $ReleaseSourceUrl.Trim(),
             "--app-version", $appVersionShort,
             "--write-offer", $dstOfferPath
         )
-        $lgplMaterialsResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList $lgplMaterialsArgs
-        if ($lgplMaterialsResult.ExitCode -ne 0) {
-            $detail = if ($lgplMaterialsResult.Output) { ": $($lgplMaterialsResult.Output)" } else { "" }
-            throw "verify_windows_lgpl_release.py --verify-materials failed before packaging (exit $($lgplMaterialsResult.ExitCode))$detail"
-        }
-        if (-not (Test-Path -LiteralPath $dstOfferPath -PathType Leaf) -or (Get-Item -LiteralPath $dstOfferPath).Length -le 0) {
-            throw "REFUSING TO PACKAGE: Expected $dstOfferPath was not created before packaging."
-        }
-        if ($lgplMaterialsResult.Output) {
-            Write-Host $lgplMaterialsResult.Output
-        }
+    }
+    $lgplStageResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList $lgplStageArgs
+    if ($lgplStageResult.ExitCode -ne 0) {
+        $detail = if ($lgplStageResult.Output) { ": $($lgplStageResult.Output)" } else { "" }
+        throw "verify_windows_lgpl_release.py failed on staged layout (exit $($lgplStageResult.ExitCode))$detail"
+    }
+    if ($hasAllReleaseSourceParams -and (-not (Test-Path -LiteralPath $dstOfferPath -PathType Leaf) -or (Get-Item -LiteralPath $dstOfferPath).Length -le 0)) {
+        throw "REFUSING TO PACKAGE: Expected $dstOfferPath was not created before packaging."
+    }
+    if ($lgplStageResult.Output) {
+        Write-Host $lgplStageResult.Output
     }
 
     function Invoke-WindowsLgplArchiveVerify {
@@ -795,20 +679,15 @@ try {
         $lgplArchiveArgs = @(
             "-B", $verifyWindowsLgplPy,
             "--verify-local",
+            "--skip-local-dll",
             "--inventory", $stagedInventoryPath,
             "--notices", $stagedNoticesPath,
-            "--dll", $libmpvDll,
-            "--msix", $ArchivePath
+            "--msix", $ArchivePath,
+            "--verify-media"
         )
-        if ([IO.Path]::GetExtension($ArchivePath) -eq ".zip") {
-            $lgplArchiveArgs += "--verify-portable-media"
-        }
         if ($hasAllReleaseSourceParams) {
             $lgplArchiveArgs += @(
-                "--verify-materials", $materialsFullPath,
-                "--expected-sha256", $ReleaseSourceMaterialsSha256.Trim(),
-                "--source-url", $ReleaseSourceUrl.Trim(),
-                "--app-version", $appVersionShort,
+                "--expected-offer-file", $dstOfferPath,
                 "--require-msix-offer"
             )
         }
@@ -860,12 +739,11 @@ try {
             throw "Portable ZIP creation produced missing or empty archive at $stagedPortablePath"
         }
         Write-Host "Running pre-promotion media/license verification on staged Portable ZIP..."
-        Test-ReleaseArchiveMedia -Packages @($stagedPortablePath)
         Invoke-WindowsLgplArchiveVerify -ArchivePath $stagedPortablePath -ArchiveLabel "staged Portable ZIP"
         $pendingOutputs += [pscustomobject]@{
-            Source = $stagedPortablePath
-            Destination = $portableFullPath
-            Hash = (Get-FileHash -LiteralPath $stagedPortablePath -Algorithm SHA256).Hash
+            StagePath = $stagedPortablePath
+            DestPath = $portableFullPath
+            Sha256 = (Get-FileHash -LiteralPath $stagedPortablePath -Algorithm SHA256).Hash
         }
     }
 
@@ -983,23 +861,14 @@ try {
         }
 
         Write-Host "Running pre-promotion recursive media, nested-JAR, license & locale verification on staged MSIX..."
-        Test-ReleaseArchiveMedia -Packages @($promoteTempPath)
-
-        $verifyPy = Join-Path $androidDir "scripts\verify-release-media.py"
-        $verifyResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList @("-B", $verifyPy, $promoteTempPath)
-        if ($verifyResult.ExitCode -ne 0) {
-            $detail = if ($verifyResult.Output) { ": $($verifyResult.Output)" } else { "" }
-            throw "verify-release-media.py failed on staged MSIX (exit $($verifyResult.ExitCode))$detail"
-        }
-        if ($verifyResult.Output) {
-            Write-Host $verifyResult.Output
-        }
-
         Invoke-WindowsLgplArchiveVerify -ArchivePath $promoteTempPath -ArchiveLabel "signed MSIX"
 
-        $pendingOutputs += [pscustomobject]@{ Source = $promoteTempPath; Destination = $outputFullPath; Hash = $stagedHash }
+        $pendingOutputs += [pscustomobject]@{ StagePath = $promoteTempPath; DestPath = $outputFullPath; Sha256 = $stagedHash }
     }
-    Publish-VerifiedOutputs -Outputs $pendingOutputs -Transaction $txId
+    Invoke-AtomicArtifactPublish -Artifacts $pendingOutputs -AllowMultipleDirectories -PrePublishCheck { Assert-DialbirdPackagePaths }
+    foreach ($item in $pendingOutputs) {
+        Write-Host "SUCCESS: Built $($item.DestPath)"
+    }
 } finally {
     if ($tempCertCreated -and -not $KeepTempCert) {
         $transientImportedThumbprints += $tempCertCreated.Thumbprint
@@ -1017,7 +886,7 @@ try {
     if (Test-Path -LiteralPath $stagedMsixPath) {
         Remove-Item -LiteralPath $stagedMsixPath -Force -ErrorAction SilentlyContinue
     }
-    if (Test-Path -LiteralPath $stagedPortablePath) {
+    if (-not [string]::IsNullOrWhiteSpace($stagedPortablePath) -and (Test-Path -LiteralPath $stagedPortablePath)) {
         Remove-Item -LiteralPath $stagedPortablePath -Force -ErrorAction SilentlyContinue
     }
     if (Test-Path -LiteralPath $portableLayoutDir) {

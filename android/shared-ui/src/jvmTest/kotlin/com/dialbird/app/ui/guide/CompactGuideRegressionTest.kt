@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.runtime.rememberCoroutineScope
@@ -32,12 +31,6 @@ import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.ingest.GuideHealthStatus
 import com.dialbird.app.data.ingest.GuideHealthSummary
 import com.dialbird.app.i18n.ProvideAppResourceLocale
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
-import com.dialbird.app.ui.PlatformUiBridge
-import com.dialbird.app.ui.ProvidePlatformBackHost
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.withTestDialbirdStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -45,6 +38,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Locale
 import java.util.TimeZone
+import com.dialbird.app.ui.setDialbirdContent
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class)
 class CompactGuideRegressionTest {
@@ -56,28 +51,23 @@ class CompactGuideRegressionTest {
             lateinit var scope: kotlinx.coroutines.CoroutineScope
             setContent {
                 scope = rememberCoroutineScope()
-                ProvideAppResourceLocale(Locale.ENGLISH) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalDensity provides Density(1f, 2f),
-                            LocalLayoutDirection provides direction,
-                            LocalIsTvDevice provides false,
-                        ) {
-                            Column(Modifier.width(240.dp)) {
-                                Box(Modifier.horizontalScroll(pan).width(320.dp).height(20.dp))
-                                Box(Modifier.followTimeline(pan, 320.dp).height(120.dp)) {
-                                    androidx.compose.foundation.layout.Row {
-                                        Box(Modifier.width(160.dp))
-                                        Box(Modifier.width(160.dp)) {
-                                            TimelineProgramCell(
-                                                isGroup = false, title = title, a11yDescription = "Station 0, $title",
-                                                wrapTitle = true, showTimeLeft = false, inspectorFocus = null,
-                                                isLive = false, isPastCatchup = false, channelOptionsActionLabel = "Options",
-                                                longPressScope = scope, onFocused = {}, onLongClick = {}, onClick = {},
-                                                labelModifier = Modifier.visibleTimelineLabel(pan, 320.dp, 0.5),
-                                            )
-                                        }
-                                    }
+                DialbirdUiTestHost(
+                    withResourceLocale = true,
+                    extraLocals = listOf(LocalDensity provides Density(1f, 2f), LocalLayoutDirection provides direction),
+                ) {
+                    Column(Modifier.width(240.dp)) {
+                        Box(Modifier.horizontalScroll(pan).width(320.dp).height(20.dp))
+                        Box(Modifier.followTimeline(pan, 320.dp).height(120.dp)) {
+                            androidx.compose.foundation.layout.Row {
+                                Box(Modifier.width(160.dp))
+                                Box(Modifier.width(160.dp)) {
+                                    TimelineProgramCell(
+                                        isGroup = false, title = title, a11yDescription = "Station 0, $title",
+                                        wrapTitle = true, showTimeLeft = false, inspectorFocus = null,
+                                        isLive = false, isPastCatchup = false, channelOptionsActionLabel = "Options",
+                                        longPressScope = scope, onFocused = {}, onLongClick = {}, onClick = {},
+                                        labelModifier = Modifier.visibleTimelineLabel(pan, 320.dp, 0.5),
+                                    )
                                 }
                             }
                         }
@@ -105,22 +95,16 @@ class CompactGuideRegressionTest {
     fun timelineHoverHighlightsWithoutTakingFocusAndRestoresTheOriginalFill() = runComposeUiTest {
         var entered = 0
         var exited = 0
-        setContent {
-            ProvideAppResourceLocale(Locale.ENGLISH) {
-                CompositionLocalProvider(LocalIsTvDevice provides false) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(220.dp, 60.dp).testTag("target")) {
-                            TimelineProgramCell(
-                                isGroup = false, title = "News", a11yDescription = "Evening News",
-                                wrapTitle = false, showTimeLeft = false, inspectorFocus = null,
-                                isLive = false, isPastCatchup = false, channelOptionsActionLabel = "Options",
-                                longPressScope = rememberCoroutineScope(), onFocused = {},
-                                onHoverEnter = { entered++ }, onHoverExit = { exited++ },
-                                onLongClick = {}, onClick = {},
-                            )
-                        }
-                    }
-                }
+        setDialbirdContent(withResourceLocale = true) {
+            Box(Modifier.size(220.dp, 60.dp).testTag("target")) {
+                TimelineProgramCell(
+                    isGroup = false, title = "News", a11yDescription = "Evening News",
+                    wrapTitle = false, showTimeLeft = false, inspectorFocus = null,
+                    isLive = false, isPastCatchup = false, channelOptionsActionLabel = "Options",
+                    longPressScope = rememberCoroutineScope(), onFocused = {},
+                    onHoverEnter = { entered++ }, onHoverExit = { exited++ },
+                    onLongClick = {}, onClick = {},
+                )
             }
         }
         val tile = onNodeWithTag("target")
@@ -209,21 +193,11 @@ class CompactGuideRegressionTest {
                     favoriteChannelIds = setOf(first.channelId),
                 )
                 setContent {
-                    ProvideAppResourceLocale(Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides false,
-                            LocalDensity provides Density(1f),
-                            LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                        ) {
-                            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                                ProvidePlatformBackHost {
-                                    val event = show.copy(title = title.value)
-                                    val state = initial.copy(epgByChannelId = mapOf(first.channelId to listOf(event)))
-                                    Box(Modifier.size(980.dp, 720.dp)) {
-                                        TvGuideScreen(state, store, isPhoneCompact = false)
-                                    }
-                                }
-                            }
+                    DialbirdUiTestHost(withResourceLocale = true, extraLocals = listOf(LocalDensity provides Density(1f))) {
+                        val event = show.copy(title = title.value)
+                        val state = initial.copy(epgByChannelId = mapOf(first.channelId to listOf(event)))
+                        Box(Modifier.size(980.dp, 720.dp)) {
+                            TvGuideScreen(state, store, isPhoneCompact = false)
                         }
                     }
                 }
@@ -350,17 +324,9 @@ class CompactGuideRegressionTest {
                         guideHealth = GuideHealthSummary(status = GuideHealthStatus.NO_GUIDE_CONFIGURED, shouldShowBanner = true),
                     )
                     setContent {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides false,
-                            LocalDensity provides Density(1f, scale),
-                            LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                        ) {
-                            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                                ProvidePlatformBackHost {
-                                    Box(Modifier.size(width.dp, height.dp)) {
-                                        TvGuideScreen(state, store, TimeZone.getTimeZone("UTC"), isPhoneCompact = true)
-                                    }
-                                }
+                        DialbirdUiTestHost(extraLocals = listOf(LocalDensity provides Density(1f, scale))) {
+                            Box(Modifier.size(width.dp, height.dp)) {
+                                TvGuideScreen(state, store, TimeZone.getTimeZone("UTC"), isPhoneCompact = true)
                             }
                         }
                     }
@@ -417,16 +383,9 @@ class CompactGuideRegressionTest {
                         tvGuideGridMode = true, visibleChannels = channels, guideHealth = GuideHealthSummary(),
                     )
                     setContent {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides false,
-                            LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                        ) {
-                            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                                CompositionLocalProvider(LocalLayoutDirection provides direction) {
-                                    Box(Modifier.size(360.dp, 680.dp)) {
-                                        TvGuideScreen(state, store, TimeZone.getTimeZone("UTC"), isPhoneCompact = true)
-                                    }
-                                }
+                        DialbirdUiTestHost(extraLocals = listOf(LocalLayoutDirection provides direction)) {
+                            Box(Modifier.size(360.dp, 680.dp)) {
+                                TvGuideScreen(state, store, TimeZone.getTimeZone("UTC"), isPhoneCompact = true)
                             }
                         }
                     }
@@ -461,16 +420,9 @@ class CompactGuideRegressionTest {
             runComposeUiTest {
                 val state = store.uiState.value.copy(sources = emptyList(), visibleChannels = emptyList())
                 setContent {
-                    ProvideAppResourceLocale(Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalDensity provides Density(1f, 2f),
-                            LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                        ) {
-                            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                                Box(Modifier.size(640.dp, 190.dp)) {
-                                    TvGuideScreen(state, store, isPhoneCompact = true)
-                                }
-                            }
+                    DialbirdUiTestHost(withResourceLocale = true, extraLocals = listOf(LocalDensity provides Density(1f, 2f))) {
+                        Box(Modifier.size(640.dp, 190.dp)) {
+                            TvGuideScreen(state, store, isPhoneCompact = true)
                         }
                     }
                 }
@@ -485,23 +437,19 @@ class CompactGuideRegressionTest {
             val status = androidx.compose.runtime.mutableStateOf(GuideGapState.LOADING)
             var published = GuideGapState.NONE
             setContent {
-                ProvideAppResourceLocale(Locale.ENGLISH) {
-                    CompositionLocalProvider(LocalIsTvDevice provides !hover) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            val current = status.value
-                            Box(Modifier.size(260.dp, 72.dp).testTag("gap-container")) {
-                                TimelineProgramCell(
-                                    isGroup = false, title = current.name, a11yDescription = "Station 0 gap",
-                                    wrapTitle = false, showTimeLeft = false, inspectorFocus = null,
-                                    isLive = false, isPastCatchup = false, gapState = current,
-                                    cellStartSec = 900L, cellEndSec = 1800L, channelOptionsActionLabel = "Options",
-                                    longPressScope = rememberCoroutineScope(),
-                                    onFocused = { if (!hover) published = current },
-                                    onHoverEnter = { if (hover) published = current },
-                                    onLongClick = {}, onClick = {},
-                                )
-                            }
-                        }
+                DialbirdUiTestHost(isTv = !hover, withResourceLocale = true) {
+                    val current = status.value
+                    Box(Modifier.size(260.dp, 72.dp).testTag("gap-container")) {
+                        TimelineProgramCell(
+                            isGroup = false, title = current.name, a11yDescription = "Station 0 gap",
+                            wrapTitle = false, showTimeLeft = false, inspectorFocus = null,
+                            isLive = false, isPastCatchup = false, gapState = current,
+                            cellStartSec = 900L, cellEndSec = 1800L, channelOptionsActionLabel = "Options",
+                            longPressScope = rememberCoroutineScope(),
+                            onFocused = { if (!hover) published = current },
+                            onHoverEnter = { if (hover) published = current },
+                            onLongClick = {}, onClick = {},
+                        )
                     }
                 }
             }
@@ -521,25 +469,14 @@ class CompactGuideRegressionTest {
         withTestDialbirdStore(channels, isTvDevice = true, initialSection = NavSection.TV_GUIDE) { store, _ ->
             runComposeUiTest {
                 val empty = androidx.compose.runtime.mutableStateOf(false)
-                setContent {
-                    ProvideAppResourceLocale(Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides true,
-                            LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                        ) {
-                            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                                ProvidePlatformBackHost {
-                                    TvGuideScreen(
-                                        store.uiState.value.copy(
-                                            tvGuideGridMode = true, tvGuideFavoritesOnly = empty.value,
-                                            visibleChannels = channels, favoriteChannelIds = emptySet(),
-                                        ),
-                                        store, isPhoneCompact = false,
-                                    )
-                                }
-                            }
-                        }
-                    }
+                setDialbirdContent(isTv = true, withResourceLocale = true) {
+                    TvGuideScreen(
+                        store.uiState.value.copy(
+                            tvGuideGridMode = true, tvGuideFavoritesOnly = empty.value,
+                            visibleChannels = channels, favoriteChannelIds = emptySet(),
+                        ),
+                        store, isPhoneCompact = false,
+                    )
                 }
                 val date = onNodeWithText("Date & time")
                 date.performScrollTo().performClick()
@@ -581,17 +518,8 @@ class CompactGuideRegressionTest {
                     replayWindowProgramsByChannelId = mapOf(channel.channelId to listOf(earlier, recent)),
                     epgByChannelId = mapOf(channel.channelId to listOf(program("Tomorrow", now + 86400))),
                 )
-                setContent {
-                    ProvideAppResourceLocale(Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides false,
-                            LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                        ) {
-                            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                                ProvidePlatformBackHost { TvGuideScreen(state, store, isPhoneCompact = true) }
-                            }
-                        }
-                    }
+                setDialbirdContent(withResourceLocale = true) {
+                    TvGuideScreen(state, store, isPhoneCompact = true) 
                 }
                 waitUntil(timeoutMillis = 5_000) { onAllNodesWithText(recent.title).fetchSemanticsNodes().isNotEmpty() }
                 onNodeWithText(recent.title).performClick()

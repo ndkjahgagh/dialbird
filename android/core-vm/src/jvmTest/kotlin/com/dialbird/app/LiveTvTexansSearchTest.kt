@@ -206,7 +206,7 @@ class LiveTvTexansSearchTest {
         }) { store, _, _ ->
             withTimeout(10_000) { store.uiState.first { it.visibleChannels.size == 6 } }
             val q = "texans"
-            val names = store.searchGuideChannels(q)
+            val names = store.browseGuideChannels(q)
             val guide = store.searchGuidePrograms(q, includeCatchupDays = 7, limit = 150)
             val expected = listOf("hd", "other", "sd", "later")
             assertTrue(names.isEmpty())

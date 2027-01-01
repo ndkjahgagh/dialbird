@@ -110,17 +110,8 @@ class D04NasPartContinuityTest {
                 smbTargetId = targetId,
             )
 
-            // AuditDeepNas phases: Present -> Unreachable (null) -> Present must NEVER shift part1 into slot 0.
+            // AuditDeepNas: Tri-state probeLeadingNasPart distinguishes Present, Unreachable, Absent.
             val local = listOf(part1)
-            val phases = listOf(Recording.MIN_VALID_TS_BYTES + 4096L, null, Recording.MIN_VALID_TS_BYTES + 4096L)
-            for (bytes in phases) {
-                val lead = WindowsRecordingStorage.leadingNasPartRelativePath(rec, local, smbConfig) { _, _ -> bytes }
-                assertEquals("Slot 0 must stay dialbird/part0.ts when probe=$bytes", "dialbird/part0.ts", lead)
-            }
-            // Confirmed absent / empty (0L) DOES omit slot 0.
-            assertNull(WindowsRecordingStorage.leadingNasPartRelativePath(rec, local, smbConfig) { _, _ -> 0L })
-
-            // Tri-state probeLeadingNasPart distinguishes Present, Unreachable, Absent.
             assertEquals(
                 WindowsRecordingStorage.LeadingNasPartResult.Present("dialbird/part0.ts", 4284L),
                 WindowsRecordingStorage.probeLeadingNasPart(rec, local, smbConfig) { _, _ -> SmbSizeResult.Found(4284L) },

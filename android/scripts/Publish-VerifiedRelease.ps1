@@ -1,6 +1,5 @@
 $ErrorActionPreference = "Stop"
 
-. (Join-Path $PSScriptRoot "Verify-ReleaseMedia.ps1")
 $script:ReleaseMediaVerifier = Join-Path $PSScriptRoot "verify-release-media.py"
 
 function Get-ApkSignerSha256 {
@@ -146,45 +145,33 @@ function Enter-ReleasePublishLock {
     }
 }
 
-function Publish-VerifiedRelease {
+function Invoke-AtomicArtifactPublish {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][object[]]$Artifacts,
-        [Parameter(Mandatory = $true)][string]$PythonExe
+        [scriptblock]$PrePublishCheck,
+        [switch]$AllowMultipleDirectories
     )
 
     $releaseDirectories = @($Artifacts | ForEach-Object {
         [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($_.DestPath))
     } | Sort-Object -Unique)
-    if ($releaseDirectories.Count -ne 1) {
+    if (-not $AllowMultipleDirectories -and $releaseDirectories.Count -ne 1) {
         throw "All staged Android artifacts must be published to the same release directory."
     }
 
-    $paths = @($Artifacts | Group-Object -Property { $_.Sha256 + [IO.Path]::GetExtension($_.StagePath) } |
-        ForEach-Object { $_.Group[0].StagePath })
-    $sourceZips = @($paths | Where-Object { $_ -like "*-android-lgpl-sources.zip" })
-    if ($sourceZips.Count) {
-        if ($sourceZips.Count -ne 1) { throw "Expected one Android LGPL source archive" }
-        $paths = @($paths | Where-Object { $_ -notin $sourceZips })
-        $sourceVerifier = Join-Path $PSScriptRoot "android_lgpl_sources.py"
-        $sourceResult = Invoke-ReleaseNativeCommand -FilePath $PythonExe -ArgumentList (@("-B", $sourceVerifier) + $sourceZips + $paths)
-        if ($sourceResult.ExitCode -ne 0) { throw "Release source verification failed. $($sourceResult.Output)" }
-    }
-    Test-ReleaseArchiveMedia -Packages $paths
-    $verifierResult = Invoke-ReleaseNativeCommand -FilePath $PythonExe -ArgumentList (@("-B", $script:ReleaseMediaVerifier) + $paths)
-    if ($verifierResult.ExitCode -ne 0) {
-        $detail = if ($verifierResult.Output) { ": $($verifierResult.Output)" } else { "." }
-        throw "verify-release-media.py rejected the staged release (exit $($verifierResult.ExitCode))$detail"
-    }
-    if ($verifierResult.Output) {
-        Write-Host $verifierResult.Output
-    }
     $tx = [Guid]::NewGuid().ToString("N")
     $published = [System.Collections.Generic.List[object]]::new()
-    $publishLock = Enter-ReleasePublishLock -Directory $releaseDirectories[0]
+    $locks = [System.Collections.Generic.List[object]]::new()
     try {
+        foreach ($directory in $releaseDirectories) {
+            $locks.Add((Enter-ReleasePublishLock -Directory $directory))
+        }
+        if ($PrePublishCheck) {
+            & $PrePublishCheck
+        }
         foreach ($item in $Artifacts) {
-            $hash = (Get-FileHash -LiteralPath $item.StagePath -Algorithm SHA256).Hash
+            $hash = (Get-FileHash -LiteralPath $item.StagePath -Algorithm SHA256 -ErrorAction Stop).Hash
             if ($hash -ne $item.Sha256) {
                 throw "Staged release changed before publishing: $($item.StagePath)"
             }
@@ -200,7 +187,7 @@ function Publish-VerifiedRelease {
                 [IO.File]::Move($item.StagePath, $item.DestPath)
                 $published.Add(@{ Destination = $item.DestPath; Backup = $null })
             }
-            $hash = (Get-FileHash -LiteralPath $item.DestPath -Algorithm SHA256).Hash
+            $hash = (Get-FileHash -LiteralPath $item.DestPath -Algorithm SHA256 -ErrorAction Stop).Hash
             if ($hash -ne $item.Sha256) {
                 throw "Published hash mismatch: $($item.DestPath)"
             }
@@ -229,7 +216,9 @@ function Publish-VerifiedRelease {
         }
         throw $publishError
     } finally {
-        $publishLock.Dispose()
+        for ($i = $locks.Count - 1; $i -ge 0; $i--) {
+            $locks[$i].Dispose()
+        }
     }
     foreach ($entry in $published) {
         if ($entry.Backup) {
@@ -240,4 +229,39 @@ function Publish-VerifiedRelease {
             }
         }
     }
+}
+
+function Publish-VerifiedRelease {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][object[]]$Artifacts,
+        [Parameter(Mandatory = $true)][string]$PythonExe
+    )
+
+    $releaseDirectories = @($Artifacts | ForEach-Object {
+        [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($_.DestPath))
+    } | Sort-Object -Unique)
+    if ($releaseDirectories.Count -ne 1) {
+        throw "All staged Android artifacts must be published to the same release directory."
+    }
+
+    $paths = @($Artifacts | Group-Object -Property { $_.Sha256 + [IO.Path]::GetExtension($_.StagePath) } |
+        ForEach-Object { $_.Group[0].StagePath })
+    $sourceZips = @($paths | Where-Object { $_ -like "*-android-lgpl-sources.zip" })
+    if ($sourceZips.Count) {
+        if ($sourceZips.Count -ne 1) { throw "Expected one Android LGPL source archive" }
+        $paths = @($paths | Where-Object { $_ -notin $sourceZips })
+        $sourceVerifier = Join-Path $PSScriptRoot "android_lgpl_sources.py"
+        $sourceResult = Invoke-ReleaseNativeCommand -FilePath $PythonExe -ArgumentList (@("-B", $sourceVerifier) + $sourceZips + $paths)
+        if ($sourceResult.ExitCode -ne 0) { throw "Release source verification failed. $($sourceResult.Output)" }
+    }
+    $verifierResult = Invoke-ReleaseNativeCommand -FilePath $PythonExe -ArgumentList (@("-B", $script:ReleaseMediaVerifier) + $paths)
+    if ($verifierResult.ExitCode -ne 0) {
+        $detail = if ($verifierResult.Output) { ": $($verifierResult.Output)" } else { "." }
+        throw "verify-release-media.py rejected the staged release (exit $($verifierResult.ExitCode))$detail"
+    }
+    if ($verifierResult.Output) {
+        Write-Host $verifierResult.Output
+    }
+    Invoke-AtomicArtifactPublish -Artifacts $Artifacts
 }

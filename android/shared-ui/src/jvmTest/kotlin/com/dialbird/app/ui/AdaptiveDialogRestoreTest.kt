@@ -4,7 +4,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -18,9 +17,6 @@ import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.dp
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -77,23 +73,21 @@ class AdaptiveDialogRestoreTest {
         }
         val entry = FocusRequester()
         setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false, LocalInputModeManager provides pointer) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
-                    Box(Modifier.size(60.dp).testTag("open").clickable { showing = true })
-                    if (showing) {
-                        AdaptiveDialogScaffold(
-                            title = "Library", initialFocusRequester = entry,
-                            onDismissRequest = {
-                                calls += "dialog"
-                                showing = false
-                            },
-                        ) {
-                            PlatformBackHandler(enabled = nested) {
-                                calls += "nested"
-                                nested = false
-                            }
-                            Box(Modifier.size(48.dp).testTag("entry").focusRequester(entry).focusable())
+            DialbirdUiTestHost(locale = null, extraLocals = listOf(LocalInputModeManager provides pointer)) {
+                Box(Modifier.size(60.dp).testTag("open").clickable { showing = true })
+                if (showing) {
+                    AdaptiveDialogScaffold(
+                        title = "Library", initialFocusRequester = entry,
+                        onDismissRequest = {
+                            calls += "dialog"
+                            showing = false
+                        },
+                    ) {
+                        PlatformBackHandler(enabled = nested) {
+                            calls += "nested"
+                            nested = false
                         }
+                        Box(Modifier.size(48.dp).testTag("entry").focusRequester(entry).focusable())
                     }
                 }
             }

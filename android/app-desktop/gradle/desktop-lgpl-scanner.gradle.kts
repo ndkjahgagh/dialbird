@@ -28,7 +28,7 @@ val positiveLgplMarker: String =
     gplMarkersConfig["positive_lgpl_marker"]?.toString()?.takeIf { it.isNotBlank() } ?: "-Dgpl=false"
 val enabledFeaturesHeader: String =
     gplMarkersConfig["enabled_features_header"]?.toString()?.takeIf { it.isNotBlank() } ?: "List of enabled features:"
-val enabledFeaturesRegex = Regex("List of enabled features:\\s*([^\\u0000\\r\\n]+)")
+val enabledFeaturesRegex = Regex("${Regex.escape(enabledFeaturesHeader)}\\s*([^\\u0000\\r\\n]+)")
 
 class SinglePassGplMarkerScanner(private val patterns: List<String>) {
     private val lowerByte = IntArray(256) { b -> if (b in 'A'.code..'Z'.code) b + 32 else b }

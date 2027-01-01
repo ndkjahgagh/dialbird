@@ -26,19 +26,18 @@ import androidx.compose.ui.unit.dp
 import com.dialbird.app.MainUiState
 import com.dialbird.app.MultiViewUiState
 import com.dialbird.app.data.db.ChannelEntity
-import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.player.MultiViewBudget
 import com.dialbird.app.ui.LocalPlatformVideoSurface
 import com.dialbird.app.ui.RecordingStubPlaybackEngine
 import com.dialbird.app.ui.resetJvmKeyRepeatState
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.withTestDialbirdStore
 import java.util.Locale
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
+import com.dialbird.app.ui.setDialbirdContent
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class)
 class MultiViewAdaptiveRegressionTest {
@@ -67,14 +66,9 @@ class MultiViewAdaptiveRegressionTest {
                 var compact by mutableStateOf(false)
                 val state = MainUiState(multiViewBudget = budget)
                 setContent {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides false,
-                            LocalDensity provides Density(1f, if (compact) 2f else 1f),
-                        ) {
-                            Box(Modifier.size(520.dp, if (compact) 176.dp else 720.dp)) {
-                                MultiViewScreen(state, store)
-                            }
+                    DialbirdUiTestHost(extraLocals = listOf(LocalDensity provides Density(1f, if (compact) 2f else 1f))) {
+                        Box(Modifier.size(520.dp, if (compact) 176.dp else 720.dp)) {
+                            MultiViewScreen(state, store)
                         }
                     }
                 }
@@ -103,18 +97,14 @@ class MultiViewAdaptiveRegressionTest {
         var tv by mutableStateOf(false)
         var audio by mutableStateOf(false)
         setContent {
-            ProvideAppResourceLocale(Locale.ENGLISH) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    CompositionLocalProvider(LocalIsTvDevice provides tv, LocalDensity provides Density(1f, 1f)) {
-                        MultiViewGridTile(
-                            playbackEngine = engine, tileIndex = 0, channel = channels.first(),
-                            isFocusedTile = true, isAudioPlaying = audio, errorMessage = null,
-                            tileFocusRequester = requester, onFocusTile = {}, onPromoteFullscreen = {},
-                            onRetry = {}, onSwap = {}, showHudInlineFullscreen = false,
-                            modifier = Modifier.size(300.dp, 168.dp).testTag("edge"),
-                        )
-                    }
-                }
+            DialbirdUiTestHost(isTv = tv, withResourceLocale = true, extraLocals = listOf(LocalDensity provides Density(1f, 1f))) {
+                MultiViewGridTile(
+                    playbackEngine = engine, tileIndex = 0, channel = channels.first(),
+                    isFocusedTile = true, isAudioPlaying = audio, errorMessage = null,
+                    tileFocusRequester = requester, onFocusTile = {}, onPromoteFullscreen = {},
+                    onRetry = {}, onSwap = {}, showHudInlineFullscreen = false,
+                    modifier = Modifier.size(300.dp, 168.dp).testTag("edge"),
+                )
             }
         }
         for (remote in listOf(false, true)) {
@@ -151,23 +141,21 @@ class MultiViewAdaptiveRegressionTest {
                 var primary by mutableStateOf(0)
                 var direction by mutableStateOf(LayoutDirection.Ltr)
                 setContent {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides true, LocalDensity provides Density(1f, 1f),
-                            LocalLayoutDirection provides direction,
-                        ) {
-                            Box(Modifier.size(960.dp, 540.dp)) {
-                                MultiViewScreen(
-                                    MainUiState(
-                                        isTvDevice = true, multiViewBudget = budget,
-                                        multiView = MultiViewUiState(
-                                            layout = "PIP", tileChannels = channels.take(2),
-                                            focusedTileIndex = primary, primaryTileIndex = primary,
-                                            audioPlayingTileIndex = primary,
-                                        ),
-                                    ), store,
-                                )
-                            }
+                    DialbirdUiTestHost(
+                        isTv = true,
+                        extraLocals = listOf(LocalDensity provides Density(1f, 1f), LocalLayoutDirection provides direction),
+                    ) {
+                        Box(Modifier.size(960.dp, 540.dp)) {
+                            MultiViewScreen(
+                                MainUiState(
+                                    isTvDevice = true, multiViewBudget = budget,
+                                    multiView = MultiViewUiState(
+                                        layout = "PIP", tileChannels = channels.take(2),
+                                        focusedTileIndex = primary, primaryTileIndex = primary,
+                                        audioPlayingTileIndex = primary,
+                                    ),
+                                ), store,
+                            )
                         }
                     }
                 }
@@ -208,29 +196,27 @@ class MultiViewAdaptiveRegressionTest {
                 var layout by mutableStateOf("1+3")
                 val attached = IntArray(4)
                 val released = IntArray(4)
-                setContent {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides false, LocalDensity provides Density(1f, 2f),
-                            LocalPlatformVideoSurface provides { slot, _, _, _, _, modifier ->
-                                DisposableEffect(slot) {
-                                    attached[slot]++
-                                    onDispose { released[slot]++ }
-                                }
-                                Box(modifier.background(Color.Magenta))
-                            },
-                        ) {
-                            Box(Modifier.size(320.dp, 680.dp)) {
-                                MultiViewScreen(
-                                    MainUiState(
-                                        multiViewBudget = budget,
-                                        multiView = MultiViewUiState(
-                                            layout = layout, tileChannels = channels,
-                                            focusedTileIndex = audio, audioPlayingTileIndex = audio,
-                                        ),
-                                    ), store,
-                                )
+                setDialbirdContent {
+                    CompositionLocalProvider(
+                        LocalIsTvDevice provides false, LocalDensity provides Density(1f, 2f),
+                        LocalPlatformVideoSurface provides { slot, _, _, _, _, modifier ->
+                            DisposableEffect(slot) {
+                                attached[slot]++
+                                onDispose { released[slot]++ }
                             }
+                            Box(modifier.background(Color.Magenta))
+                        },
+                    ) {
+                        Box(Modifier.size(320.dp, 680.dp)) {
+                            MultiViewScreen(
+                                MainUiState(
+                                    multiViewBudget = budget,
+                                    multiView = MultiViewUiState(
+                                        layout = layout, tileChannels = channels,
+                                        focusedTileIndex = audio, audioPlayingTileIndex = audio,
+                                    ),
+                                ), store,
+                            )
                         }
                     }
                 }
@@ -272,14 +258,8 @@ class MultiViewAdaptiveRegressionTest {
                 var scale by mutableStateOf(1f)
                 var direction by mutableStateOf(LayoutDirection.Ltr)
                 setContent {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides false,
-                            LocalDensity provides Density(1f, scale),
-                            LocalLayoutDirection provides direction,
-                        ) {
-                            Box(Modifier.size(360.dp, 640.dp)) { MultiViewScreen(state, store) }
-                        }
+                    DialbirdUiTestHost(extraLocals = listOf(LocalDensity provides Density(1f, scale), LocalLayoutDirection provides direction)) {
+                        Box(Modifier.size(360.dp, 640.dp)) { MultiViewScreen(state, store) }
                     }
                 }
                 for (dir in listOf(LayoutDirection.Ltr, LayoutDirection.Rtl)) {
@@ -363,12 +343,13 @@ class MultiViewAdaptiveRegressionTest {
                 )
                 setContent {
                     val locale = Locale.forLanguageTag("es")
-                    ProvideAppResourceLocale(locale) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = locale) {
-                            CompositionLocalProvider(LocalIsTvDevice provides true, LocalDensity provides Density(1f, 1.5f)) {
-                                Box(Modifier.size(960.dp, 540.dp)) { MultiViewScreen(state, store) }
-                            }
-                        }
+                    DialbirdUiTestHost(
+                        isTv = true,
+                        locale = locale,
+                        withResourceLocale = true,
+                        extraLocals = listOf(LocalDensity provides Density(1f, 1.5f)),
+                    ) {
+                        Box(Modifier.size(960.dp, 540.dp)) { MultiViewScreen(state, store) }
                     }
                 }
                 val retry = onNodeWithText("Reintentar")

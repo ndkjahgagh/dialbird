@@ -1,43 +1,15 @@
 import Foundation
 import TVServices
 
-private struct SharedTopShelfChannelEntry: Codable {
-    var channelId: String
-    var title: String
-    var programTitle: String
-    var badge: String
-    var logoUrl: String?
-}
-
-private struct SharedTopShelfResumeEntry: Codable {
-    var itemKey: String
-    var title: String
-    var progressFraction: Double
-    var artworkUrl: String?
-}
-
-private struct SharedTopShelfSnapshot: Codable {
-    var parentalRestricted: Bool
-    var favoriteChannels: [SharedTopShelfChannelEntry]
-    var continueWatching: [SharedTopShelfResumeEntry]
-    var updatedAtEpochSec: Int64
-    var hasFavorites: Bool?
-    var sportsEnabled: Bool?
-    var liveGames: [TopShelfSportsEntry]?
-}
-
 /// tvOS Top Shelf provider reading sanitized snapshots from App Group `group.com.dialbird.app`
 /// and deep-linking back into `dialbird://` playback targets without opening gated items when restricted.
 final class TopShelfContentProvider: TVTopShelfContentProvider {
-    private static let appGroupId = "group.com.dialbird.app"
-    private static let snapshotKey = "dialbird_top_shelf_snapshot_v1"
-
     override func loadTopShelfContent() async -> TVTopShelfContent? {
-        guard let defaults = UserDefaults(suiteName: Self.appGroupId) else {
+        guard let defaults = UserDefaults(suiteName: TopShelfSportsStore.appGroupId) else {
             return makeFallbackContent()
         }
-        let snapshot: SharedTopShelfSnapshot? = defaults.data(forKey: Self.snapshotKey).flatMap {
-            try? JSONDecoder().decode(SharedTopShelfSnapshot.self, from: $0)
+        let snapshot: TopShelfSnapshot? = defaults.data(forKey: TopShelfSnapshot.defaultsKey).flatMap {
+            try? JSONDecoder().decode(TopShelfSnapshot.self, from: $0)
         }
         let sportsSnapshot = TopShelfSportsStore.load(from: defaults)
 

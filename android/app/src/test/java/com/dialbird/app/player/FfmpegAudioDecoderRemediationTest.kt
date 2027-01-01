@@ -254,7 +254,6 @@ class FfmpegAudioDecoderRemediationTest {
             assertTrue(decoder.hasOutputFormat())
             assertEquals(2, decoder.channelCount)
             assertEquals(44_100, decoder.sampleRate)
-            assertEquals(0, decoder.formatChangeCount)
             val pcmFmt = decoder.getOutputFormatForBuffer(outAfterReset.data)
             assertNotNull(pcmFmt)
             assertEquals(2, pcmFmt!!.channelCount)
@@ -319,7 +318,7 @@ class FfmpegAudioDecoderRemediationTest {
             assertNull(decoder.decodeDirect(makeInputBuffer(byteArrayOf(1, 2, 3, 4)), bufStereo))
             assertEquals(2, decoder.channelCount)
             assertEquals(48_000, decoder.sampleRate)
-            assertEquals(0, decoder.formatChangeCount)
+            assertFalse(decoder.getOutputFormatForBuffer(bufStereo.data)!!.formatChanged)
 
             // Frame 2 (pipelined before frame 1 drains): switches to 5.1 surround at 48 kHz
             decoder.nativeChannels = 6
@@ -328,7 +327,6 @@ class FfmpegAudioDecoderRemediationTest {
             assertNull(decoder.decodeDirect(makeInputBuffer(byteArrayOf(5, 6, 7, 8)), bufSurround))
             assertEquals(6, decoder.channelCount)
             assertEquals(48_000, decoder.sampleRate)
-            assertEquals(1, decoder.formatChangeCount)
 
             // Per-buffer metadata stays accurate even when both buffers are simultaneously in flight.
             assertEquals(2, decoder.getOutputFormatForBuffer(bufStereo.data)!!.channelCount)
@@ -342,7 +340,7 @@ class FfmpegAudioDecoderRemediationTest {
             assertNull(decoder.decodeDirect(makeInputBuffer(byteArrayOf(9, 10, 11, 12)), bufBackStereo))
             assertEquals(2, decoder.channelCount)
             assertEquals(44_100, decoder.sampleRate)
-            assertEquals(2, decoder.formatChangeCount)
+            assertTrue(decoder.getOutputFormatForBuffer(bufBackStereo.data)!!.formatChanged)
 
             // Drive the renderer's format-tracking AudioSink across the 2.0 -> 5.1 -> 2.0/44.1k transitions.
             val trackedSink = renderer.trackedSink()

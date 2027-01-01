@@ -53,10 +53,7 @@ extension SettingsView {
             ))
             .foregroundStyle(theme.textPrimary)
 
-            let activeTz = DialbirdTimeFormatter.resolvedTimeZone(
-                useDeviceLocal: st.useDeviceLocalTimezone,
-                manualId: st.manualTimezoneId
-            )
+            let activeTz = DialbirdTimeFormatter.resolvedTimeZone(for: st)
             Toggle(model.loc("settings_use_device_tz_title"), isOn: Binding(
                 get: { st.useDeviceLocalTimezone },
                 set: { model.setUseDeviceLocalTimezone($0) }

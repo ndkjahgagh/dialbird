@@ -1,6 +1,5 @@
 package com.dialbird.app.ui.settings
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runDesktopComposeUiTest
@@ -8,17 +7,13 @@ import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.SourceGroupSummary
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
-import com.dialbird.app.ui.PlatformUiBridge
-import com.dialbird.app.ui.ProvidePlatformBackHost
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import java.util.Locale
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getString
 import org.junit.Test
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class)
 class SourceGroupTvFocusTest {
@@ -36,20 +31,13 @@ class SourceGroupTvFocusTest {
                 hasText(label(Res.string.source_groups_deselect_visible))
             val groups = listOf(SourceGroupSummary("Other", -1)) + List(12) { SourceGroupSummary("Feed $it", -1) }
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-                ) {
-                    DialbirdAppTheme(locale = Locale.getDefault()) {
-                        ProvidePlatformBackHost {
-                            SourceGroupFilterDialog(
-                                source = source,
-                                onLoadGroups = { groups },
-                                onSaveGroups = { error("No save requested") },
-                                onDismiss = { error("Unexpected dismissal") },
-                            )
-                        }
-                    }
+                DialbirdUiTestHost(isTv = true, locale = Locale.getDefault()) {
+                    SourceGroupFilterDialog(
+                        source = source,
+                        onLoadGroups = { groups },
+                        onSaveGroups = { error("No save requested") },
+                        onDismiss = { error("Unexpected dismissal") },
+                    )
                 }
             }
             // In TV browse mode the field is read-only until the first Enter.

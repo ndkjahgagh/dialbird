@@ -23,7 +23,7 @@ import com.dialbird.app.windows.desktop.player.LibMpvNative
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.app.windows.desktop.player.MpvHdrMetadataExtractor
 import com.dialbird.app.windows.desktop.player.MpvAudioMatrix
-import com.dialbird.app.windows.desktop.player.Win32GlContext
+import com.dialbird.app.windows.desktop.player.MpvSlotSecurity
 import com.dialbird.app.windows.desktop.player.WindowsDisplayHdrBackend
 import com.dialbird.app.windows.desktop.player.WindowsDisplayHdrController
 import com.dialbird.app.windows.desktop.player.shouldUseNativeWidSurface
@@ -52,7 +52,6 @@ class Wave6ADesktopEngineAndWasapiTest {
         assertEquals(20, WindowsDisplayHdrController.DISPLAYCONFIG_PATH_SOURCE_INFO().size())
         assertEquals(48, WindowsDisplayHdrController.DISPLAYCONFIG_PATH_TARGET_INFO().size())
         assertEquals(72, WindowsDisplayHdrController.DISPLAYCONFIG_PATH_INFO().size())
-        assertEquals(64, WindowsDisplayHdrController.DISPLAYCONFIG_MODE_INFO().size())
         assertEquals(20, WindowsDisplayHdrController.DISPLAYCONFIG_DEVICE_INFO_HEADER().size())
         assertEquals(84, WindowsDisplayHdrController.DISPLAYCONFIG_SOURCE_DEVICE_NAME().size())
         assertEquals(104, Win32DisplayNative.MONITORINFOEXW().size())
@@ -154,7 +153,7 @@ class Wave6ADesktopEngineAndWasapiTest {
             ),
         )
         fun optionsAtStep(config: PlayerEngineConfig, step: Int) =
-            LibMpvPlaybackEngine.buildDesktopAudioOptions(MpvAudioMatrix.effectiveAudioMatrixConfig(config, step))
+            MpvAudioMatrix.buildDesktopAudioOptions(MpvAudioMatrix.effectiveAudioMatrixConfig(config, step))
 
         // 1. The final fallback step is shared PCM, even when passthrough was requested
         val sharedAuto = optionsAtStep(passthrough, step = 3)
@@ -179,37 +178,37 @@ class Wave6ADesktopEngineAndWasapiTest {
         assertEquals("ac3,eac3,dts-hd,truehd", hdmi["audio-spdif"])
 
         // 4. Loudness filters
-        assertEquals("", LibMpvPlaybackEngine.buildDesktopAudioFilterChain(BroadcastLoudnessMode.OFF))
+        assertEquals("", MpvAudioMatrix.buildDesktopAudioFilterChain(BroadcastLoudnessMode.OFF))
         assertEquals(
             "lavfi=[loudnorm=I=-23:TP=-2.0:LRA=6]",
-            LibMpvPlaybackEngine.buildDesktopAudioFilterChain(BroadcastLoudnessMode.NIGHT),
+            MpvAudioMatrix.buildDesktopAudioFilterChain(BroadcastLoudnessMode.NIGHT),
         )
 
         // 5. Kodi clean-room Exclusive channel step-down & failure detection + AudioCategory_Media semantics
-        assertEquals("7.1,5.1,stereo" to true, LibMpvPlaybackEngine.nextWasapiExclusiveFallbackStep(0))
-        assertEquals("5.1,stereo" to true, LibMpvPlaybackEngine.nextWasapiExclusiveFallbackStep(1))
-        assertEquals("stereo" to true, LibMpvPlaybackEngine.nextWasapiExclusiveFallbackStep(2))
-        assertEquals("7.1,5.1,stereo" to false, LibMpvPlaybackEngine.nextWasapiExclusiveFallbackStep(3))
-        assertNull(LibMpvPlaybackEngine.nextWasapiExclusiveFallbackStep(4))
+        assertEquals("7.1,5.1,stereo" to true, MpvAudioMatrix.nextWasapiExclusiveFallbackStep(0))
+        assertEquals("5.1,stereo" to true, MpvAudioMatrix.nextWasapiExclusiveFallbackStep(1))
+        assertEquals("stereo" to true, MpvAudioMatrix.nextWasapiExclusiveFallbackStep(2))
+        assertEquals("7.1,5.1,stereo" to false, MpvAudioMatrix.nextWasapiExclusiveFallbackStep(3))
+        assertNull(MpvAudioMatrix.nextWasapiExclusiveFallbackStep(4))
 
-        assertTrue(LibMpvPlaybackEngine.isWasapiExclusiveFormatFailureLog("[ao/wasapi] Unsupported format 7.1"))
-        assertTrue(LibMpvPlaybackEngine.isWasapiExclusiveFormatFailureLog("[ao/wasapi] AUDCLNT_E_DEVICE_IN_USE"))
-        assertFalse(LibMpvPlaybackEngine.isWasapiExclusiveFormatFailureLog("[ffmpeg] HTTP error 404"))
+        assertTrue(MpvAudioMatrix.isWasapiExclusiveFormatFailureLog("[ao/wasapi] Unsupported format 7.1"))
+        assertTrue(MpvAudioMatrix.isWasapiExclusiveFormatFailureLog("[ao/wasapi] AUDCLNT_E_DEVICE_IN_USE"))
+        assertFalse(MpvAudioMatrix.isWasapiExclusiveFormatFailureLog("[ffmpeg] HTTP error 404"))
     }
 
     @Test
     fun rejectedBitstreamsUseSharedPcmWithoutWaitingForMoreWasapiErrors() {
-        assertTrue(LibMpvPlaybackEngine.isWasapiExclusiveFormatFailureLog("Unsupported format", "ao/wasapi"))
-        assertFalse(LibMpvPlaybackEngine.isWasapiExclusiveFormatFailureLog("Unsupported format", "ffmpeg"))
+        assertTrue(MpvAudioMatrix.isWasapiExclusiveFormatFailureLog("Unsupported format", "ao/wasapi"))
+        assertFalse(MpvAudioMatrix.isWasapiExclusiveFormatFailureLog("Unsupported format", "ffmpeg"))
         val formats = "ac3,eac3,dts-hd"
         for (codec in listOf("ac3", "eac3", "dts")) {
-            val step = requireNotNull(LibMpvPlaybackEngine.wasapiStepAfterFailure(0, codec, formats))
-            assertEquals("7.1,5.1,stereo" to false, LibMpvPlaybackEngine.nextWasapiExclusiveFallbackStep(step))
-            assertNull(LibMpvPlaybackEngine.wasapiStepAfterFailure(step, codec, formats))
+            val step = requireNotNull(MpvAudioMatrix.wasapiStepAfterFailure(0, codec, formats))
+            assertEquals("7.1,5.1,stereo" to false, MpvAudioMatrix.nextWasapiExclusiveFallbackStep(step))
+            assertNull(MpvAudioMatrix.wasapiStepAfterFailure(step, codec, formats))
         }
-        assertEquals(1, LibMpvPlaybackEngine.wasapiStepAfterFailure(0, "aac", formats))
-        assertEquals(1, LibMpvPlaybackEngine.wasapiStepAfterFailure(0, "ac3", "eac3"))
-        assertEquals(2, LibMpvPlaybackEngine.wasapiStepAfterFailure(1, "ac3", ""))
+        assertEquals(1, MpvAudioMatrix.wasapiStepAfterFailure(0, "aac", formats))
+        assertEquals(1, MpvAudioMatrix.wasapiStepAfterFailure(0, "ac3", "eac3"))
+        assertEquals(2, MpvAudioMatrix.wasapiStepAfterFailure(1, "ac3", ""))
     }
 
     @Test
@@ -220,7 +219,7 @@ class Wave6ADesktopEngineAndWasapiTest {
         assertEquals("bwdif=mode=send_field:deint=interlaced", MpvHdrMetadataExtractor.buildDesktopVideoFilterChain(d3d11VsrEnabled = false, useD3d11Api = true, deinterlaceActive = true))
         assertEquals("bwdif=mode=send_field:deint=interlaced,d3d11vpp", MpvHdrMetadataExtractor.buildDesktopVideoFilterChain(d3d11VsrEnabled = true, useD3d11Api = true, deinterlaceActive = true))
 
-        val hdrOpts = LibMpvPlaybackEngine.buildDesktopVideoHdrOptions(
+        val hdrOpts = MpvHdrMetadataExtractor.buildDesktopVideoHdrOptions(
             config = PlayerEngineConfig(doviProfile7Mode = DoviProfile7Mode.CONVERT_TO_8_1),
             enhancement = DesktopVideoEnhancementConfig(d3d11VsrEnabled = true),
             useD3d11Api = true,
@@ -230,7 +229,7 @@ class Wave6ADesktopEngineAndWasapiTest {
         assertEquals("bwdif=mode=send_field:deint=interlaced,d3d11vpp", hdrOpts["vf"])
 
         // The desktop demuxer uses bounded memory for all playback modes.
-        val timeshiftOpts = LibMpvPlaybackEngine.buildDesktopCacheOptions(
+        val timeshiftOpts = MpvSlotSecurity.buildDesktopCacheOptions(
             config = PlayerEngineConfig(liveTimeshiftSec = 120),
             isLive = true,
             bypassVodDiskCache = false,
@@ -240,7 +239,7 @@ class Wave6ADesktopEngineAndWasapiTest {
         assertEquals("120", timeshiftOpts["cache-secs"])
         assertEquals("201326592", timeshiftOpts["demuxer-max-back-bytes"])
 
-        val vodOpts = LibMpvPlaybackEngine.buildDesktopCacheOptions(
+        val vodOpts = MpvSlotSecurity.buildDesktopCacheOptions(
             config = PlayerEngineConfig(),
             isLive = false,
             bypassVodDiskCache = false,
@@ -249,7 +248,7 @@ class Wave6ADesktopEngineAndWasapiTest {
         assertNull(vodOpts["demuxer-cache-dir"])
         assertEquals("30", vodOpts["cache-secs"])
 
-        val liveRamOpts = LibMpvPlaybackEngine.buildDesktopCacheOptions(
+        val liveRamOpts = MpvSlotSecurity.buildDesktopCacheOptions(
             config = PlayerEngineConfig(liveTimeshiftSec = 0),
             isLive = true,
             bypassVodDiskCache = false,

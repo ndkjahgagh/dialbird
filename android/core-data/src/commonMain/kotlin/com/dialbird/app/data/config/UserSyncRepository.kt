@@ -5,7 +5,6 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.FavoriteChannelEntity
 import com.dialbird.app.data.db.GroupPrefEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
-import com.dialbird.app.data.db.SyncApplyCheckpointEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.ingest.IptvHttpClient
@@ -112,7 +111,6 @@ class UserSyncRepository(
         }
         prefs.edit(commit = true) {
             putString(PREF_SYNC_TOMBSTONES, json.encodeToString(sanitized))
-            UxPreferencesStore.bumpTombstoneRevisionLocked(prefs, this)
         }
     }
 
@@ -143,7 +141,7 @@ class UserSyncRepository(
         }
     }
 
-    fun saveTombstones(state: UserSyncTombstoneState) {
+    internal fun saveTombstones(state: UserSyncTombstoneState) {
         val syncConfigured = isSyncConfiguredOutsideLock()
         UxPreferencesStore.withPersonalizationLock {
             synchronized(tombstoneLock) {
@@ -976,7 +974,6 @@ class UserSyncRepository(
                             protectUnsynced = syncConfigured || mergedState.lastSuccessfulUploadEpochMs > 0L,
                         )
                         putString(PREF_SYNC_TOMBSTONES, json.encodeToString(sanitized))
-                        UxPreferencesStore.bumpTombstoneRevisionLocked(prefs, this)
                     }
                 },
             )

@@ -60,6 +60,7 @@ import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.player.VerifiedStreamStatsFormatter
 import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.SnapshotKey
 import com.dialbird.app.ui.guide.ChannelGuideRow
 import com.dialbird.app.ui.guide.GuideAutoPreviewPolicy
 import com.dialbird.app.ui.guide.RestoreChannelFocusEffect
@@ -97,7 +98,7 @@ fun FavoritesScreen(
     val haptic = LocalHapticFeedback.current
     val allChannels = state.visibleChannels
     // AND-PERF-3: O(|recents| + |favorites|) lookup via pre-indexed visiblePositions instead of scanning 20k channels.
-    val wantedById = remember(viewModel, allChannels, state.recentChannelIds, state.favoriteOrderIds, state.favoriteChannelIds) {
+    val wantedById = remember(viewModel, SnapshotKey(allChannels), state.recentChannelIds, state.favoriteOrderIds, SnapshotKey(state.favoriteChannelIds)) {
         val wantedIds = HashSet<String>(
             state.recentChannelIds.size + state.favoriteOrderIds.size + state.favoriteChannelIds.size,
         )
@@ -152,7 +153,7 @@ fun FavoritesScreen(
     val contextFocusRestore = rememberTvFocusRestoreScope()
     val listState = rememberLazyListState()
     val searchBtnFocusRequester = remember { FocusRequester() }
-    LaunchedEffect(state.isMutationRestricted, state.visibleChannels) {
+    LaunchedEffect(state.isMutationRestricted, SnapshotKey(state.visibleChannels)) {
         val cId = contextChannel?.channelId ?: return@LaunchedEffect
         if (cId !in viewModel.visiblePositions(state.visibleChannels)) contextChannel = null
     }

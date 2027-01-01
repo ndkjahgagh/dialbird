@@ -1,6 +1,5 @@
 package com.dialbird.app.ui.settings
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -17,15 +16,10 @@ import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.v2.runComposeUiTest
 import com.dialbird.app.LanSetupUiState
 import com.dialbird.app.data.config.LanOnboardingServer
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
-import com.dialbird.app.ui.PlatformUiBridge
-import com.dialbird.app.ui.ProvidePlatformBackHost
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import org.junit.Test
 import java.util.Locale
 import kotlin.test.assertTrue
+import com.dialbird.app.ui.setDialbirdContent
 
 @OptIn(ExperimentalTestApi::class)
 class LanSetupModalTest {
@@ -40,15 +34,8 @@ class LanSetupModalTest {
             qrMatrix = LanOnboardingServer.generateQrMatrix("https://example.test/", 320),
             certificateFingerprint = fingerprint,
         )
-        setContent {
-            CompositionLocalProvider(
-                LocalIsTvDevice provides true,
-                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-            ) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost { LanSetupModal(setup) {} }
-                }
-            }
+        setDialbirdContent(isTv = true) {
+            LanSetupModal(setup) {} 
         }
         waitForIdle()
         val done = onNodeWithText(getString(Res.string.source_lan_done_stop))

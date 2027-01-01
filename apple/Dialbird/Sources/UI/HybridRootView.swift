@@ -5,14 +5,16 @@ import DialbirdCore
 struct RailAvatar: View {
     let name: String
     let color: String
+    var size: CGFloat = 24
 
     var body: some View {
+        let initial = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased()
         Circle()
             .fill(DialbirdTheme.color(hex: color))
-            .frame(width: 24, height: 24)
+            .frame(width: size, height: size)
             .overlay(
-                Text(String(name.prefix(1)).uppercased())
-                    .font(DialbirdTheme.font(11, weight: .bold))
+                Text(initial.isEmpty ? "D" : initial)
+                    .font(DialbirdTheme.font(size == 24 ? 11 : size * 0.42, weight: .bold))
                     .foregroundStyle(DialbirdTheme.usesDarkForeground(hex: color) ? Color.black : Color.white)
             )
     }
@@ -234,19 +236,9 @@ struct HybridRootView: View {
     @FocusState private var tvFocusedSection: NavSection?
     #endif
 
-    private func resolvedTimeZone(for st: MainUiState) -> TimeZone {
-        DialbirdTimeFormatter.resolvedTimeZone(
-            useDeviceLocal: st.useDeviceLocalTimezone,
-            manualId: st.manualTimezoneId
-        )
-    }
-
     private var theme: DialbirdTheme {
         let shell = model.shellSlice
-        let tz = DialbirdTimeFormatter.resolvedTimeZone(
-            useDeviceLocal: shell.useDeviceLocalTimezone,
-            manualId: shell.manualTimezoneId
-        )
+        let tz = DialbirdTimeFormatter.resolvedTimeZone(for: shell)
         return DialbirdTheme.resolve(
             mode: shell.themeMode,
             systemScheme: systemScheme,
@@ -273,7 +265,7 @@ struct HybridRootView: View {
         // A-PERF-1: Subscribe strictly to `shellSlice` (and `toastState`/`appLanguageTag`) instead of monolithic `uiState`.
         let shell = model.shellSlice
         let st = model.currentState
-        let activeTz = resolvedTimeZone(for: st)
+        let activeTz = DialbirdTimeFormatter.resolvedTimeZone(for: st)
         let renderedAt = Date()
         let scheduleTaskKey = "\(shell.themeMode.name)|\(shell.themeLightStartMin)|\(shell.themeDarkStartMin)|\(activeTz.identifier)|\(themeScheduleRevision)"
 
@@ -471,7 +463,7 @@ struct HybridRootView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach(visibleNavItems(st), id: \.section) { item in
+                    ForEach(AppleNavPolicy.visibleSections(for: st), id: \.section) { item in
                         Button {
                             model.store.selectSection(section: item.section)
                         } label: {
@@ -786,9 +778,5 @@ struct HybridRootView: View {
             return true
         }
         return tab == active
-    }
-
-    private func visibleNavItems(_ st: MainUiState) -> [(section: NavSection, titleKey: String, icon: String)] {
-        AppleNavPolicy.visibleSections(for: st).map { ($0.section, $0.titleKey, $0.icon) }
     }
 }

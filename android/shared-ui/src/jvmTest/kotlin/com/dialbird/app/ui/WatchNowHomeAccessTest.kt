@@ -28,9 +28,6 @@ import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexMediaVersion
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.vod.PlexHomeShelf
 import com.dialbird.app.ui.vod.PlexShelfKind
 import org.junit.Assert.assertEquals
@@ -96,14 +93,12 @@ class WatchNowHomeAccessTest {
                     favoriteChannelIds = setOf(favorite.channelId), lastChannelId = first.channelId,
                     enabledModules = allModules.copy(plex = false, jellyfin = false),
                 )
-                setContent {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                        ) {
-                            Box(Modifier.size(380.dp, 700.dp)) {
-                                WatchNowHomeScreen(state, store, remember { FocusRequester() })
-                            }
+                setDialbirdContent {
+                    CompositionLocalProvider(
+                        LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
+                    ) {
+                        Box(Modifier.size(380.dp, 700.dp)) {
+                            WatchNowHomeScreen(state, store, remember { FocusRequester() })
                         }
                     }
                 }
@@ -129,14 +124,12 @@ class WatchNowHomeAccessTest {
                     favoriteChannelIds = setOf(favorite.channelId), lastChannelId = first.channelId,
                     enabledModules = allModules.copy(plex = false, jellyfin = false),
                 )
-                setContent {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                        ) {
-                            Box(Modifier.size(380.dp, 700.dp)) {
-                                WatchNowHomeScreen(state, store, remember { FocusRequester() })
-                            }
+                setDialbirdContent {
+                    CompositionLocalProvider(
+                        LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
+                    ) {
+                        Box(Modifier.size(380.dp, 700.dp)) {
+                            WatchNowHomeScreen(state, store, remember { FocusRequester() })
                         }
                     }
                 }
@@ -544,19 +537,13 @@ class WatchNowHomeAccessTest {
                 )
                 setContent {
                     val entryFocus = remember { FocusRequester() }
-                    val bridge = remember { object : PlatformUiBridge {} }
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides false,
-                        LocalDialbirdPlatformUi provides bridge,
-                    ) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                                WatchNowHomeScreen(
-                                    state = lockedPlexState,
-                                    viewModel = store,
-                                    entryFocus = entryFocus,
-                                )
-                            }
+                    DialbirdUiTestHost {
+                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                            WatchNowHomeScreen(
+                                state = lockedPlexState,
+                                viewModel = store,
+                                entryFocus = entryFocus,
+                            )
                         }
                     }
                 }

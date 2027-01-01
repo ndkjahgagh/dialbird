@@ -54,7 +54,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
     @Test
     fun runtimeOptionsEnforceAudioTrackOpenSlesSwresampleAndSubMarginY() {
         val cfg = SlotPlaybackConfig(channelId = "ch-1", isLive = false)
-        val opts = AndroidMpvPlaybackEngine.buildRuntimeMpvOptions(
+        val opts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = baseRequest,
             config = cfg,
         )
@@ -77,7 +77,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         )
         assertEquals(
             "",
-            AndroidMpvPlaybackEngine.buildAudioSpdifString(
+            MpvOptionsBuilder.buildAudioSpdifString(
                 codecs = allCodecs,
                 forceTrueHd = true,
                 bluetoothAudioActive = true,
@@ -92,7 +92,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
                 plexAudioPassthroughCodecs = allCodecs,
             ),
         )
-        val btOpts = AndroidMpvPlaybackEngine.buildRuntimeMpvOptions(
+        val btOpts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = baseRequest,
             config = cfg,
             audioAttemptStage = AndroidMpvPlaybackEngine.AudioPassthroughStage.IEC_CARRIER_8CH_192K,
@@ -105,7 +105,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         // Direct profile probe stage selection picks optimal initial stage without a failed-open stall.
         assertEquals(
             AndroidMpvPlaybackEngine.AudioPassthroughStage.LPCM_7_1_FALLBACK,
-            AndroidMpvPlaybackEngine.selectInitialAudioPassthroughStage(
+            MpvOptionsBuilder.selectInitialAudioPassthroughStage(
                 config = cfg.engineConfig,
                 bluetoothAudioActive = true,
                 supportsIec192k8ch = true,
@@ -114,7 +114,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         )
         assertEquals(
             AndroidMpvPlaybackEngine.AudioPassthroughStage.IEC_CARRIER_8CH_192K,
-            AndroidMpvPlaybackEngine.selectInitialAudioPassthroughStage(
+            MpvOptionsBuilder.selectInitialAudioPassthroughStage(
                 config = cfg.engineConfig,
                 bluetoothAudioActive = false,
                 supportsIec192k8ch = true,
@@ -123,7 +123,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         )
         assertEquals(
             AndroidMpvPlaybackEngine.AudioPassthroughStage.RAW_DIRECT_FORMAT,
-            AndroidMpvPlaybackEngine.selectInitialAudioPassthroughStage(
+            MpvOptionsBuilder.selectInitialAudioPassthroughStage(
                 config = cfg.engineConfig,
                 bluetoothAudioActive = false,
                 supportsIec192k8ch = false,
@@ -132,7 +132,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         )
         assertEquals(
             AndroidMpvPlaybackEngine.AudioPassthroughStage.LPCM_7_1_FALLBACK,
-            AndroidMpvPlaybackEngine.selectInitialAudioPassthroughStage(
+            MpvOptionsBuilder.selectInitialAudioPassthroughStage(
                 config = cfg.engineConfig.copy(forceTrueHdPassthrough = false),
                 bluetoothAudioActive = false,
                 supportsIec192k8ch = false,
@@ -143,21 +143,21 @@ class Wave5CAndroidMpvAndSurfaceTest {
 
     @Test
     fun lavfiLoudnessAndGainFilterChainBuildsCleanlyAcrossModes() {
-        assertEquals("", AndroidMpvPlaybackEngine.buildMpvAudioFilterChain(BroadcastLoudnessMode.OFF, 100))
+        assertEquals("", MpvOptionsBuilder.buildMpvAudioFilterChain(BroadcastLoudnessMode.OFF, 100))
         assertEquals(
             "lavfi=[volume=1.7783,alimiter=limit=0.95]",
-            AndroidMpvPlaybackEngine.buildMpvAudioFilterChain(BroadcastLoudnessMode.OFF, 150),
+            MpvOptionsBuilder.buildMpvAudioFilterChain(BroadcastLoudnessMode.OFF, 150),
         )
-        val std = AndroidMpvPlaybackEngine.buildMpvAudioFilterChain(BroadcastLoudnessMode.STANDARD, 100)
+        val std = MpvOptionsBuilder.buildMpvAudioFilterChain(BroadcastLoudnessMode.STANDARD, 100)
         assertTrue(std.startsWith("lavfi=[acompressor=") && std.contains("alimiter="))
-        val speechBoosted = AndroidMpvPlaybackEngine.buildMpvAudioFilterChain(BroadcastLoudnessMode.SPEECH, 180)
+        val speechBoosted = MpvOptionsBuilder.buildMpvAudioFilterChain(BroadcastLoudnessMode.SPEECH, 180)
         assertTrue(speechBoosted.contains("volume=2.5119"))
         assertTrue(speechBoosted.contains("highpass=f=220"))
         assertTrue(speechBoosted.contains("acompressor="))
-        val night = AndroidMpvPlaybackEngine.buildMpvAudioFilterChain(BroadcastLoudnessMode.NIGHT, 100)
+        val night = MpvOptionsBuilder.buildMpvAudioFilterChain(BroadcastLoudnessMode.NIGHT, 100)
         assertTrue(night.contains("ratio=6.0"))
 
-        val opts = AndroidMpvPlaybackEngine.buildRuntimeMpvOptions(
+        val opts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = baseRequest,
             config = SlotPlaybackConfig(
                 channelId = "ch-loud",
@@ -187,10 +187,10 @@ class Wave5CAndroidMpvAndSurfaceTest {
         assertEquals(10, pic.gamma)
         assertEquals(2f, pic.sharpen, 0.001f)
 
-        assertEquals("bwdif=mode=send_field", AndroidMpvPlaybackEngine.buildVideoFilterString(true))
-        assertEquals("", AndroidMpvPlaybackEngine.buildVideoFilterString(false))
+        assertEquals("bwdif=mode=send_field", MpvOptionsBuilder.buildVideoFilterString(true))
+        assertEquals("", MpvOptionsBuilder.buildVideoFilterString(false))
 
-        val opts = AndroidMpvPlaybackEngine.buildRuntimeMpvOptions(
+        val opts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = baseRequest,
             config = SlotPlaybackConfig(channelId = "ch-pic"),
             deinterlaceActive = true,
@@ -212,7 +212,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         // A broken MediaTek VC-1 decoder keeps VC-1 on software decode; VVC requires hardware support.
         assertEquals(
             "h264,hevc,vp9,av1,mpeg2video",
-            AndroidMpvPlaybackEngine.buildHwdecCodecs(
+            MpvOptionsBuilder.buildHwdecCodecs(
                 supportsVvcHardware = false,
                 supportsVc1Hardware = true,
                 hasBrokenMediaTekVc1 = true,
@@ -221,7 +221,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         )
         assertEquals(
             "h264,hevc,vp9,av1,mpeg2video,vvc,vc1",
-            AndroidMpvPlaybackEngine.buildHwdecCodecs(
+            MpvOptionsBuilder.buildHwdecCodecs(
                 supportsVvcHardware = true,
                 supportsVc1Hardware = true,
                 hasBrokenMediaTekVc1 = false,
@@ -232,7 +232,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
 
     @Test
     fun gpuNextDvP5P10HdrDiagnosticsDeviceProfileCapsAndTimeshiftWork() {
-        val gpuNextOpts = AndroidMpvPlaybackEngine.buildRuntimeMpvOptions(
+        val gpuNextOpts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = baseRequest,
             config = SlotPlaybackConfig(
                 channelId = "ch-dv",
@@ -254,7 +254,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         assertEquals(null, gpuNextOpts["cache-on-disk"])
         assertEquals(null, gpuNextOpts["demuxer-cache-dir"])
         assertEquals("120", gpuNextOpts["cache-secs"])
-        val tileOpts = AndroidMpvPlaybackEngine.buildRuntimeMpvOptions(
+        val tileOpts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = baseRequest,
             config = SlotPlaybackConfig(
                 channelId = "tile", isLive = true, isMultiView = true,
@@ -266,7 +266,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         assertEquals("4MiB", tileOpts["demuxer-max-back-bytes"])
 
         // FORCE_HDR10 keeps vo=gpu even if useGpuNext=true
-        val forcedHdr10 = AndroidMpvPlaybackEngine.buildRuntimeMpvOptions(
+        val forcedHdr10 = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = baseRequest,
             config = SlotPlaybackConfig(
                 channelId = "ch-hdr10",
@@ -285,7 +285,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         assertEquals(10, MpvOptionsBuilder.cacheSecsForProfile(LiveBufferProfile.NORMAL, true, DeviceMemoryTier.STANDARD))
 
         // HDR / DV P5 / P10 / HDR10+ / Audio Object / IMAX classification
-        val dvP5 = AndroidMpvPlaybackEngine.classifyMpvHdrInfo(
+        val dvP5 = MpvOptionsBuilder.classifyMpvHdrInfo(
             colormatrix = "dolbyvision",
             primaries = "bt.2020",
             gamma = "pq",
@@ -295,7 +295,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         assertEquals(5, dvP5.dolbyVisionProfile)
         assertFalse(dvP5.hdr10PlusPresent)
 
-        val dvP10 = AndroidMpvPlaybackEngine.classifyMpvHdrInfo(
+        val dvP10 = MpvOptionsBuilder.classifyMpvHdrInfo(
             colormatrix = "dolbyvision",
             primaries = "bt.2020",
             gamma = "pq",
@@ -304,7 +304,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         assertEquals("Dolby Vision", dvP10.hdrFormat)
         assertEquals(10, dvP10.dolbyVisionProfile)
 
-        val hdr10Plus = AndroidMpvPlaybackEngine.classifyMpvHdrInfo(
+        val hdr10Plus = MpvOptionsBuilder.classifyMpvHdrInfo(
             colormatrix = "bt.2020-ncl",
             primaries = "bt.2020",
             gamma = "pq",
@@ -313,7 +313,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         assertEquals("HDR10+", hdr10Plus.hdrFormat)
         assertTrue(hdr10Plus.hdr10PlusPresent)
 
-        val (atmosObj, atmosImax) = AndroidMpvPlaybackEngine.classifyMpvAudioObjectAndImax(
+        val (atmosObj, atmosImax) = MpvOptionsBuilder.classifyMpvAudioObjectAndImax(
             audioCodec = "eac3",
             audioCodecDesc = "E-AC-3 JOC / Dolby Atmos",
             aspectRatio = 1.90f,
@@ -321,7 +321,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         assertEquals("Dolby Atmos", atmosObj)
         assertFalse(atmosImax)
 
-        val (dtsxObj, dtsxImax) = AndroidMpvPlaybackEngine.classifyMpvAudioObjectAndImax(
+        val (dtsxObj, dtsxImax) = MpvOptionsBuilder.classifyMpvAudioObjectAndImax(
             audioCodec = "dts",
             audioCodecDesc = "DTS:X",
             aspectRatio = 1.90f,

@@ -81,7 +81,7 @@ class PlexOfflineOwnershipTest {
             status = VodDownloadEntity.STATUS_COMPLETED, plexServerMachineId = server, plexUserUuid = user,
         )
         db.vodDownloadDao().upsert(row)
-        manager.markSmartOwnedDownload(id, PlexSmartDownloadManager.ruleOwnershipKey(rule))
+        PlexSmartDownloadManager.markSmartOwnedEpisodeIfNotManual(dir.absolutePath.toPath(), id, rule)
         return row
     }
 
@@ -157,7 +157,7 @@ class PlexOfflineOwnershipTest {
         db.plexDownloadRuleDao().deleteByKey("default", "B", "100")
         val legacy = PlexDownloadRuleEntity(serverMachineId = "", seriesRatingKey = "100")
         db.plexDownloadRuleDao().upsert(legacy)
-        manager.markSmartOwnedDownload(current.downloadId, PlexSmartDownloadManager.ruleOwnershipKey(legacy))
+        PlexSmartDownloadManager.markSmartOwnedEpisodeIfNotManual(dir.absolutePath.toPath(), current.downloadId, legacy)
         assertEquals(0, manager.evaluateAndSync(config, base).prunedCount)
         assertIntact(current)
         manager.markManualDownload(current.downloadId)

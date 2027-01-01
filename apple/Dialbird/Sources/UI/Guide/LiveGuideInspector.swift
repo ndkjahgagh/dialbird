@@ -24,7 +24,7 @@ extension LiveGuideView {
         )
         let targetProg = selectedProgram
             ?? AppleModelBuilders.shared.nowAndNextProgram(state: st, channelId: ch.channelId, nowSec: nowSec).current
-        let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
+        let tz = DialbirdTimeFormatter.resolvedTimeZone(for: st)
         let catchupTaskKey = GuideCatchupRequest(
             channel: ch, programme: targetProg, profileId: st.activeProfile.id,
             showOnDemand: model.shellSlice.showOnDemandTab, downloadIds: model.catalogSlice.downloadIds

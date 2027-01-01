@@ -27,8 +27,6 @@ import com.dialbird.app.data.config.SyncParentalRelaxationKind
 import com.dialbird.app.data.config.UserSyncBackend
 import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.config.UserSyncResult
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.common_confirm
 import com.dialbird.shared.ui.generated.resources.settings_user_sync_now_btn
@@ -44,6 +42,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.dialbird.app.ui.setDialbirdContent
 
 /**
  * Guards Settings card state lifetime across sync timestamp refreshes, owner changes,
@@ -78,31 +77,29 @@ class SettingsCardLifetimeTest {
         )
         var lastSaved: UserSyncConfig? = null
 
-        setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                val drafts = rememberUserSyncDrafts(config, owner = owner)
-                UserSyncSettingsCard(
-                    syncConfig = config,
-                    syncStatus = status,
-                    smbDvr = SmbDvrUiState(),
-                    activeTimeZone = TimeZone.getTimeZone("UTC"),
-                    use24HourTime = true,
-                    activeLocale = Locale.ENGLISH,
-                    onConfigureSmbDvr = {},
-                    onSaveSyncConfig = { candidate, _, _ ->
-                        lastSaved = candidate
-                        true
-                    },
-                    onTestConnection = {},
-                    onSyncNow = {},
-                    syncPinOwner = null,
-                    hasParentOrAdminPin = false,
-                    onConfirmProfileSync = { _, _ -> UserSyncResult.NotConfigured },
-                    onDismissProfileSync = {},
-                    onClearSync = {},
-                    drafts = drafts,
-                )
-            }
+        setDialbirdContent {
+            val drafts = rememberUserSyncDrafts(config, owner = owner)
+            UserSyncSettingsCard(
+                syncConfig = config,
+                syncStatus = status,
+                smbDvr = SmbDvrUiState(),
+                activeTimeZone = TimeZone.getTimeZone("UTC"),
+                use24HourTime = true,
+                activeLocale = Locale.ENGLISH,
+                onConfigureSmbDvr = {},
+                onSaveSyncConfig = { candidate, _, _ ->
+                    lastSaved = candidate
+                    true
+                },
+                onTestConnection = {},
+                onSyncNow = {},
+                syncPinOwner = null,
+                hasParentOrAdminPin = false,
+                onConfirmProfileSync = { _, _ -> UserSyncResult.NotConfigured },
+                onDismissProfileSync = {},
+                onClearSync = {},
+                drafts = drafts,
+            )
         }
 
         onNodeWithText(testLabel).assertIsEnabled()
@@ -161,50 +158,48 @@ class SettingsCardLifetimeTest {
             ),
         )
 
-        setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                val hostScope = rememberCoroutineScope()
-                scopeRef[0] = hostScope
-                val drafts = rememberUserSyncDrafts(baseConfig, owner = "admin")
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.width(420.dp).height(500.dp),
-                ) {
-                    item(key = "sync_card") {
-                        UserSyncSettingsCard(
-                            syncConfig = baseConfig,
-                            syncStatus = status,
-                            smbDvr = SmbDvrUiState(),
-                            activeTimeZone = TimeZone.getTimeZone("UTC"),
-                            use24HourTime = true,
-                            activeLocale = Locale.ENGLISH,
-                            onConfigureSmbDvr = {},
-                            onSaveSyncConfig = { _, _, _ -> false },
-                            onTestConnection = {},
-                            onSyncNow = {},
-                            syncPinOwner = "Parent",
-                            hasParentOrAdminPin = true,
-                            onConfirmProfileSync = { pin, reviewId ->
-                                assertEquals(42L, reviewId)
-                                lastPin = pin
-                                confirmedCount++
-                                started.complete(Unit)
-                                try {
-                                    gate.await()
-                                } catch (e: kotlinx.coroutines.CancellationException) {
-                                    cancelled = true
-                                    throw e
-                                }
-                            },
-                            onDismissProfileSync = {},
-                            onClearSync = {},
-                            scope = hostScope,
-                            drafts = drafts,
-                        )
-                    }
-                    item(key = "spacer") {
-                        Box(Modifier.height(1_400.dp))
-                    }
+        setDialbirdContent {
+            val hostScope = rememberCoroutineScope()
+            scopeRef[0] = hostScope
+            val drafts = rememberUserSyncDrafts(baseConfig, owner = "admin")
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.width(420.dp).height(500.dp),
+            ) {
+                item(key = "sync_card") {
+                    UserSyncSettingsCard(
+                        syncConfig = baseConfig,
+                        syncStatus = status,
+                        smbDvr = SmbDvrUiState(),
+                        activeTimeZone = TimeZone.getTimeZone("UTC"),
+                        use24HourTime = true,
+                        activeLocale = Locale.ENGLISH,
+                        onConfigureSmbDvr = {},
+                        onSaveSyncConfig = { _, _, _ -> false },
+                        onTestConnection = {},
+                        onSyncNow = {},
+                        syncPinOwner = "Parent",
+                        hasParentOrAdminPin = true,
+                        onConfirmProfileSync = { pin, reviewId ->
+                            assertEquals(42L, reviewId)
+                            lastPin = pin
+                            confirmedCount++
+                            started.complete(Unit)
+                            try {
+                                gate.await()
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                cancelled = true
+                                throw e
+                            }
+                        },
+                        onDismissProfileSync = {},
+                        onClearSync = {},
+                        scope = hostScope,
+                        drafts = drafts,
+                    )
+                }
+                item(key = "spacer") {
+                    Box(Modifier.height(1_400.dp))
                 }
             }
         }

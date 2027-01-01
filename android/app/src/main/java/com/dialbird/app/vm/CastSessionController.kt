@@ -58,7 +58,7 @@ interface CastHost {
     fun releaseMultiViewPlayers()
     fun requestCastForTarget(target: ActivePlaybackTarget, startPositionMs: Long = 0L)
     fun executeCastTarget(target: ActivePlaybackTarget, startPositionMs: Long = 0L)
-    fun commitCastSinglePlayerState(target: ActivePlaybackTarget, recordRecents: Boolean)
+    fun commitCastSinglePlayerState(target: ActivePlaybackTarget)
     fun bindCastProgressOwner(profileId: String?) {}
     fun persistCastNonLiveProgress(
         markCompleted: Boolean = false,
@@ -134,7 +134,6 @@ class CastSessionController(
     var castLoadJob: Job? = null
     /** Launched by the VM's playCastTargetLocally (on viewModelScope); stored here with the session. */
     var castToLocalHandoffJob: Job? = null
-    val castCapacityOwner: Any get() = castLease.owner
 
     fun acquireCastLease(quota: ProviderQuota): Boolean =
         castLease.acquire(this, quota) { stopCastingForPreemption() }
@@ -563,7 +562,7 @@ class CastSessionController(
         }
         updateActiveCastTarget(resolved, ref)
         if (st.singlePlayer.isSinglePlayerOpen) {
-            host.commitCastSinglePlayerState(resolved, recordRecents = false)
+            host.commitCastSinglePlayerState(resolved)
         }
     }
 
@@ -845,7 +844,7 @@ class CastSessionController(
         if (st.singlePlayer.isSinglePlayerOpen) return
         val target = activeCastTarget
         if (target != null) {
-            host.commitCastSinglePlayerState(target, recordRecents = false)
+            host.commitCastSinglePlayerState(target)
         } else {
             ui.update { cur ->
                 cur.copy(

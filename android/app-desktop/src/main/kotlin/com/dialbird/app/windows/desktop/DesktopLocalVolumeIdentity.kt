@@ -311,10 +311,6 @@ class DesktopLocalMediaAccessRegistry {
         transientSingleFiles.remove(canonical.path)
     }
 
-    fun clearTransientFiles() {
-        transientSingleFiles.clear()
-    }
-
     fun allowedLocalRoots(): List<File> {
         val persisted = persistedRoots
         val transient = transientSingleFiles.values

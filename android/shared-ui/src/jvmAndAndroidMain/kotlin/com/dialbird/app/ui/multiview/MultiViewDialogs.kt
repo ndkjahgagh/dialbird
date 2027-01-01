@@ -13,11 +13,11 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.referentialEqualityPolicy
-import com.dialbird.app.ui.guide.SnapshotKey
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -37,6 +37,7 @@ import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdConfirmDialog
+import com.dialbird.app.ui.SnapshotKey
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -315,7 +316,7 @@ internal fun MultiViewPickerOverlay(
         }
     }
     // Reconcile against the complete roster, independent of the temporary search filter.
-    androidx.compose.runtime.LaunchedEffect(SnapshotKey(channels), picked) {
+    LaunchedEffect(SnapshotKey(channels), picked) {
         if (picked.isEmpty()) return@LaunchedEffect
         val ids = picked.map { it.channelId }
         val eligible = withContext(Dispatchers.Default) {
@@ -335,7 +336,7 @@ internal fun MultiViewPickerOverlay(
     var filtered by remember(SnapshotKey(channels)) {
         mutableStateOf(channels, referentialEqualityPolicy())
     }
-    androidx.compose.runtime.LaunchedEffect(SnapshotKey(channels), query, labels) {
+    LaunchedEffect(SnapshotKey(channels), query, labels) {
         val q = query.trim()
         if (q.isEmpty()) {
             filtered = channels

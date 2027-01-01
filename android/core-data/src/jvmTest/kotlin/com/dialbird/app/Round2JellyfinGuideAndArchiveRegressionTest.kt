@@ -14,6 +14,7 @@ import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.storedProgramsInWindow
+import com.dialbird.app.data.ingest.EpgSyncCoordinator
 import com.dialbird.app.data.ingest.GuideDepthMetrics
 import com.dialbird.app.data.ingest.GuideHealthPolicy
 import com.dialbird.app.data.ingest.GuideHealthStore
@@ -31,7 +32,6 @@ import com.dialbird.app.vod.OfflineSubtitleReadiness
 import com.dialbird.app.vod.OfflineSubtitleSidecar
 import com.dialbird.app.vod.VodDownloadManager
 import java.io.File
-import java.net.InetAddress
 import java.nio.file.Files
 import java.time.Instant
 import java.time.ZoneOffset
@@ -42,10 +42,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
-import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -62,7 +60,7 @@ import okio.Path.Companion.toPath
  * - RecheckConversion (G03): opaque TranscodingUrl keeps confirmedVideoTranscode=false & ConversionEvidence.UNKNOWN.
  * - RecheckGuide (T01): disjoint 1-station guides (`news1` vs `news2`) never confirm each other.
  * - RecheckSyncCheckpoint P02/P04: inner MediaSourceId mismatch rejected; unavailable forced external
- *   subtitle preserved with missingMandatorySubtitleWarning distinct from optional defaults.
+ *   subtitle preserved with missingMandatorySubtitles distinct from optional defaults.
  * - Live Dispatcharr: Ch 181 equal start/stop (`23:00–23:00`) + 2h gap sets isEndTimeInferred without stretching;
  *   Ch 35/313 60-second seams bridged cleanly in GuideDepthMetrics; single-block stations counted;
  *   horizon shrink held; LogoDiagnosticsSummary distinguishes missing URLs vs runtime load failures.
@@ -76,11 +74,6 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
         createdClients.forEach { it.closeForTest() }
         createdClients.clear()
         StreamUrlResolver.resetConfiguredSecretsForTest()
-    }
-
-    private fun fakePublicDns(): Dns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> =
-            listOf(InetAddress.getByName("203.0.113.42"))
     }
 
     private fun xmltvUtc(epochSec: Long): String =
@@ -328,17 +321,20 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
         assertEquals("missing_delivery_url", sidecar5.unavailableReason)
         assertEquals(OfflineSubtitleReadiness.INCOMPLETE_MANDATORY, OfflineSidecarCodec.evaluateReadiness(sidecars))
 
-        val warning = VodDownloadManager.missingMandatorySubtitleWarning(sidecars)
-        assertNotNull(warning)
-        assertTrue("English Forced" in warning && "forced" in warning && "server provided no download URL" in warning, "Unexpected warning: $warning")
-        assertFalse("English Default" in warning, "Optional default track must not appear in warning: $warning")
+        val missing = OfflineSidecarCodec.missingMandatorySubtitles(sidecars)
+        assertEquals(1, missing.size)
+        val missingSub = missing.single()
+        assertEquals(5L, missingSub.streamId)
+        assertEquals("English Forced", missingSub.displayTitle)
+        assertTrue(missingSub.isForced)
+        assertEquals("missing_delivery_url", missingSub.unavailableReason)
 
-        // Distinct readiness policy: an optional default track failing alone does NOT emit a mandatory warning,
-        // whereas explicitly selecting that same track DOES trigger a mandatory warning.
+        // Distinct readiness policy: an optional default track failing alone does NOT count as missing mandatory,
+        // whereas explicitly selecting that same track DOES trigger a missing mandatory entry.
         val optionalDefaultOnly = OfflineSidecarCodec.decode(
             OfflineSidecarCodec.encodeJellyfinSubtitles(listOf(sub4.copy(deliveryUrl = "", isAvailableForDownload = false, unavailableReason = "missing_delivery_url"))),
         )
-        assertNull(VodDownloadManager.missingMandatorySubtitleWarning(optionalDefaultOnly))
+        assertTrue(OfflineSidecarCodec.missingMandatorySubtitles(optionalDefaultOnly).isEmpty())
         assertEquals(OfflineSubtitleReadiness.READY, OfflineSidecarCodec.evaluateReadiness(optionalDefaultOnly))
 
         val explicitlySelected = OfflineSidecarCodec.decode(
@@ -347,9 +343,9 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
                 selectedStreamIndices = setOf(4),
             ),
         )
-        val selectedWarning = VodDownloadManager.missingMandatorySubtitleWarning(explicitlySelected)
-        assertNotNull(selectedWarning)
-        assertTrue("selected" in selectedWarning)
+        val selectedMissing = OfflineSidecarCodec.missingMandatorySubtitles(explicitlySelected)
+        assertEquals(1, selectedMissing.size)
+        assertTrue(selectedMissing.single().isUserSelected)
         assertEquals(OfflineSubtitleReadiness.INCOMPLETE_MANDATORY, OfflineSidecarCodec.evaluateReadiness(explicitlySelected))
 
         // End-to-end VodDownloadManager: download completes media + track 4, yet reports missing mandatory track 5.
@@ -411,7 +407,7 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
             assertEquals(com.dialbird.app.data.db.VodDownloadEntity.STATUS_COMPLETED, done.status)
             assertEquals(1, OfflineSidecarCodec.acquiredSidecars(done.subtitleSidecarsJson).size)
             assertFalse(VodDownloadManager.isOfflineDownloadReadyWithMandatorySubtitles(done))
-            assertNotNull(VodDownloadManager.missingMandatorySubtitleWarning(done))
+            assertEquals(1, OfflineSidecarCodec.missingMandatorySubtitles(OfflineSidecarCodec.decode(done.subtitleSidecarsJson)).size)
             val env = OfflineDownloadMetadataCodec.decode(done.markersJson)
             assertTrue(env.hasFailedMandatorySidecars)
             assertEquals(1, env.failedSidecarCount)
@@ -514,7 +510,7 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
         rows += EpgProgramDepthRow("marathon", now, now + 12L * 3_600L, false)
         rows += EpgProgramDepthRow("marathon", now + 12L * 3_600L, now + 13L * 3_600L, false)
 
-        val metrics = SyncRepository.computeGuideDepthMetrics(rows, now)
+        val metrics = EpgSyncCoordinator.computeGuideDepthMetrics(rows, now)
         assertEquals(
             GuideDepthMetrics(
                 onNowCount = 9, // normal, ch35, ch181, ch68, short18, gap61, onehour, daynight, marathon
@@ -687,10 +683,15 @@ class Round2JellyfinGuideAndArchiveRegressionTest {
 
         val sidecars = OfflineSidecarCodec.decode(OfflineSidecarCodec.encodeJellyfinSubtitles(plan.externalSubtitles))
         assertEquals(OfflineSubtitleReadiness.INCOMPLETE_MANDATORY, OfflineSidecarCodec.evaluateReadiness(sidecars))
-        val warning = assertNotNull(OfflineSidecarCodec.missingMandatorySubtitleWarning(sidecars))
-        assertTrue("Cross Origin Forced (forced) — server download URL blocked" in warning, warning)
-        assertTrue("PGS Forced (forced) — unsupported subtitle format" in warning, warning)
-        assertTrue("Missing URL Forced (forced) — server provided no download URL" in warning, warning)
+        val missingForced = OfflineSidecarCodec.missingMandatorySubtitles(sidecars)
+        assertEquals(
+            listOf(
+                Triple("Cross Origin Forced", true, "unsafe_or_cross_origin_delivery_url"),
+                Triple("PGS Forced", true, "unsupported_subtitle_codec"),
+                Triple("Missing URL Forced", true, "missing_delivery_url"),
+            ),
+            missingForced.map { Triple(it.displayTitle, it.isForced, it.unavailableReason) },
+        )
 
         // B-M10: Relative server path, non-HTTP scheme, and traversal path must never promote to STATE_ACQUIRED.
         val suspiciousJson = """[

@@ -84,7 +84,7 @@ class Group2aPlexJellyfinTests {
               ]
             }
         """.trimIndent()
-        val item = JellyfinClient.parseItemsArrayOrEnvelope(json).single()
+        val item = JellyfinClient.parseItemsEnvelopePage(json).items.single()
         assertEquals("ep-still-tag", item.episodeStillImageTag)
         assertEquals("series-bd-tag", item.backdropImageTag)
         assertEquals("series-1", item.backdropImageItemId)

@@ -191,32 +191,51 @@ internal class AndroidMpvLifecycleDelegate(
         holder.audioRoutingUpdateJob = null
     }
 
+    private fun beginTransportRelease(
+        holder: AndroidMpvSlotHolder,
+        clearSmbFallback: Boolean = true,
+    ): MpvDohRouter.Session? {
+        // M191: Register ViewerTransport drain BEFORE releasing StreamCapacity lease so Media3 awaits mpv teardown.
+        holder.providerDrain.begin()
+        StreamCapacity.device.release(holder)
+        val routedSession = releaseDohSession(holder)
+        if (clearSmbFallback) {
+            holder.pendingSmbFallbackRequest = null
+            holder.pendingSmbFallbackConfig = null
+        }
+        holder.activeSmbProxyUrl?.let { proxyUrl ->
+            holder.activeSmbProxyUrl = null
+            revokeSmbLoopbackRoute(proxyUrl)
+        }
+        return routedSession
+    }
+
     private fun prepareRetirement(holder: AndroidMpvSlotHolder): MpvDohRouter.Session? {
         holder.released = true
         seekAndRangeTracker.remove(holder)
         holder.stoppingIntentionally = true
         cancelHolderJobs(holder)
-        // M191: Register ViewerTransport drain BEFORE releasing StreamCapacity lease so Media3 awaits mpv teardown.
-        holder.providerDrain.begin()
-        StreamCapacity.device.release(holder)
-        val routedSession = releaseDohSession(holder)
-        holder.pendingSmbFallbackRequest = null
-        holder.pendingSmbFallbackConfig = null
-        holder.activeSmbProxyUrl?.let { proxyUrl ->
-            holder.activeSmbProxyUrl = null
-            revokeSmbLoopbackRoute(proxyUrl)
-        }
+        val routedSession = beginTransportRelease(holder)
         releaseHolderMediaSession(holder)
         return routedSession
+    }
+
+    private fun takeObserverDetacher(holder: AndroidMpvSlotHolder): () -> Unit {
+        val eventObs = holder.eventObserver
+        holder.eventObserver = null
+        val logObs = holder.logObserver
+        holder.logObserver = null
+        val mpv = holder.mpv
+        return {
+            eventObs?.let { obs -> runCatching { mpv.removeObserver(obs) } }
+            logObs?.let { obs -> runCatching { mpv.removeLogObserver(obs) } }
+        }
     }
 
     fun disposeHolder(holder: AndroidMpvSlotHolder) {
         if (holder.released) return
         val routedSession = prepareRetirement(holder)
-        val eventObs = holder.eventObserver
-        holder.eventObserver = null
-        val logObs = holder.logObserver
-        holder.logObserver = null
+        val detachObservers = takeObserverDetacher(holder)
         holder.nativeSurface.retire()
         holder.surfaceAttachedToMpv = false
         holder.attachedSurfaceView = null
@@ -225,8 +244,7 @@ internal class AndroidMpvLifecycleDelegate(
             executor = holder.nativeExecutor,
             session = routedSession,
             detachObservers = {
-                eventObs?.let { obs -> runCatching { mpvToDestroy.removeObserver(obs) } }
-                logObs?.let { obs -> runCatching { mpvToDestroy.removeLogObserver(obs) } }
+                detachObservers()
                 // Disposing skips queued commands. Release any pending surface before potentially
                 // slow routed-session close or stop, then wake all waiting surface callbacks.
                 surfaceCoordinator.detachNative(holder)
@@ -243,18 +261,12 @@ internal class AndroidMpvLifecycleDelegate(
     fun retireHolderForReuse(holder: AndroidMpvSlotHolder) {
         if (holder.released) return
         val routedSession = prepareRetirement(holder)
-        val eventObs = holder.eventObserver
-        holder.eventObserver = null
-        val logObs = holder.logObserver
-        holder.logObserver = null
+        val detachObservers = takeObserverDetacher(holder)
         val mpv = holder.mpv
         holder.providerDrain.stopRouted(
             executor = holder.nativeExecutor,
             session = routedSession,
-            detachObservers = {
-                eventObs?.let { obs -> runCatching { mpv.removeObserver(obs) } }
-                logObs?.let { obs -> runCatching { mpv.removeLogObserver(obs) } }
-            },
+            detachObservers = detachObservers,
             stop = {
                 runCatching { mpv.command(arrayOf("stop")) }
                 for (key in MpvOptionsBuilder.RUNTIME_NETWORK_OPTION_KEYS) {
@@ -349,15 +361,7 @@ internal class AndroidMpvLifecycleDelegate(
             holder.desiredPlayWhenReady = false
             cancelHolderJobs(holder)
             audioDelegate.clearTransientPause(slotId)
-            holder.providerDrain.begin()
-            StreamCapacity.device.release(holder)
-            val routedSession = releaseDohSession(holder)
-            holder.pendingSmbFallbackRequest = null
-            holder.pendingSmbFallbackConfig = null
-            holder.activeSmbProxyUrl?.let { proxyUrl ->
-                holder.activeSmbProxyUrl = null
-                revokeSmbLoopbackRoute(proxyUrl)
-            }
+            val routedSession = beginTransportRelease(holder)
             holder.playWhenReady = false
             holder.isPlaying = false
             holder.isBuffering = false
@@ -707,22 +711,23 @@ internal class AndroidMpvLifecycleDelegate(
     ): MPVLib? {
         val destroyedMpv = AtomicBoolean(false)
         val createdInstanceRef = AtomicReference<MPVLib?>(null)
-        return try {
-            nativeExecutor.executeSuspend(
-                onDropped = { droppedMpv ->
-                    val toDestroy = createdInstanceRef.getAndSet(null) ?: droppedMpv
-                    val disposedHere = nativeExecutor.dispose(
-                        quiesce = {},
-                        destroy = {
-                            if (toDestroy != null && destroyedMpv.compareAndSet(false, true)) {
-                                runCatching { toDestroy.destroy() }
-                            }
-                        },
-                    )
-                    if (!disposedHere && toDestroy != null && destroyedMpv.compareAndSet(false, true)) {
+        fun disposeAbortedMpv(fallback: MPVLib? = null) {
+            val toDestroy = createdInstanceRef.getAndSet(null) ?: fallback
+            val disposedHere = nativeExecutor.dispose(
+                quiesce = {},
+                destroy = {
+                    if (toDestroy != null && destroyedMpv.compareAndSet(false, true)) {
                         runCatching { toDestroy.destroy() }
                     }
                 },
+            )
+            if (!disposedHere && toDestroy != null && destroyedMpv.compareAndSet(false, true)) {
+                runCatching { toDestroy.destroy() }
+            }
+        }
+        return try {
+            nativeExecutor.executeSuspend(
+                onDropped = { droppedMpv -> disposeAbortedMpv(droppedMpv) },
             ) {
                 val options = if (audioOnly) preInitOptions else MpvSubtitleFonts.configure(preInitOptions, appContext.cacheDir)
                 val instance = MPVLib.create(appContext) ?: return@executeSuspend null
@@ -745,18 +750,7 @@ internal class AndroidMpvLifecycleDelegate(
                 }
             }?.also { createdInstanceRef.set(null) }
         } catch (c: CancellationException) {
-            val leaked = createdInstanceRef.getAndSet(null)
-            val disposedHere = nativeExecutor.dispose(
-                quiesce = {},
-                destroy = {
-                    if (leaked != null && destroyedMpv.compareAndSet(false, true)) {
-                        runCatching { leaked.destroy() }
-                    }
-                },
-            )
-            if (!disposedHere && leaked != null && destroyedMpv.compareAndSet(false, true)) {
-                runCatching { leaked.destroy() }
-            }
+            disposeAbortedMpv()
             throw c
         }
     }
@@ -851,18 +845,21 @@ internal class AndroidMpvLifecycleDelegate(
                 route.takeIf { adopted }
             }
             if (!isOpenHolderStillActive(slotId, holder, openToken)) return
+            val fallbackHttpUrl = SharedMpvStreamSecurity.extractSmbFallbackHeader(resolved.headers)
+                ?.takeIf { MpvStreamSecurity.isHttpOrHttpsUrl(it) }
+            val fallbackRequest = fallbackHttpUrl?.let { url ->
+                resolved.copy(
+                    url = url,
+                    headers = SharedMpvStreamSecurity.stripSmbFallbackHeader(resolved.headers),
+                    resolvePortalLink = null,
+                    resolvePortalLinkSuspend = null,
+                )
+            }
             if (!proxyUrl.isNullOrBlank()) {
                 activeSmbProxyUrl = proxyUrl
                 skipExternalRedirectValidation = true
-                val fallbackHttpUrl = SharedMpvStreamSecurity.extractSmbFallbackHeader(resolved.headers)
-                    ?.takeIf { MpvStreamSecurity.isHttpOrHttpsUrl(it) }
-                if (fallbackHttpUrl != null) {
-                    holder.pendingSmbFallbackRequest = resolved.copy(
-                        url = fallbackHttpUrl,
-                        headers = SharedMpvStreamSecurity.stripSmbFallbackHeader(resolved.headers),
-                        resolvePortalLink = null,
-                        resolvePortalLinkSuspend = null,
-                    )
+                if (fallbackRequest != null) {
+                    holder.pendingSmbFallbackRequest = fallbackRequest
                     holder.pendingSmbFallbackConfig = config
                     holder.pendingSmbFallbackResumePosMs = if (!holder.isLive) {
                         holder.pendingSeekMs.takeIf { it > 0L && it != C.TIME_UNSET && it != PlaybackConstants.TIME_UNSET }
@@ -879,22 +876,13 @@ internal class AndroidMpvLifecycleDelegate(
                     url = proxyUrl,
                     headers = emptyMap(),
                 )
+            } else if (fallbackRequest != null) {
+                playbackRequestForLoad = fallbackRequest
+                logicalStreamUrl = fallbackRequest.url
             } else {
-                val fallbackHttpUrl = SharedMpvStreamSecurity.extractSmbFallbackHeader(resolved.headers)
-                    ?.takeIf { MpvStreamSecurity.isHttpOrHttpsUrl(it) }
-                if (fallbackHttpUrl != null) {
-                    playbackRequestForLoad = resolved.copy(
-                        url = fallbackHttpUrl,
-                        headers = SharedMpvStreamSecurity.stripSmbFallbackHeader(resolved.headers),
-                        resolvePortalLink = null,
-                        resolvePortalLinkSuspend = null,
-                    )
-                    logicalStreamUrl = fallbackHttpUrl
-                } else {
-                    val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
-                    failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg, false)
-                    return
-                }
+                val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
+                failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg, false)
+                return
             }
         }
 

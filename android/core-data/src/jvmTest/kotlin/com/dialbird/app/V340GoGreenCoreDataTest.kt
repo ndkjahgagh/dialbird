@@ -23,7 +23,6 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.PlexDownloadRuleEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
-import com.dialbird.app.data.db.VodDownloadDao
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.db.storedProgramsInWindow
 import com.dialbird.app.data.ingest.HttpBufferedResponse
@@ -221,7 +220,7 @@ class V340GoGreenCoreDataTest {
         val fs = FakeFileSystem()
         val downloadsDir = "/downloads".toPath()
         fs.createDirectories(downloadsDir)
-        val dao = GoGreenFakeVodDownloadDao()
+        val dao = SharedFakeVodDownloadDao()
 
         // 1. 206 Content-Range total mismatch triggers fresh byte-0 restart
         val expectedFull = "FULL_PAYLOAD_1234567890".encodeToByteArray()
@@ -468,7 +467,7 @@ class V340GoGreenCoreDataTest {
         val fs = FakeFileSystem()
         val downloadsDir = "/wifi-dl".toPath()
         fs.createDirectories(downloadsDir)
-        val dao = GoGreenFakeVodDownloadDao()
+        val dao = SharedFakeVodDownloadDao()
         val wifiConnected = AtomicBoolean(true)
 
         val manager = VodDownloadManager(
@@ -1214,5 +1213,3 @@ class V340GoGreenCoreDataTest {
         }
     }
 }
-
-private class GoGreenFakeVodDownloadDao : VodDownloadDao by SharedFakeVodDownloadDao()

@@ -28,7 +28,7 @@ class DesktopPlayIconTest {
     fun packagedAndFallbackMarksHaveOpenEyeAndTriangle() {
         val variants = DesktopPlayIcon.image as MultiResolutionImage
         val packaged = variants.getResolutionVariant(64.0, 64.0) as BufferedImage
-        for (icon in listOf(packaged, DesktopTrayManager.createFallbackTrayIcon())) {
+        for (icon in listOf(packaged, DesktopPlayIcon.render(64))) {
             assertEquals(0, icon.getRGB(0, 0) ushr 24)
             assertEquals(0, icon.getRGB(44, 24) ushr 24)
             assertEquals(0, icon.getRGB(26, 33) ushr 24)

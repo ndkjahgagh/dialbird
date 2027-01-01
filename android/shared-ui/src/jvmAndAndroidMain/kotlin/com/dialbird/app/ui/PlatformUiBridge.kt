@@ -249,7 +249,6 @@ interface PlatformUiBridge {
     /** Persists read access to a document the user picked or typed; false when it cannot be read. */
     fun takePersistableReadPermission(uriString: String): Boolean = false
     fun sharePlainText(title: String, text: String): Boolean = false
-    fun openExternalUrl(url: String): Boolean = false
     fun copyPlaybackDetails(store: DialbirdStore) = Unit
     fun openCurrentStreamInExternalPlayer(store: DialbirdStore) = Unit
     fun openChannelInExternalPlayer(store: DialbirdStore, channel: ChannelEntity) = Unit

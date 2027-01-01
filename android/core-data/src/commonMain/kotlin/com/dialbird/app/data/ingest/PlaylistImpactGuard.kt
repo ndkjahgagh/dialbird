@@ -1,12 +1,10 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.StreamingSha256
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.MyTeamEntity
 import com.dialbird.app.sports.SportsConfigLoader
-import okio.Buffer
 import okio.ByteString.Companion.encodeUtf8
-import okio.HashingSink
-import okio.blackholeSink
 import okio.IOException
 
 /** Safe to display across profiles. Channel titles, URLs and team names stay out of errors and preferences. */
@@ -104,21 +102,19 @@ internal class PlaylistImpactGuard(
     // Only needed on a hold. Bind M3U approval to the final, ordered station identities
     // after remaps, not to volatile authentication bytes or the provider's sort order.
     private suspend fun stationDigest(): String {
-        val digest = HashingSink.sha256(blackholeSink())
-        val bytes = Buffer()
+        val digest = StreamingSha256()
         var after = ""
         while (true) {
             val page = db.channelDao().lineupImpactPage(sourceId, after)
             for (row in page) {
-                bytes.writeUtf8(row.channelId).writeByte(0)
-                    .writeUtf8(row.title).writeByte(0)
-                    .writeUtf8(row.tvgIdLower).writeByte(0)
-                    .writeUtf8(row.rawGroup).writeByte(0)
-                    .writeUtf8(row.bucket).writeByte(0)
-                    .writeUtf8(row.callSign).writeByte(0)
+                digest.addField(row.channelId)
+                    .addField(row.title)
+                    .addField(row.tvgIdLower)
+                    .addField(row.rawGroup)
+                    .addField(row.bucket)
+                    .addField(row.callSign)
             }
-            digest.write(bytes, bytes.size)
-            if (page.size < 512) return digest.hash.hex()
+            if (page.size < 512) return digest.hex()
             after = page.last().channelId
         }
     }

@@ -7,7 +7,9 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.RecordingOverlapConflict
 import com.dialbird.app.recording.SmbRecordingStorage
+import com.dialbird.app.recording.computeClampedTrimWindow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
@@ -205,7 +207,7 @@ class Patch390DvrAgentTests {
             status = Recording.SCHEDULED,
         )
         // Narrowing works; attempting to widen is clamped back to target bounds.
-        val narrowed = DvrSchedulePlanner.computeClampedTrimWindow(
+        val narrowed = computeClampedTrimWindow(
             target = target,
             trimStart = true,
             trimEnd = true,
@@ -220,7 +222,7 @@ class Patch390DvrAgentTests {
         assertEquals(5, narrowed.postPaddingMinutes)
         assertFalse(narrowed.isEmpty)
 
-        val collapsed = DvrSchedulePlanner.computeClampedTrimWindow(
+        val collapsed = computeClampedTrimWindow(
             target = target,
             trimStart = true,
             trimEnd = true,
@@ -237,7 +239,7 @@ class Patch390DvrAgentTests {
             sourceToAccountGroups = mapOf("src-1" to "acct-1", "src-2" to "acct-2"),
         )
         assertEquals(
-            DvrSchedulePlanner.OverlapConflictKind.CHANNEL_OVERLAP,
+            RecordingOverlapConflict.CHANNEL_OVERLAP,
             DvrSchedulePlanner.detectOverlapConflict(
                 pendingRecordings = listOf(target),
                 candidateRecordingId = "rec-new",
@@ -248,7 +250,7 @@ class Patch390DvrAgentTests {
             ),
         )
         assertEquals(
-            DvrSchedulePlanner.OverlapConflictKind.PROVIDER_QUOTA_EXCEEDED,
+            RecordingOverlapConflict.PROVIDER_QUOTA_EXCEEDED,
             DvrSchedulePlanner.detectOverlapConflict(
                 pendingRecordings = listOf(target),
                 candidateRecordingId = "rec-new",
@@ -270,7 +272,7 @@ class Patch390DvrAgentTests {
         )
         val highQuota = quota.copy(accountLimit = 10)
         assertEquals(
-            DvrSchedulePlanner.OverlapConflictKind.DEVICE_LIMIT_EXCEEDED,
+            RecordingOverlapConflict.DEVICE_LIMIT_EXCEEDED,
             DvrSchedulePlanner.detectOverlapConflict(
                 pendingRecordings = listOf(target, target.copy(id = "rec-2", channelId = "ch-2")),
                 candidateRecordingId = "rec-new",

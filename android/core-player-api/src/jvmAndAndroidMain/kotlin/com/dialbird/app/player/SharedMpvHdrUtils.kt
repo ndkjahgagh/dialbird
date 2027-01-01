@@ -24,7 +24,7 @@ data class SharedStreamFormatClassification(
  * so format sync only fires on `false <-> true` edge transitions instead of on every dynamic
  * HDR10+ frame update.
  */
-open class MpvSceneMaxLatch {
+class MpvSceneMaxLatch {
     private var latchedGen: Long = -1L
     private var rPositive: Boolean = false
     private var gPositive: Boolean = false

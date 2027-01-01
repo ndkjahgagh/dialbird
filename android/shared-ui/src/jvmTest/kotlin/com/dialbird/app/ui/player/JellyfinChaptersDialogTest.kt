@@ -1,6 +1,5 @@
 package com.dialbird.app.ui.player
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onNodeWithText
@@ -8,12 +7,6 @@ import androidx.compose.ui.test.v2.runComposeUiTest
 import com.dialbird.app.JellyfinChapterInfo
 import com.dialbird.app.i18n.ComposeResourceStrings
 import com.dialbird.app.i18n.DialbirdLocales
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
-import com.dialbird.app.ui.PlatformUiBridge
-import com.dialbird.app.ui.ProvidePlatformBackHost
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.player_chapter_number
 import kotlinx.coroutines.runBlocking
@@ -23,6 +16,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Test
 import java.util.Locale
+import com.dialbird.app.ui.setDialbirdContent
 
 @OptIn(ExperimentalTestApi::class)
 class JellyfinChaptersDialogTest {
@@ -36,26 +30,17 @@ class JellyfinChaptersDialogTest {
 
     @Test
     fun unnamedChaptersGetASingularNumberedLabel() = runComposeUiTest {
-        setContent {
-            CompositionLocalProvider(
-                LocalIsTvDevice provides true,
-                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-            ) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        PlayerChaptersModal(
-                            chapters = listOf(
-                                JellyfinChapterInfo(index = 0, name = "Opening", startMs = 0L),
-                                JellyfinChapterInfo(index = 1, name = "", startMs = 60_000L),
-                            ),
-                            progressState = PlayerProgressState(),
-                            isRtl = false,
-                            onSelectChapter = {},
-                            onDismiss = {},
-                        )
-                    }
-                }
-            }
+        setDialbirdContent(isTv = true) {
+            PlayerChaptersModal(
+                chapters = listOf(
+                    JellyfinChapterInfo(index = 0, name = "Opening", startMs = 0L),
+                    JellyfinChapterInfo(index = 1, name = "", startMs = 60_000L),
+                ),
+                progressState = PlayerProgressState(),
+                isRtl = false,
+                onSelectChapter = {},
+                onDismiss = {},
+            )
         }
         waitForIdle()
         onNodeWithText("Opening", substring = true).assertIsDisplayed()

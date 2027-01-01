@@ -12,12 +12,10 @@ import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.WebSmbSubmission
 import com.dialbird.app.data.db.ChannelEntity
-import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.ExtraEpgSourceEntity
-import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.SourceType
@@ -32,7 +30,6 @@ import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinLibraryView
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.ProviderQuota
-import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.recording.forSource
 import com.dialbird.app.sports.GameEventItem
@@ -54,11 +51,8 @@ import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.ReminderAlarms
 import com.dialbird.app.vm.core.ReminderStore
 import com.dialbird.app.vm.core.StorePlatformHost
-import com.dialbird.app.vm.core.Strings
-import com.dialbird.app.vm.core.TvHomeHook
-import com.dialbird.app.vm.core.UiStateAccess
-import com.dialbird.app.vm.core.VmPluralKey
-import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.core.KeyTokenStrings
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vm.core.JvmVodDownloadPlatformHost
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vm.jellyfin.JellyfinControllerContext
@@ -72,7 +66,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -109,41 +102,6 @@ class WaveP32A2CoreVmTest {
             .setDriver(BundledSQLiteDriver())
             .build()
 
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
-
-    private object FakeStrings : Strings {
-        override fun str(key: VmStringKey, vararg args: Any): String =
-            if (args.isEmpty()) key.name else "${key.name}:${args.joinToString(",")}"
-        override fun quantity(key: VmPluralKey, count: Int, vararg args: Any): String =
-            "${key.name}#$count"
-    }
-
-    private fun noOpTvHomeHook() = object : TvHomeHook {
-        override val isSupported: Boolean = false
-        override fun invalidateCache() = Unit
-        override suspend fun syncHomeChannel(
-            favoriteChannels: List<ChannelEntity>,
-            liveGames: List<GameEventItem>,
-            allEnabledChannels: List<ChannelEntity>,
-            channelPrefs: Map<String, ChannelPrefEntity>,
-        ) = Unit
-        override suspend fun publishWatchNext(
-            progressItems: List<PlaybackProgressEntity>,
-            recordings: List<Recording>,
-            allEnabledChannels: List<ChannelEntity>,
-            liveReplayIds: Set<String>,
-            channelPrefs: Map<String, ChannelPrefEntity>,
-            channelsByIdOverride: Map<String, ChannelEntity>?,
-            channelsByFeedKey: Map<String, List<ChannelEntity>>?,
-            channelsByNormTitle: Map<String, List<ChannelEntity>>?,
-            canPublishDownload: (com.dialbird.app.data.db.VodDownloadEntity) -> Boolean,
-        ) = Unit
-    }
-
     private fun createStore(
         db: DialbirdDatabase,
         scope: CoroutineScope,
@@ -163,7 +121,6 @@ class WaveP32A2CoreVmTest {
         dbProvider = { db },
         playbackEngine = NoOpPlaybackEngine(),
         storePlatform = storePlatform,
-        tvHomeHook = noOpTvHomeHook(),
         vodDownloadPlatform = vodDownloadPlatform,
         ioDispatcher = Dispatchers.IO,
         defaultDispatcher = Dispatchers.Default,
@@ -636,7 +593,7 @@ class WaveP32A2CoreVmTest {
                 triggerEpochSec = nowSec - 5L, // due now and on-time
                 fired = false,
             )
-            val ui = FakeUi(MainUiState(reminders = listOf(missedReminder)))
+            val ui = TestUiStateAccess(MainUiState(reminders = listOf(missedReminder)))
             val firedIds = CopyOnWriteArrayList<String>()
             val store = object : ReminderStore {
                 override suspend fun pruneExpired(cutoffSec: Long) = Unit
@@ -673,7 +630,7 @@ class WaveP32A2CoreVmTest {
                 store = store,
                 alarms = alarms,
                 toasts = toasts,
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 ioDispatcher = dispatcher,
                 mainImmediate = dispatcher,
                 nowMs = { nowSec * 1000L },
@@ -730,7 +687,7 @@ class WaveP32A2CoreVmTest {
         val (mainExec, mainDisp) = newDaemonSingleThreadDispatcher("p32a2-m156-main")
         val scope = CoroutineScope(SupervisorJob() + mainDisp)
         try {
-            val ui = FakeUi()
+            val ui = TestUiStateAccess()
             val toasts = ToastController(scope, mainImmediate = mainDisp)
             val gen = AtomicLong(0L)
             val running = AtomicBoolean(false)
@@ -789,7 +746,7 @@ class WaveP32A2CoreVmTest {
                 host = lanHost,
                 platform = lanPlatform,
                 toasts = toasts,
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 editorHandlerFactory = { null },
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,
@@ -865,7 +822,7 @@ class WaveP32A2CoreVmTest {
                 name = "Kids",
                 isKidsProfile = true,
             )
-            val ui = FakeUi(
+            val ui = TestUiStateAccess(
                 MainUiState(
                     activeProfile = kidsProfile,
                     parent = ParentRules(
@@ -924,7 +881,7 @@ class WaveP32A2CoreVmTest {
                 secretStore = secrets,
                 configMutex = Mutex(),
                 toasts = ToastController(scope, mainImmediate = mainDisp),
-                strings = FakeStrings,
+                strings = KeyTokenStrings,
                 clientFactory = { jellyfinClient },
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = mainDisp,

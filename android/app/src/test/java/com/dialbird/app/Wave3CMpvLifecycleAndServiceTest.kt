@@ -5,7 +5,7 @@ import com.dialbird.app.data.config.HeadUnsupportedCache
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.player.AndroidCaBundleExporter
-import com.dialbird.app.player.AndroidMpvPlaybackEngine
+import com.dialbird.app.player.MpvOptionsBuilder
 import com.dialbird.app.player.MpvSerialExecutor
 import com.dialbird.app.player.MpvStreamSecurity
 import com.dialbird.app.player.PlayerEngineConfig
@@ -184,7 +184,7 @@ class Wave3CMpvLifecycleAndServiceTest {
             channelId = "ch-1",
             engineConfig = PlayerEngineConfig(),
         )
-        val opts = AndroidMpvPlaybackEngine.buildRuntimeMpvOptions(
+        val opts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = req,
             config = cfg,
             caBundlePath = "/data/user/0/com.dialbird.app/no_backup/mpv/cacerts.pem",

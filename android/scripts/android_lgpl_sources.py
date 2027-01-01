@@ -1,14 +1,15 @@
 """Build the Android LGPL companion and verify the source offer in every published archive."""
 import argparse
-import hashlib
 import io
 import json
 from pathlib import Path
-import re
 import shutil
-import subprocess
+import sys
 import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release_common import git_archive_zip, read_dialbird_version, sha256_file  # noqa: E402
 
 ANDROID = Path(__file__).resolve().parents[1]
 LICENSES = ANDROID / "app/src/main/assets/licenses"
@@ -19,7 +20,7 @@ COMPONENTS = {**INVENTORY["lgpl_components"], "libmpv-android-lgpl": {
     "upstream": RECIPE["recipe_repo"], "revision": RECIPE["recipe_commit"],
 }}
 SCRIPTS = ("scripts/rebuild-armv7-runtime.sh", "scripts/build-media3-ffmpeg-lgpl.ps1",
-           "scripts/gpl-prohibited-markers.json",
+           "scripts/gpl-prohibited-markers.json", "scripts/release_media.py", "scripts/release_common.py",
            "scripts/publish-armv7-generation.py", "scripts/armv7-dovi.Cargo.lock",
            "scripts/patches/apply_ffmpeg_jni_swr_reinit.py", "scripts/android_lgpl_sources.py",
            "app/src/main/assets/licenses/ANDROID-NATIVE-INVENTORY.json",
@@ -27,25 +28,7 @@ SCRIPTS = ("scripts/rebuild-armv7-runtime.sh", "scripts/build-media3-ffmpeg-lgpl
 
 
 def source_bytes(repo, revision, submodules=None):
-    if not repo.startswith("https://") or not re.fullmatch(r"[a-f0-9]{40}", revision):
-        raise ValueError("Invalid source pin")
-    with tempfile.TemporaryDirectory() as directory:
-        def git(*args):
-            return subprocess.check_output(["git", "-C", directory, *args], timeout=600)
-        git("init", "--bare", "--quiet")
-        git("fetch", "--no-tags", "--depth=1", repo + ".git", revision)
-        commit = git("rev-parse", "FETCH_HEAD^{commit}").decode("ascii").strip()
-        if commit != revision:
-            raise ValueError(f"Source revision mismatch for {repo}")
-        if submodules:
-            gitlinks = {}
-            for row in git("ls-tree", "-r", commit).decode("utf-8").splitlines():
-                if row.startswith("160000 commit "):
-                    metadata, path = row.split("\t", 1)
-                    gitlinks[path] = metadata.split()[-1]
-            if gitlinks != {path: pin["revision"] for path, pin in submodules.items()}:
-                raise ValueError(f"Unexpected submodule revisions for {repo}")
-        return git("archive", "--format=zip", commit)
+    return git_archive_zip(repo + ".git", revision, timeout=600, verify_commit=True, submodules=submodules)
 
 
 def component_archive(pin):
@@ -103,11 +86,7 @@ def offer(archive, version):
                     if not any(file.endswith((".c", ".cpp", ".sh", ".py", ".kt")) for file in tree.namelist()):
                         raise ValueError(f"No source files for {name}")
     url = f"{INVENTORY['release_channel_url']}/download/v{version}/{filename}"
-    checksum = hashlib.sha256()
-    with archive.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            checksum.update(block)
-    digest = checksum.hexdigest()
+    digest = sha256_file(archive)
     return ((LICENSES / OFFER).read_text(encoding="utf-8").rstrip()
             + f"\n\nCorresponding source for this build\n{url}\nSHA-256 {digest}\n").encode("utf-8")
 
@@ -118,8 +97,7 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("packages", type=Path, nargs="*")
     args = parser.parse_args()
-    properties = (ANDROID / "gradle.properties").read_text(encoding="utf-8")
-    version = re.search(r"^dialbirdVersionName=(\S+)$", properties, re.MULTILINE)[1]
+    version = read_dialbird_version(ANDROID / "gradle.properties")
     if args.build:
         args.archive.parent.mkdir(parents=True, exist_ok=True)
         build(args.archive)

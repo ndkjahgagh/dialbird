@@ -92,10 +92,6 @@ internal fun resolvePersonalizationRepairUiPolicy(health: PersonalizationHealthS
     )
 }
 
-/** S01: Only allow combined keeping of recoverable items when EVERY damaged store has a readable base snapshot. */
-internal fun canKeepRecoverablePersonalization(health: PersonalizationHealthState): Boolean =
-    resolvePersonalizationRepairUiPolicy(health).allowCombinedKeep
-
 /** S04: Distinguishes Plex vs Jellyfin ownership on scoped offline progress outbox rows. */
 internal enum class OutboxProviderBadge {
     PLEX,

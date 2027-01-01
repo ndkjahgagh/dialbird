@@ -400,10 +400,7 @@ struct PlayerOverlayView: View {
     }
 
     private func playerCornerClockOverlay(state st: MainUiState, dark: DialbirdTheme) -> some View {
-        let tz = DialbirdTimeFormatter.resolvedTimeZone(
-            useDeviceLocal: st.useDeviceLocalTimezone,
-            manualId: st.manualTimezoneId
-        )
+        let tz = DialbirdTimeFormatter.resolvedTimeZone(for: st)
         return TimelineView(.periodic(from: .now, by: 30)) { context in
             VStack {
                 HStack {

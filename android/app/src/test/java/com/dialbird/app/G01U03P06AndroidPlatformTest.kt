@@ -10,10 +10,10 @@ import com.dialbird.app.cast.CastMediaIdentity
 import com.dialbird.app.cast.CastRelativeSeekTracker
 import com.dialbird.app.cast.CastSessionUiState
 import com.dialbird.app.player.AndroidMpvLifecycleDelegate
-import com.dialbird.app.player.AndroidMpvPlaybackEngine
 import com.dialbird.app.player.DialbirdMediaSourceFactory
 import com.dialbird.app.player.IptvPlayerPool
 import com.dialbird.app.player.MpvStreamSecurity
+import com.dialbird.app.player.SeekRangeStateMachine
 import com.dialbird.app.player.SeekableRangeMs
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.core.AndroidCastBridge
@@ -39,7 +39,7 @@ class G01U03P06AndroidPlatformTest {
 
     @Test
     fun p06_androidMpvSeekStateMachineSeparatesConfirmedClockFromPendingSeekAndGuardsEnded() {
-        val sm = AndroidMpvPlaybackEngine.SeekRangeStateMachine(
+        val sm = SeekRangeStateMachine(
             pendingTimeoutMs = 10_000L,
             rangePollIntervalMs = 1_000L,
         )
@@ -113,7 +113,7 @@ class G01U03P06AndroidPlatformTest {
 
     @Test
     fun t04_seekableRangeResolvesForLibMpvCacheStateAndMedia3DynamicProgressiveAndVodWindows() {
-        val sm = AndroidMpvPlaybackEngine.SeekRangeStateMachine()
+        val sm = SeekRangeStateMachine()
         sm.resetForOpen(1L)
         sm.updateSeekableRangeFromJson(
             cacheStateJson = """{"seekable-ranges":[{"start":12.5,"end":184.0}]}""",

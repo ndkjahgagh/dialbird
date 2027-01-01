@@ -16,13 +16,10 @@ import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.SharedMpvOptions
 import com.dialbird.app.player.SharedMpvParallelShutdown
-import com.dialbird.app.player.SharedMpvSlotCommandDispatcher
 import com.dialbird.app.player.SharedMpvStreamSecurity
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.sun.jna.Pointer
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.sync.Mutex
 import okhttp3.Dns
 import java.io.File
 import java.net.Inet4Address
@@ -41,15 +38,6 @@ internal class RenderTeardownHandoff(
 ) {
     val state = AtomicInteger(0)
 }
-
-/**
- * Ordered per-slot FIFO command queue backed by [SharedMpvSlotCommandDispatcher].
- */
-internal open class MpvSlotCommandDispatcher(
-    scope: CoroutineScope,
-    mutex: Mutex = Mutex(),
-    isClosed: () -> Boolean = { false },
-) : SharedMpvSlotCommandDispatcher(scope = scope, mutex = mutex, isClosed = isClosed)
 
 /**
  * Memoizes Desktop OS CA PEM bundle export & validation by `(path, mtime, size)` so repeated opens
@@ -479,9 +467,6 @@ internal object MpvSlotSecurity {
         }
         return opts
     }
-
-    fun isPlexSmbUri(uriString: String?): Boolean =
-        SharedMpvStreamSecurity.isPlexSmbUri(uriString)
 
     internal data class ResolvedPlexSmbTarget(
         val host: String,

@@ -65,9 +65,16 @@ try {
         if (-not $rejectedSigner) { throw "Accepted invalid APK signer output" }
     }
 
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot "Verify-ReleaseMedia.ps1")) {
+        throw "Retired Verify-ReleaseMedia.ps1 must stay removed; release_media.py is the single verifier"
+    }
+    if (Get-Command Test-ReleaseArchiveMedia -ErrorAction SilentlyContinue) {
+        throw "Retired Test-ReleaseArchiveMedia should no longer be loaded by Publish-VerifiedRelease.ps1"
+    }
+
     $rejected = New-StagedArtifact -Name "rejected" -RejectedComment
     [IO.File]::WriteAllText($rejected.DestPath, "previous")
-    # This marker is in archive metadata, which the Python verifier checks separately.
+    # Archive metadata markers are rejected by the single Python release_media verifier.
     try {
         Publish-VerifiedRelease -Artifacts @($rejected) -PythonExe $python
         throw "Expected a rejected archive"

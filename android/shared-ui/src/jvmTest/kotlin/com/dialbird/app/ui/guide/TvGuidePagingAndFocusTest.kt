@@ -3,10 +3,8 @@ package com.dialbird.app.ui.guide
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
@@ -41,64 +39,31 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.PlexUiState
 import com.dialbird.app.data.config.EnabledAppModules
-import com.dialbird.app.data.config.InMemoryPreferencesStore
-import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ParentRules
-import com.dialbird.app.data.config.ParentalControls
-import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
-import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
-import com.dialbird.app.player.BroadcastLoudnessMode
-import com.dialbird.app.player.StreamDiagnosticsSnapshot
-import com.dialbird.app.player.TrackType
-import com.dialbird.app.player.VideoDecoderMode
-import com.dialbird.app.player.api.PlaybackEngine
-import com.dialbird.app.player.api.PlaybackEngineListener
-import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
-import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.data.ingest.SourceGuideHealthEntry
 import com.dialbird.app.i18n.LocaleFormatters
-import com.dialbird.app.sports.EspnFetchSnapshot
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
-import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.collectAsStateMultiplatform
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.withTestDialbirdStore
-import com.dialbird.app.vm.core.EspnFetcher
-import com.dialbird.app.vm.core.StorePlatformHost
 import com.dialbird.shared.ui.generated.resources.common_now
 import com.dialbird.shared.ui.generated.resources.common_tomorrow
 import com.dialbird.shared.ui.generated.resources.guide_date_time
 import com.dialbird.shared.ui.generated.resources.guide_column_channel
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
-import kotlinx.coroutines.test.setMain
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.jetbrains.compose.resources.getString
 import org.junit.Assert.assertEquals
@@ -108,48 +73,15 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.nio.file.Files
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.util.Locale
 import java.util.TimeZone
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
+import com.dialbird.app.ui.setDialbirdContent
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class, ExperimentalCoroutinesApi::class)
 class TvGuidePagingAndFocusTest {
-
-    private class NoOpPlaybackEngine : PlaybackEngine {
-        private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
-        private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
-        override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
-
-        override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
-            override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) = Unit
-            override fun play() = Unit
-            override fun pause() = Unit
-            override fun seekTo(positionMs: Long) = Unit
-            override fun stop() = Unit
-            override fun setVolume(volume: Float) = Unit
-            override fun setPlaybackSpeed(speed: Float) = Unit
-            override fun setAudioDelayMs(delayMs: Long) = Unit
-            override fun setLoudnessMode(mode: BroadcastLoudnessMode) = Unit
-            override fun selectTrack(type: TrackType, trackId: String?) = Unit
-            override fun setVideoDecoderOverride(mode: VideoDecoderMode?) = Unit
-            override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
-        }
-
-        override fun releaseSlot(slotId: Int) = Unit
-        override fun supportsSoftwareVideoDecoder(): Boolean = false
-        override fun recommendedMaxMultiViewSlots(): Int = 2
-        override fun addListener(listener: PlaybackEngineListener) {
-            listeners.addIfAbsent(listener)
-        }
-
-        override fun removeListener(listener: PlaybackEngineListener) {
-            listeners.remove(listener)
-        }
-    }
 
     private fun sampleProgram(
         title: String,
@@ -310,52 +242,35 @@ class TvGuidePagingAndFocusTest {
 
     @Test
     fun tvGuideScreenPagesToYesterdayAndTomorrowWhenSummaryEpgIsNonEmpty() {
-        val originalLocale = Locale.getDefault()
-        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-guide-paging-main") }
-        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
-        var mainSet = false
-        var tempDir: java.io.File? = null
-        var db: DialbirdDatabase? = null
-        var parentScope: CoroutineScope? = null
-        var store: DialbirdStore? = null
-        try {
-            Locale.setDefault(Locale.ENGLISH)
-            Dispatchers.setMain(mainDispatcher)
-            mainSet = true
-            val createdDir = Files.createTempDirectory("dialbird-guide-paging-").toFile().also { tempDir = it }
-            val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
-            val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
-            val utcZone = ZoneId.of("UTC")
-            val nowSec = System.currentTimeMillis() / 1000L
-            val slotFloor = GuideTimeGrid.localSlotFloorSec(nowSec, utcZone)
-            val yesterdaySlot = slotFloor + GuideTimeGrid.dayJumpStep(slotFloor, utcZone, -1) * GuideTimeGrid.SLOT_SEC
-            val tomorrowSlot = slotFloor + GuideTimeGrid.dayJumpStep(slotFloor, utcZone, 1) * GuideTimeGrid.SLOT_SEC
-            val dayFiveSlot = slotFloor + GuideTimeGrid.dayJumpStep(slotFloor, utcZone, 5) * GuideTimeGrid.SLOT_SEC
-            fun dayLabel(slotSec: Long) = LocaleFormatters.formatDayDate(slotSec * 1000L, utcZone, Locale.ENGLISH)
+        val utcZone = ZoneId.of("UTC")
+        val nowSec = System.currentTimeMillis() / 1000L
+        val slotFloor = GuideTimeGrid.localSlotFloorSec(nowSec, utcZone)
+        val yesterdaySlot = slotFloor + GuideTimeGrid.dayJumpStep(slotFloor, utcZone, -1) * GuideTimeGrid.SLOT_SEC
+        val tomorrowSlot = slotFloor + GuideTimeGrid.dayJumpStep(slotFloor, utcZone, 1) * GuideTimeGrid.SLOT_SEC
+        val dayFiveSlot = slotFloor + GuideTimeGrid.dayJumpStep(slotFloor, utcZone, 5) * GuideTimeGrid.SLOT_SEC
+        fun dayLabel(slotSec: Long) = LocaleFormatters.formatDayDate(slotSec * 1000L, utcZone, Locale.ENGLISH)
 
-            val channel = ChannelEntity(
-                channelId = "ch-1",
-                sourceId = "src-guide",
-                streamRef = "https://example.invalid/1.ts",
-                tvgId = "ch1.tv",
-                tvgIdLower = "ch1.tv",
-                title = "Alpha News HD",
-                visibility = "visible",
-                hasCatchup = true,
-                catchupDays = 3,
-            )
-            runBlocking {
-                openedDb.playlistSourceDao().upsert(
-                    PlaylistSourceEntity(
-                        id = "src-guide",
-                        name = "Guide IPTV",
-                        sourceType = SourceType.M3U_PLAYLIST.name,
-                        classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
-                        maxConnections = 2,
-                        enabled = true,
-                    ),
-                )
-                openedDb.channelDao().insertBatch(listOf(channel))
+        val channel = ChannelEntity(
+            channelId = "ch-1",
+            sourceId = "src-guide",
+            streamRef = "https://example.invalid/1.ts",
+            tvgId = "ch1.tv",
+            tvgIdLower = "ch1.tv",
+            title = "Alpha News HD",
+            visibility = "visible",
+            hasCatchup = true,
+            catchupDays = 3,
+        )
+        withTestDialbirdStore(
+            channels = listOf(channel),
+            sourceId = "src-guide",
+            sourceName = "Guide IPTV",
+            isTvDevice = false,
+            initialSection = NavSection.TV_GUIDE,
+            startForeground = true,
+            threadName = "dialbird-guide-paging-main",
+            tempDirPrefix = "dialbird-guide-paging-",
+            seedDb = { openedDb ->
                 openedDb.epgProgramDao().insertBatch(
                     listOf(
                         sampleProgram("Yesterday Prime Special", yesterdaySlot - 1800L, yesterdaySlot + 5400L),
@@ -364,35 +279,15 @@ class TvGuidePagingAndFocusTest {
                         sampleProgram("Day Five Special", dayFiveSlot - 1800L, dayFiveSlot + 5400L),
                     ),
                 )
-            }
-            val prefs = InMemoryPreferencesStore().apply {
-                edit(commit = true) {
-                    putBoolean("onboarding_completed", true)
+            },
+            configurePrefs = { prefs ->
+                prefs.edit(commit = true) {
                     putBoolean("sync_on_launch", false)
                     putBoolean("bg_sync_enabled", false)
                 }
-            }
-            val noOpEspn = EspnFetcher { _, _, _, _, _ ->
-                EspnFetchSnapshot(emptyMap(), emptyMap(), emptyList(), false, 0.0)
-            }
-            val createdStore = DialbirdStore(
-                parentScope = activeScope,
-                prefs = prefs,
-                parental = ParentalControls(prefs),
-                secretStore = InMemorySecretStore(),
-                dbProvider = { openedDb },
-                playbackEngine = NoOpPlaybackEngine(),
-                storePlatform = object : StorePlatformHost {
-                    override fun isTvDevice(): Boolean = false
-                },
-                espnFetcher = noOpEspn,
-                mainImmediate = mainDispatcher,
-            )
-            store = createdStore
-            createdStore.onForegroundStart()
-            createdStore.selectSection(NavSection.TV_GUIDE)
+            },
+        ) { createdStore, _ ->
             createdStore.setTvGuideGridMode(true)
-
             runBlocking {
                 withTimeout(10_000) {
                     createdStore.uiState.first { st ->
@@ -409,21 +304,15 @@ class TvGuidePagingAndFocusTest {
             runComposeUiTest {
                 setContent {
                     val st by createdStore.uiState.collectAsStateMultiplatform()
-                    val bridge = remember { object : PlatformUiBridge {} }
                     val health = SourceGuideHealthEntry(sourceId = "src-guide", maxProgramEndEpochSec = dayFiveSlot + 5400L)
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides false,
-                        LocalDialbirdPlatformUi provides bridge,
-                    ) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                                TvGuideScreen(
-                                    state = st.copy(guideHealthBySource = mapOf(health.sourceId to health)),
-                                    viewModel = createdStore,
-                                    activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                    isPhoneCompact = false,
-                                )
-                            }
+                    DialbirdUiTestHost {
+                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                            TvGuideScreen(
+                                state = st.copy(guideHealthBySource = mapOf(health.sourceId to health)),
+                                viewModel = createdStore,
+                                activeTimeZone = TimeZone.getTimeZone("UTC"),
+                                isPhoneCompact = false,
+                            )
                         }
                     }
                 }
@@ -452,22 +341,6 @@ class TvGuidePagingAndFocusTest {
                 }
                 onAllNodesWithText("Day Five Special", substring = true).onFirst().assertIsDisplayed()
             }
-        } finally {
-            runCatching { store?.onCleared() }
-            runCatching {
-                runBlocking {
-                    withContext(NonCancellable) {
-                        parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
-                    }
-                }
-            }
-            runCatching { db?.close() }
-            if (mainSet) {
-                runCatching { Dispatchers.resetMain() }
-            }
-            runCatching { mainExecutor.shutdownNow() }
-            runCatching { tempDir?.deleteRecursively() }
-            Locale.setDefault(originalLocale)
         }
     }
 
@@ -505,20 +378,14 @@ class TvGuidePagingAndFocusTest {
         runComposeUiTest {
             setContent {
                 val st by store.uiState.collectAsStateMultiplatform()
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                            TvGuideScreen(
-                                state = st,
-                                viewModel = store,
-                                activeTimeZone = TimeZone.getTimeZone("UTC"),
-                                isPhoneCompact = false,
-                            )
-                        }
+                DialbirdUiTestHost(isTv = true) {
+                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                        TvGuideScreen(
+                            state = st,
+                            viewModel = store,
+                            activeTimeZone = TimeZone.getTimeZone("UTC"),
+                            isPhoneCompact = false,
+                        )
                     }
                 }
             }
@@ -837,26 +704,24 @@ class TvGuidePagingAndFocusTest {
 
         // Restricted Kids / parental profile: Record, Follow, and Reminder actions must NOT be exposed.
         setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProgramDetailDialog(
-                        channel = channel,
-                        program = futureProgram,
-                        nowSec = nowSec,
-                        activeTimeZone = TimeZone.getTimeZone("UTC"),
-                        use24Hour = true,
-                        reminders = listOf(reminder),
-                        canRecord = false,
-                        canFollowProgramme = false,
-                        canManageReminders = false,
-                        onRecord = {},
-                        onWatchLive = {},
-                        onPlayCatchup = {},
-                        onToggleReminder = {},
-                        onOpenChannelOptions = {},
-                        onDismiss = {},
-                    )
-                }
+            DialbirdUiTestHost(isTv = true) {
+                ProgramDetailDialog(
+                    channel = channel,
+                    program = futureProgram,
+                    nowSec = nowSec,
+                    activeTimeZone = TimeZone.getTimeZone("UTC"),
+                    use24Hour = true,
+                    reminders = listOf(reminder),
+                    canRecord = false,
+                    canFollowProgramme = false,
+                    canManageReminders = false,
+                    onRecord = {},
+                    onWatchLive = {},
+                    onPlayCatchup = {},
+                    onToggleReminder = {},
+                    onOpenChannelOptions = {},
+                    onDismiss = {},
+                )
             }
         }
         waitForIdle()
@@ -884,28 +749,24 @@ class TvGuidePagingAndFocusTest {
         val followLabel = runBlocking { getString(Res.string.guide_follow_programme) }
         val setReminderLabel = runBlocking { getString(Res.string.guide_set_reminder) }
 
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProgramDetailDialog(
-                        channel = channel,
-                        program = futureProgram,
-                        nowSec = nowSec,
-                        activeTimeZone = TimeZone.getTimeZone("UTC"),
-                        use24Hour = true,
-                        reminders = emptyList(),
-                        canRecord = true,
-                        canFollowProgramme = true,
-                        canManageReminders = true,
-                        onRecord = {},
-                        onWatchLive = {},
-                        onPlayCatchup = {},
-                        onToggleReminder = {},
-                        onOpenChannelOptions = {},
-                        onDismiss = {},
-                    )
-                }
-            }
+        setDialbirdContent {
+            ProgramDetailDialog(
+                channel = channel,
+                program = futureProgram,
+                nowSec = nowSec,
+                activeTimeZone = TimeZone.getTimeZone("UTC"),
+                use24Hour = true,
+                reminders = emptyList(),
+                canRecord = true,
+                canFollowProgramme = true,
+                canManageReminders = true,
+                onRecord = {},
+                onWatchLive = {},
+                onPlayCatchup = {},
+                onToggleReminder = {},
+                onOpenChannelOptions = {},
+                onDismiss = {},
+            )
         }
         waitForIdle()
         onNodeWithText(scheduleRecLabel).assertIsDisplayed()

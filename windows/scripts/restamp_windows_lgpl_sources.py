@@ -8,32 +8,21 @@ the pinned `libmpv-2.dll` binary artifact is unchanged.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import pathlib
 import re
 import sys
-import subprocess
-import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "android/scripts"))
+from release_common import git_archive_zip, sha256_bytes  # noqa: E402
 from restamp_source_archive import restamp_sources  # noqa: E402
-
-
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def openal_git_archive(revision: str) -> bytes:
     """Pin the source identified by the shipped DLL, even when reusing an older archive."""
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("OpenAL Soft must be pinned to a full commit ID")
-    with tempfile.TemporaryDirectory() as temp:
-        def git(*args):
-            return subprocess.check_output(["git", "-C", temp, *args], timeout=180)
-        git("init", "--bare", "--quiet")
-        git("fetch", "--depth=1", "--no-tags", "https://github.com/kcat/openal-soft.git", revision)
-        return git("archive", "--format=zip", revision)
+    return git_archive_zip("https://github.com/kcat/openal-soft.git", revision, timeout=180)
 
 
 def restamp_archive(

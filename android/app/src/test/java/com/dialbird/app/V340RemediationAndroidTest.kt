@@ -6,7 +6,6 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import androidx.lifecycle.SavedStateHandle
 import androidx.media3.common.C
-import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.decoder.ffmpeg.FfmpegAudioDecoder
@@ -41,7 +40,6 @@ import com.dialbird.app.i18n.toAndroidRes
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
 import com.dialbird.app.player.AndroidCaBundleExporter
-import com.dialbird.app.player.AndroidMpvPlaybackEngine
 import com.dialbird.app.player.BroadcastLoudnessAudioProcessor
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.IptvPlayerPool
@@ -483,7 +481,7 @@ class V340RemediationAndroidTest {
                 "X-Plex-Token" to plexValue,
             ),
         )
-        val opts = AndroidMpvPlaybackEngine.buildRuntimeMpvOptions(
+        val opts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = request,
             config = SlotPlaybackConfig(channelId = "vod-1", isLive = false),
         )

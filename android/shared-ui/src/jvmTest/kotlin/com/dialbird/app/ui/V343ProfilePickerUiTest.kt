@@ -1,6 +1,5 @@
 package com.dialbird.app.ui
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
@@ -18,9 +17,6 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runComposeUiTest
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.db.UserProfileEntity
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.common_dismiss
@@ -56,22 +52,16 @@ class V343ProfilePickerUiTest {
     fun lockedStartupPickerStaysOpenWithoutDismissAction() = runComposeUiTest {
         val adult = UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Adult", pinHash = "pbkdf2_sha256:x")
         var dismissed = false
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        ProfilePickerDialog(
-                            state = MainUiState(
-                                activeProfile = ProfileController.lockedPlaceholderProfile(),
-                                profiles = listOf(adult),
-                                showProfilePicker = true,
-                            ),
-                            onSwitchProfile = { _, _, _ -> false },
-                            onDismiss = { dismissed = true },
-                        )
-                    }
-                }
-            }
+        setDialbirdContent {
+            ProfilePickerDialog(
+                state = MainUiState(
+                    activeProfile = ProfileController.lockedPlaceholderProfile(),
+                    profiles = listOf(adult),
+                    showProfilePicker = true,
+                ),
+                onSwitchProfile = { _, _, _ -> false },
+                onDismiss = { dismissed = true },
+            )
         }
         val pickerTitle = runBlocking { getString(Res.string.profiles_picker_title) }
         val dismissLabel = runBlocking { getString(Res.string.common_dismiss) }
@@ -88,25 +78,19 @@ class V343ProfilePickerUiTest {
         val mom = UserProfileEntity(id = "mom", name = "Mom", pinHash = "pbkdf2_sha256:m")
         val kids = UserProfileEntity(id = "kids", name = "Kids Room", isKidsProfile = true)
         val calls = mutableListOf<Triple<String, String?, String?>>()
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        ProfilePickerDialog(
-                            state = MainUiState(
-                                activeProfile = kids,
-                                profiles = listOf(admin, mom, kids),
-                                showProfilePicker = true,
-                            ),
-                            onSwitchProfile = { id, kidsExitPin, targetPin ->
-                                calls += Triple(id, kidsExitPin, targetPin)
-                                true
-                            },
-                            onDismiss = {},
-                        )
-                    }
-                }
-            }
+        setDialbirdContent {
+            ProfilePickerDialog(
+                state = MainUiState(
+                    activeProfile = kids,
+                    profiles = listOf(admin, mom, kids),
+                    showProfilePicker = true,
+                ),
+                onSwitchProfile = { id, kidsExitPin, targetPin ->
+                    calls += Triple(id, kidsExitPin, targetPin)
+                    true
+                },
+                onDismiss = {},
+            )
         }
         val kidsExitTitle = runBlocking { getString(Res.string.profiles_kids_exit_pin_title) }
         val targetTitle = runBlocking { getString(Res.string.profiles_pin_prompt_title) }
@@ -136,21 +120,15 @@ class V343ProfilePickerUiTest {
         val verified = mutableListOf<String>()
         val calls = mutableListOf<Triple<String, String?, String?>>()
         var finished = false
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        ProfileSwitchPinFlow(
-                            state = kidsState,
-                            target = mom,
-                            onSwitchProfile = { id, k, t -> calls += Triple(id, k, t); false },
-                            onSuccess = { finished = true },
-                            onDismiss = {},
-                            onVerifyKidsExitPin = { pin -> verified += pin; pin == "1111" },
-                        )
-                    }
-                }
-            }
+        setDialbirdContent {
+            ProfileSwitchPinFlow(
+                state = kidsState,
+                target = mom,
+                onSwitchProfile = { id, k, t -> calls += Triple(id, k, t); false },
+                onSuccess = { finished = true },
+                onDismiss = {},
+                onVerifyKidsExitPin = { pin -> verified += pin; pin == "1111" },
+            )
         }
         val kidsExitTitle = runBlocking { getString(Res.string.profiles_kids_exit_pin_title) }
         val targetTitle = runBlocking { getString(Res.string.profiles_pin_prompt_title) }
@@ -189,20 +167,14 @@ class V343ProfilePickerUiTest {
 
     @Test
     fun unverifiedStepOneRestartCarriesTheError() = runComposeUiTest {
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        ProfileSwitchPinFlow(
-                            state = kidsState,
-                            target = mom,
-                            onSwitchProfile = { _, _, _ -> false },
-                            onSuccess = {},
-                            onDismiss = {},
-                        )
-                    }
-                }
-            }
+        setDialbirdContent {
+            ProfileSwitchPinFlow(
+                state = kidsState,
+                target = mom,
+                onSwitchProfile = { _, _, _ -> false },
+                onSuccess = {},
+                onDismiss = {},
+            )
         }
         val kidsExitTitle = runBlocking { getString(Res.string.profiles_kids_exit_pin_title) }
         val unlock = runBlocking { getString(Res.string.parental_unlock) }
@@ -221,21 +193,15 @@ class V343ProfilePickerUiTest {
     @Test
     fun tvKeypadFocusMovesToTheActivePinEntryOnStepTwo() = runComposeUiTest {
         val calls = mutableListOf<Triple<String, String?, String?>>()
-        setContent {
-            CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        ProfileSwitchPinFlow(
-                            state = kidsState,
-                            target = mom,
-                            onSwitchProfile = { id, parent, child -> calls += Triple(id, parent, child); true },
-                            onSuccess = {},
-                            onDismiss = {},
-                            onVerifyKidsExitPin = { true },
-                        )
-                    }
-                }
-            }
+        setDialbirdContent(isTv = true) {
+            ProfileSwitchPinFlow(
+                state = kidsState,
+                target = mom,
+                onSwitchProfile = { id, parent, child -> calls += Triple(id, parent, child); true },
+                onSuccess = {},
+                onDismiss = {},
+                onVerifyKidsExitPin = { true },
+            )
         }
         val targetTitle = runBlocking { getString(Res.string.profiles_pin_prompt_title) }
         val unlock = runBlocking { getString(Res.string.parental_unlock) }
@@ -258,21 +224,15 @@ class V343ProfilePickerUiTest {
         mainClock.autoAdvance = false
         try {
             var calls = 0
-            setContent {
-                CompositionLocalProvider(LocalIsTvDevice provides false) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        ProvidePlatformBackHost {
-                            ProfilePinPromptDialog(
-                                title = "PIN",
-                                subtitle = "Enter PIN",
-                                onSubmitPin = { calls++; false },
-                                onSuccess = {},
-                                onDismiss = {},
-                                lockoutSeconds = { 42 },
-                            )
-                        }
-                    }
-                }
+            setDialbirdContent {
+                ProfilePinPromptDialog(
+                    title = "PIN",
+                    subtitle = "Enter PIN",
+                    onSubmitPin = { calls++; false },
+                    onSuccess = {},
+                    onDismiss = {},
+                    lockoutSeconds = { 42 },
+                )
             }
             val unlock = runBlocking { getString(Res.string.parental_unlock) }
             val countdown42 = runBlocking { getPluralString(Res.plurals.parental_try_again_seconds, 42, 42) }

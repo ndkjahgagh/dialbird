@@ -2,7 +2,6 @@ package com.dialbird.app.windows.desktop
 
 import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.MainUiState
-import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.db.UserProfileEntity
@@ -141,7 +140,7 @@ class V343DesktopIdleRelockAndRpmTest {
     }
 
     @Test
-    fun afrVideoActiveRequiresVisibleUnminimizedWindowAndNativeWidSuppressesForOverlays() {
+    fun afrVideoActiveRequiresVisibleUnminimizedWindow() {
         val playingState = MainUiState(
             singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true, title = "Movie"),
         )
@@ -154,13 +153,6 @@ class V343DesktopIdleRelockAndRpmTest {
             "minimized window must release cinema refresh rate",
             DesktopMainWindowPolicies.isAfrVideoActive(windowVisible = true, windowMinimized = true, state = playingState),
         )
-
-        // VP1-DSK-16: heavyweight wid detaches when modal dialogs or volume OSD are visible.
-        assertFalse(DesktopMainWindowPolicies.shouldSuppressNativeWidForOverlay(playingState, volumeOsdPercent = null))
-        assertTrue(DesktopMainWindowPolicies.shouldSuppressNativeWidForOverlay(playingState, volumeOsdPercent = 65))
-        assertTrue(DesktopMainWindowPolicies.shouldSuppressNativeWidForOverlay(playingState, volumeOsdPercent = null, pairingResetOpen = true))
-        assertTrue(DesktopMainWindowPolicies.shouldSuppressNativeWidForOverlay(playingState.copy(showProfilePicker = true), volumeOsdPercent = null))
-        assertTrue(DesktopMainWindowPolicies.shouldSuppressNativeWidForOverlay(playingState.copy(activeSection = NavSection.SETTINGS), volumeOsdPercent = null))
     }
 
     @Test

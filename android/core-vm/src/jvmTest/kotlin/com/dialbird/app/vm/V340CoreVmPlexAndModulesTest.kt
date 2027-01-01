@@ -54,6 +54,7 @@ import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.PlexPlatform
 import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
@@ -654,10 +655,7 @@ class V340CoreVmPlexAndModulesTest {
                 modulesConfigured = true,
             ),
         )
-        val ui = object : UiStateAccess {
-            override val value: MainUiState get() = uiFlow.value
-            override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-        }
+        val ui = TestUiStateAccess(uiFlow)
         val fakePlatform = object : PlexPlatform {
             var artworkOrigin: ParsedHttpUrl? = null
             var artworkToken: String? = null
@@ -801,10 +799,7 @@ class V340CoreVmPlexAndModulesTest {
                 activeProfile = UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default", plexHomeUserUuid = "u-admin"),
             ),
         )
-        val ui = object : UiStateAccess {
-            override val value: MainUiState get() = uiFlow.value
-            override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-        }
+        val ui = TestUiStateAccess(uiFlow)
         var currentNowMs = 1_000_000L
         val controller = PlexController(
             parent = scope,
@@ -955,10 +950,7 @@ class V340CoreVmPlexAndModulesTest {
                 modulesConfigured = true,
             ),
         )
-        val ui = object : UiStateAccess {
-            override val value: MainUiState get() = uiFlow.value
-            override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-        }
+        val ui = TestUiStateAccess(uiFlow)
         val controller = VodDownloadController(
             parent = scope,
             ui = ui,
@@ -1170,10 +1162,7 @@ class V340CoreVmPlexAndModulesTest {
                 activeProfile = UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default", plexHomeUserUuid = "u-admin"),
             ),
         )
-        val ui = object : UiStateAccess {
-            override val value: MainUiState get() = uiFlow.value
-            override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-        }
+        val ui = TestUiStateAccess(uiFlow)
         val toasts = ToastController(scope, mainImmediate = testDispatcher)
         var closeSinglePlayerCount = 0
         var activeTargetRef: ActivePlaybackTarget? = null
@@ -1410,10 +1399,7 @@ class V340CoreVmPlexAndModulesTest {
                 modulesConfigured = true,
             ),
         )
-        val ui = object : UiStateAccess {
-            override val value: MainUiState get() = uiFlow.value
-            override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-        }
+        val ui = TestUiStateAccess(uiFlow)
         val fakePlatform = HomePlatform()
         val controller = PlexController(
             parent = scope,
@@ -1733,10 +1719,7 @@ class V340CoreVmPlexAndModulesTest {
                 modulesConfigured = true,
             ),
         )
-        val ui = object : UiStateAccess {
-            override val value: MainUiState get() = uiFlow.value
-            override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-        }
+        val ui = TestUiStateAccess(uiFlow)
         val controller = VodDownloadController(
             parent = scope,
             ui = ui,
@@ -1904,10 +1887,7 @@ class V340CoreVmPlexAndModulesTest {
                 activeProfile = UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default", plexHomeUserUuid = "u-admin"),
             ),
         )
-        val ui = object : UiStateAccess {
-            override val value: MainUiState get() = uiFlow.value
-            override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
-        }
+        val ui = TestUiStateAccess(uiFlow)
         var activeTargetRef: ActivePlaybackTarget? = null
         val controller = PlexController(
             parent = scope,

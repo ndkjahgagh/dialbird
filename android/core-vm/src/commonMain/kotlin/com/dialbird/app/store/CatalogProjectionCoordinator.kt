@@ -1912,12 +1912,19 @@ internal class CatalogProjectionCoordinator(
 
     fun updateChannelPrefAsync(
         channelId: String,
+        isAuthorized: (() -> Boolean)? = null,
+        skipIfUnchanged: Boolean = false,
         transform: (ChannelPrefEntity) -> ChannelPrefEntity,
     ) {
         store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
             store.channelPrefMutex.withLock {
-                val existing = store.db.channelPrefDao().getById(channelId) ?: ChannelPrefEntity(channelId = channelId)
-                store.db.channelPrefDao().upsert(transform(existing))
+                val dao = store.db.channelPrefDao()
+                val existing = dao.getById(channelId) ?: ChannelPrefEntity(channelId = channelId)
+                val next = transform(existing)
+                if ((skipIfUnchanged && next == existing) || (isAuthorized != null && !isAuthorized())) {
+                    return@withLock
+                }
+                dao.upsert(next)
                 store.userSync.recordChannelPrefUpdated(channelId)
             }
         }
@@ -2166,23 +2173,18 @@ internal class CatalogProjectionCoordinator(
                 enabledChannel(backupId, state) != null && store.parentalSession.allowsChannelIdWithPrefs(backupId))
         }
         if (!authorized()) return
-        store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
-            store.channelPrefMutex.withLock {
-                val dao = store.db.channelPrefDao()
-                val existing = dao.getById(channelId) ?: ChannelPrefEntity(channelId = channelId)
-                val next = existing.withBackupSlot(slot, backupId)
-                if (next == existing || !authorized()) return@withLock
-                dao.upsert(next)
-                store.userSync.recordChannelPrefUpdated(channelId)
-            }
+        updateChannelPrefAsync(channelId, isAuthorized = ::authorized, skipIfUnchanged = true) {
+            it.withBackupSlot(slot, backupId)
         }
     }
 
     fun setChannelBackupChannelId(channelId: String, backupChannelId: String?) {
-        if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
         val clean = backupChannelId?.trim()?.takeIf { it.isNotEmpty() && it != channelId }
-        if (clean != null && !store.parentalSession.allowsChannelIdWithPrefs(clean)) return
-        updateChannelPrefAsync(channelId) { it.withPrimaryBackup(clean) }
+        fun authorized(): Boolean = !store.uiStateHolder.value.isMutationRestricted &&
+            store.parentalSession.allowsChannelIdWithPrefs(channelId) &&
+            (clean == null || store.parentalSession.allowsChannelIdWithPrefs(clean))
+        if (!authorized()) return
+        updateChannelPrefAsync(channelId, isAuthorized = ::authorized) { it.withPrimaryBackup(clean) }
         if (clean == null) {
             store.showToast(store.str(VmStringKey.GUIDE_CTX_BACKUP_CLEARED))
         } else {

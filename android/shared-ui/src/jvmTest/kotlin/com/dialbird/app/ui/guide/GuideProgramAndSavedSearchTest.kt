@@ -1,6 +1,5 @@
 package com.dialbird.app.ui.guide
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -11,9 +10,6 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.recording.Recording
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.withTestDialbirdStore
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.runBlocking
@@ -26,6 +22,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.util.Locale
 import java.util.TimeZone
+import com.dialbird.app.ui.setDialbirdContent
 
 @OptIn(ExperimentalTestApi::class)
 class GuideProgramAndSavedSearchTest {
@@ -50,18 +47,14 @@ class GuideProgramAndSavedSearchTest {
         val keep = runBlocking { getString(Res.string.recordings_keep) }
         val stop = runBlocking { getString(Res.string.player_stop_recording) }
         val following = runBlocking { getString(Res.string.guide_following_programme) }
-        setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                CompositionLocalProvider(LocalIsTvDevice provides true) {
-                    ProgramDetailDialog(
-                        channel = channel, program = program, nowSec = start + 60,
-                        activeTimeZone = TimeZone.getTimeZone("UTC"), use24Hour = true, reminders = emptyList(),
-                        onRecord = {}, onWatchLive = {}, onPlayCatchup = {}, onToggleReminder = {},
-                        onOpenChannelOptions = {}, onDismiss = { dismissed++ }, isFollowedProgramme = true,
-                        recordings = listOf(item.value), onManageLocal = { managed += it.id },
-                    )
-                }
-            }
+        setDialbirdContent(isTv = true) {
+            ProgramDetailDialog(
+                channel = channel, program = program, nowSec = start + 60,
+                activeTimeZone = TimeZone.getTimeZone("UTC"), use24Hour = true, reminders = emptyList(),
+                onRecord = {}, onWatchLive = {}, onPlayCatchup = {}, onToggleReminder = {},
+                onOpenChannelOptions = {}, onDismiss = { dismissed++ }, isFollowedProgramme = true,
+                recordings = listOf(item.value), onManageLocal = { managed += it.id },
+            )
         }
         val originalId = onNodeWithText(program.description).fetchSemanticsNode().id
         onNodeWithText(status).performSemanticsAction(SemanticsActions.RequestFocus) { it() }
@@ -116,10 +109,8 @@ class GuideProgramAndSavedSearchTest {
             val info = runBlocking { getString(Res.string.guide_search_info) }
             val owner = store.uiState.value.activeProfile.id
             runComposeUiTest {
-                setContent {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        SavedGuideSearchDialog(store.savedGuideSearches, owner, "News", null, {}, {}, {})
-                    }
+                setDialbirdContent {
+                    SavedGuideSearchDialog(store.savedGuideSearches, owner, "News", null, {}, {}, {})
                 }
                 val timeGroup = SemanticsMatcher.keyIsDefined(SemanticsProperties.SelectableGroup)
                 onNodeWithText(any).assert(hasAnyAncestor(timeGroup)).assertIsSelected()

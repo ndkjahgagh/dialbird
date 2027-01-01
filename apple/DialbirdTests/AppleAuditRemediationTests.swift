@@ -65,7 +65,7 @@ final class AppleAuditRemediationTests: XCTestCase {
         for slotIdx in 0...6 {
             let slotEpoch = windowStart + Int64(slotIdx) * geometry.slotSeconds
             XCTAssertEqual(
-                geometry.slotHeaderX(slotIndex: slotIdx),
+                geometry.timelineOriginX + CGFloat(slotIdx) * geometry.slotWidth,
                 geometry.x(for: slotEpoch, windowStart: windowStart),
                 accuracy: 0.0,
                 "Header slot \(slotIdx) must align exactly with row slot X"
@@ -133,8 +133,9 @@ final class AppleAuditRemediationTests: XCTestCase {
             profileId: "a", sequence: 4,
             target: AppleGuideProgramFocusKey(channelId: channel.channelId, programStartEpochSec: AppleGuideProgramFocusKey.emptyRow)
         )
+        let utc = TimeZone(secondsFromGMT: 0)!
         XCTAssertFalse(request.hasProgram)
-        XCTAssertEqual(request.offsetSteps(nowSec: 1_700_000_400, geometry: GuideTimelineGeometry()), 0)
+        XCTAssertEqual(request.offsetSteps(nowSec: 1_700_000_400, geometry: GuideTimelineGeometry(), timeZone: utc), 0)
         XCTAssertEqual(request.destination(rows: [channel], filterReady: true, catalogReady: true), .row(0))
         XCTAssertEqual(request.destination(rows: [], filterReady: true, catalogReady: true), .unavailable)
     }
@@ -163,10 +164,11 @@ final class AppleAuditRemediationTests: XCTestCase {
         XCTAssertFalse(current.canRestore(channelId: channel.channelId, completed: oldWindow))
         XCTAssertFalse(current.canRestore(channelId: "other-0", completed: current))
         XCTAssertTrue(current.canRestore(channelId: channel.channelId, completed: current))
+        let utc = TimeZone(secondsFromGMT: 0)!
         let geometry = GuideTimelineGeometry()
-        let offset = replay.offsetSteps(nowSec: now, geometry: geometry)
+        let offset = replay.offsetSteps(nowSec: now, geometry: geometry, timeZone: utc)
         XCTAssertEqual(offset, -15)
-        let windowStart = geometry.windowStart(nowSec: now, offsetSteps: offset)
+        let windowStart = geometry.windowStart(nowSec: now, offsetSteps: offset, timeZone: utc)
         let airing = makeProgram(id: 25, start: start, end: start + 1800, title: "Earlier news")
         let visible = LiveGuideView.visibleProgram(
             startSec: key.programStartEpochSec, programs: [airing], windowStart: windowStart, geometry: geometry
@@ -174,13 +176,14 @@ final class AppleAuditRemediationTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(visible).id, airing.id)
         XCTAssertNotEqual(replay, AppleGuideReplayReturn(profileId: "b", sequence: 41, target: key))
         XCTAssertNotEqual(replay, AppleGuideReplayReturn(profileId: "a", sequence: 42, target: key))
-        XCTAssertEqual(replay.offsetSteps(nowSec: now + 8 * 86_400, geometry: geometry), -336)
+        XCTAssertEqual(replay.offsetSteps(nowSec: now + 8 * 86_400, geometry: geometry, timeZone: utc), -336)
     }
 
     @MainActor
     func testRestoreRequiresAVisibleAiringInTheCurrentWindow() {
+        let utc = TimeZone(secondsFromGMT: 0)!
         let geometry = GuideTimelineGeometry()
-        let start = geometry.windowStart(nowSec: 20_000, offsetSteps: -4)
+        let start = geometry.windowStart(nowSec: 20_000, offsetSteps: -4, timeZone: utc)
         XCTAssertEqual(start, 12_600)
         let early = makeProgram(id: 1, start: start - 120, end: start + 60, title: "Headlines")
         let hidden = makeProgram(id: 2, start: start + 10, end: start + 20, title: "Overlapped")
@@ -201,8 +204,9 @@ final class AppleAuditRemediationTests: XCTestCase {
     }
 
     func testVerticalGuideMovesKeepTheTimeColumn() {
+        let utc = TimeZone(secondsFromGMT: 0)!
         let geometry = GuideTimelineGeometry()
-        let start = geometry.windowStart(nowSec: 1_700_000_000, offsetSteps: 0)
+        let start = geometry.windowStart(nowSec: 1_700_000_000, offsetSteps: 0, timeZone: utc)
         func key(_ channel: String, _ offset: Int64) -> AppleGuideProgramFocusKey {
             AppleGuideProgramFocusKey(channelId: channel, programStartEpochSec: start + offset)
         }
@@ -607,24 +611,19 @@ final class AppleAuditRemediationTests: XCTestCase {
     }
 
     private func makeChannel(hasCatchup: Bool, catchupDays: Int32, channelId: String = "ch_test") -> ChannelEntity {
-        ChannelEntity(
-            channelId: channelId, sourceId: "src", streamRef: "ref", tvgId: "ch", tvgIdLower: "ch",
-            tvgName: "Channel", title: "Channel", rawGroup: "General", bucket: "General", visibility: "visible",
-            channelNumber: nil, logoUrl: "", callSign: "", network: "", canonicalKey: "", secondaryNetworkKey: "",
-            fpsTier: 1, heightPx: 1080, hasCatchup: hasCatchup, catchupType: hasCatchup ? "default" : "",
-            catchupDays: catchupDays, catchupSource: "", streamUserAgent: "", streamReferer: "", normBlob: "",
-            paddedBlob: " ", sortOrder: 0, drmScheme: "", drmLicenseRef: "",
-            tvgShiftMinutes: 0, catchupCorrectionMinutes: 0, streamHeadersRef: "", isAdult: false, catchupDisabled: false
+        AppleTestFixtures.makeChannel(
+            channelId: channelId,
+            sourceId: "src",
+            streamRef: "ref",
+            tvgId: "ch",
+            tvgName: "Channel",
+            hasCatchup: hasCatchup,
+            catchupType: hasCatchup ? "default" : "",
+            catchupDays: catchupDays
         )
     }
 
     private func makeProgram(id: Int64, start: Int64, end: Int64, title: String) -> EpgProgramEntity {
-        EpgProgramEntity(
-            id: id, sourceId: "src", tvgIdLower: "ch", startEpochSec: start, endEpochSec: end,
-            title: title, subtitle: "", description: "", category: "", isLive: false, isNew: false,
-            iconUrl: "", normBlob: "", isSpecificMatchup: false, feedKey: 0, catchupId: "",
-            contentRating: "", isPreviouslyShown: false, isPremiere: false, originalAirDate: "",
-            isEndTimeInferred: false
-        )
+        AppleTestFixtures.makeProgram(id: id, startEpochSec: start, endEpochSec: end, title: title)
     }
 }

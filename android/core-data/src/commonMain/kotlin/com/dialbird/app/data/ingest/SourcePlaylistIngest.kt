@@ -1,5 +1,6 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.StreamingSha256
 import com.dialbird.app.data.config.LocalPlaylistReference
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
@@ -24,9 +25,7 @@ import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import okio.Buffer
 import okio.BufferedSource
-import okio.HashingSink
 import okio.IOException
-import okio.blackholeSink
 import okio.use
 import kotlin.math.abs
 import kotlin.time.Instant
@@ -83,8 +82,7 @@ internal class PlaylistIngestContext(
     private val ambiguousSavedIds = HashSet<String>()
     private val batch = ArrayList<ChannelEntity>(500)
     private var sealRow: ((ChannelEntity) -> ChannelEntity)? = null
-    private var lineupHasher = HashingSink.sha256(blackholeSink())
-    private val hashScratch = Buffer()
+    private val lineupHasher = StreamingSha256()
     private val digests = ArrayList<String>()
     private var storedDigests = emptyList<String>()
 
@@ -100,62 +98,45 @@ internal class PlaylistIngestContext(
     val isAdjusted: Boolean get() = adjusted
     val hasDiscardedFallback: Boolean get() = discardedFallback
 
-    private fun hashUtf8(s: String) {
-        hashScratch.writeUtf8(s).writeByte(0)
-        if (hashScratch.size >= 4096L) flushHashScratch()
-    }
-
-    private fun hashInt(v: Int) {
-        hashScratch.writeInt(v)
-    }
-
-    private fun hashBool(v: Boolean) {
-        hashScratch.writeByte(if (v) 1 else 0)
-    }
-
-    private fun flushHashScratch() {
-        if (hashScratch.size > 0L) {
-            lineupHasher.write(hashScratch, hashScratch.size)
-        }
-    }
-
     private fun writeChannelToHash(rowId: String, ch: ChannelEntity) {
-        hashUtf8(rowId)
-        hashUtf8(ch.channelId)
-        hashUtf8(ch.sourceId)
-        hashUtf8(ch.streamRef)
-        hashUtf8(ch.tvgId)
-        hashUtf8(ch.tvgIdLower)
-        hashUtf8(ch.tvgName)
-        hashUtf8(ch.title)
-        hashUtf8(ch.rawGroup)
-        hashUtf8(ch.bucket)
-        hashUtf8(ch.visibility)
-        hashBool(ch.channelNumber != null)
-        hashInt(ch.channelNumber ?: 0)
-        hashUtf8(ch.logoUrl)
-        hashUtf8(ch.callSign)
-        hashUtf8(ch.network)
-        hashUtf8(ch.canonicalKey)
-        hashUtf8(ch.secondaryNetworkKey)
-        hashInt(ch.fpsTier)
-        hashInt(ch.heightPx)
-        hashBool(ch.hasCatchup)
-        hashBool(ch.catchupDisabled)
-        hashUtf8(ch.catchupType)
-        hashInt(ch.catchupDays)
-        hashUtf8(ch.catchupSource)
-        hashUtf8(ch.streamUserAgent)
-        hashUtf8(ch.streamReferer)
-        hashUtf8(ch.normBlob)
-        hashUtf8(ch.paddedBlob)
-        hashInt(ch.sortOrder)
-        hashUtf8(ch.drmScheme)
-        hashUtf8(ch.drmLicenseRef)
-        hashInt(ch.tvgShiftMinutes)
-        hashInt(ch.catchupCorrectionMinutes)
-        hashUtf8(ch.streamHeadersRef)
-        hashBool(ch.isAdult)
+        lineupHasher.apply {
+            addField(rowId)
+            addField(ch.channelId)
+            addField(ch.sourceId)
+            addField(ch.streamRef)
+            addField(ch.tvgId)
+            addField(ch.tvgIdLower)
+            addField(ch.tvgName)
+            addField(ch.title)
+            addField(ch.rawGroup)
+            addField(ch.bucket)
+            addField(ch.visibility)
+            addBool(ch.channelNumber != null)
+            addInt(ch.channelNumber ?: 0)
+            addField(ch.logoUrl)
+            addField(ch.callSign)
+            addField(ch.network)
+            addField(ch.canonicalKey)
+            addField(ch.secondaryNetworkKey)
+            addInt(ch.fpsTier)
+            addInt(ch.heightPx)
+            addBool(ch.hasCatchup)
+            addBool(ch.catchupDisabled)
+            addField(ch.catchupType)
+            addInt(ch.catchupDays)
+            addField(ch.catchupSource)
+            addField(ch.streamUserAgent)
+            addField(ch.streamReferer)
+            addField(ch.normBlob)
+            addField(ch.paddedBlob)
+            addInt(ch.sortOrder)
+            addField(ch.drmScheme)
+            addField(ch.drmLicenseRef)
+            addInt(ch.tvgShiftMinutes)
+            addInt(ch.catchupCorrectionMinutes)
+            addField(ch.streamHeadersRef)
+            addBool(ch.isAdult)
+        }
     }
 
     private suspend fun storedLineup(): String {
@@ -232,12 +213,11 @@ internal class PlaylistIngestContext(
         unchanged = false
         digests.clear()
         repeatedIds.clear()
-        hashScratch.clear()
-        lineupHasher = HashingSink.sha256(blackholeSink())
-        hashUtf8("v3")
-        hashUtf8(streamKey)
-        hashUtf8(source.classificationMode)
-        for (g in allowedGroupKeys) hashUtf8(g)
+        lineupHasher.reset()
+        lineupHasher.addField("v3")
+        lineupHasher.addField(streamKey)
+        lineupHasher.addField(source.classificationMode)
+        for (g in allowedGroupKeys) lineupHasher.addField(g)
         val stored = storedLineup()
         storedDigests = stored.substringAfter(':').split(' ')
         repeating = stored.isNotEmpty() && !stored.startsWith("~")
@@ -264,10 +244,9 @@ internal class PlaylistIngestContext(
     private suspend fun flush() {
         if (batch.isEmpty()) return
         // Each digest also covers the ones before it.
-        flushHashScratch()
-        val digest = lineupHasher.hash.substring(0, 12).base64()
-        lineupHasher = HashingSink.sha256(blackholeSink())
-        hashUtf8(digest)
+        val digest = lineupHasher.base64Prefix(12)
+        lineupHasher.reset()
+        lineupHasher.addField(digest)
         if (repeating && storedDigests.getOrNull(digests.size) != digest) stageRepeated()
         digests.add(digest)
         // Fallback rows are never part of the stored line-up; defer AES-GCM sealing until !repeating (R1a).
@@ -757,42 +736,39 @@ internal class SourcePlaylistIngest(
             syncLocalDate = ctx.syncLocalDate,
         )
 
-        fun writeCandidateToRawHash(scratch: Buffer, hasher: HashingSink, c: MappedChannelCandidate) {
-            fun add(s: String) {
-                scratch.writeUtf8(s).writeByte(0)
-                if (scratch.size >= 4096L) hasher.write(scratch, scratch.size)
-            }
-            add(c.streamRef)
-            add(c.tvgId)
-            add(c.tvgName)
-            add(c.title)
-            add(c.rawGroup)
-            scratch.writeByte(if (c.channelNumber != null) 1 else 0)
-            scratch.writeInt(c.channelNumber ?: 0)
-            add(c.logoUrl)
-            scratch.writeByte(if (c.hasCatchup) 1 else 0)
-            scratch.writeByte(if (c.catchupDisabled) 1 else 0)
-            add(c.catchupType)
-            scratch.writeInt(c.catchupDays)
-            add(c.catchupSource)
-            add(c.streamUserAgent)
-            add(c.streamReferer)
-            scratch.writeLong(c.addedEpochSec)
-            scratch.writeInt(c.sortOrder)
-            add(c.identityKey)
-            add(c.drmScheme)
-            add(c.drmLicenseRef)
-            scratch.writeInt(c.tvgShiftMinutes)
-            scratch.writeInt(c.catchupCorrectionMinutes)
-            scratch.writeInt(c.streamHeaders.size)
-            if (c.streamHeaders.isNotEmpty()) {
-                for ((hk, hv) in c.streamHeaders.entries.sortedBy { it.key }) {
-                    add(hk)
-                    add(hv)
+        fun writeCandidateToRawHash(hasher: StreamingSha256, c: MappedChannelCandidate) {
+            hasher.apply {
+                addField(c.streamRef)
+                addField(c.tvgId)
+                addField(c.tvgName)
+                addField(c.title)
+                addField(c.rawGroup)
+                addBool(c.channelNumber != null)
+                addInt(c.channelNumber ?: 0)
+                addField(c.logoUrl)
+                addBool(c.hasCatchup)
+                addBool(c.catchupDisabled)
+                addField(c.catchupType)
+                addInt(c.catchupDays)
+                addField(c.catchupSource)
+                addField(c.streamUserAgent)
+                addField(c.streamReferer)
+                addLong(c.addedEpochSec)
+                addInt(c.sortOrder)
+                addField(c.identityKey)
+                addField(c.drmScheme)
+                addField(c.drmLicenseRef)
+                addInt(c.tvgShiftMinutes)
+                addInt(c.catchupCorrectionMinutes)
+                addInt(c.streamHeaders.size)
+                if (c.streamHeaders.isNotEmpty()) {
+                    for ((hk, hv) in c.streamHeaders.entries.sortedBy { it.key }) {
+                        addField(hk)
+                        addField(hv)
+                    }
                 }
+                addBool(c.isAdult)
             }
-            scratch.writeByte(if (c.isAdult) 1 else 0)
-            if (scratch.size >= 4096L) hasher.write(scratch, scratch.size)
         }
 
         var rawShortCircuited = false
@@ -835,15 +811,12 @@ internal class SourcePlaylistIngest(
             val rawChunks = ArrayList<String>()
             var rawInChunk = 0
             var lastMatchedSortOrder = -1
-            val rawScratch = Buffer()
-            var rawHasher = HashingSink.sha256(blackholeSink())
-            rawScratch.writeUtf8(rawConfigHash).writeByte(0)
+            val rawHasher = StreamingSha256().addField(rawConfigHash)
 
             fun finishRawChunk(): String {
-                if (rawScratch.size > 0L) rawHasher.write(rawScratch, rawScratch.size)
-                val digest = rawHasher.hash.substring(0, 12).base64()
-                rawHasher = HashingSink.sha256(blackholeSink())
-                rawScratch.writeUtf8(digest).writeByte(0)
+                val digest = rawHasher.base64Prefix(12)
+                rawHasher.reset()
+                rawHasher.addField(digest)
                 return digest
             }
 
@@ -889,7 +862,7 @@ internal class SourcePlaylistIngest(
                 acceptLiveGroup = if (ctx.allowedGroupKeys.isEmpty()) null else ctx::acceptsGroup,
             ) { candidate ->
                 tryCaptureXtreamProbe(candidate.streamRef)
-                writeCandidateToRawHash(rawScratch, rawHasher, candidate)
+                writeCandidateToRawHash(rawHasher, candidate)
                 rawInChunk++
                 if (isSaturatedSortOrder(candidate.sortOrder)) {
                     sawSaturatedSortOrder = true
@@ -1369,29 +1342,22 @@ internal class SourcePlaylistIngest(
             allowLanM3u: Boolean,
             marketPrefsFingerprint: String,
             syncLocalDate: String,
-        ): String {
-            val hasher = HashingSink.sha256(blackholeSink())
-            val scratch = Buffer()
-            fun add(s: String) {
-                scratch.writeUtf8(s).writeByte(0)
-            }
-            add("m3u-raw-v2")
-            add(sourceId)
-            add(streamStorageKey)
-            add(classificationMode)
-            add(if (includeUnmatchedGroups) "1" else "0")
-            for (g in allowedGroupKeys) add(g)
-            add("|dsl|")
-            add(rawFilterDsl)
-            add(udpxyBase.orEmpty())
-            add(if (allowLanM3u) "1" else "0")
-            add(marketPrefsFingerprint)
-            add(SyncRepository.CHANNEL_KEY_FORMULA_VERSION)
+        ): String = StreamingSha256().apply {
+            addField("m3u-raw-v2")
+            addField(sourceId)
+            addField(streamStorageKey)
+            addField(classificationMode)
+            addField(if (includeUnmatchedGroups) "1" else "0")
+            for (g in allowedGroupKeys) addField(g)
+            addField("|dsl|")
+            addField(rawFilterDsl)
+            addField(udpxyBase.orEmpty())
+            addField(if (allowLanM3u) "1" else "0")
+            addField(marketPrefsFingerprint)
+            addField(SyncRepository.CHANNEL_KEY_FORMULA_VERSION)
             if (classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name) {
-                add(syncLocalDate)
+                addField(syncLocalDate)
             }
-            hasher.write(scratch, scratch.size)
-            return hasher.hash.substring(0, 16).base64()
-        }
+        }.base64Prefix(16)
     }
 }

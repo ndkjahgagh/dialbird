@@ -19,16 +19,14 @@ import com.dialbird.app.vod.VodCategory
 import com.dialbird.app.vod.VodDetailInfo
 import com.dialbird.app.vod.VodKind
 import com.dialbird.app.vm.core.PlaybackHost
-import com.dialbird.app.vm.core.Strings
-import com.dialbird.app.vm.core.VmPluralKey
+import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.VmStringKey
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -67,12 +65,6 @@ class IptvVodControllerTest {
     @Before fun setUp() { Dispatchers.setMain(dispatcher) }
     @After fun tearDown() { Dispatchers.resetMain() }
 
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
-    }
-
     private class FakePlayback : PlaybackHost {
         override var activeTarget: ActivePlaybackTarget? = null
         var singleOpen = false
@@ -87,13 +79,8 @@ class IptvVodControllerTest {
         }
     }
 
-    private object FakeStrings : Strings {
-        override fun str(key: VmStringKey, vararg args: Any) = if (args.isEmpty()) "${key.name}" else "${key.name}:${args.joinToString(",")}"
-        override fun quantity(key: VmPluralKey, count: Int, vararg args: Any) = "${key.name}#$count"
-    }
-
     private class Env(
-        val ui: FakeUi,
+        val ui: TestUiStateAccess,
         val playback: FakePlayback,
         val secrets: InMemorySecretStore,
         val repos: MutableList<IptvVodRepository>,
@@ -116,7 +103,7 @@ class IptvVodControllerTest {
         httpClient: IptvHttpClient? = null,
         enabledModules: EnabledAppModules = EnabledAppModules(),
     ): Env {
-        val ui = FakeUi(
+        val ui = TestUiStateAccess(
             MainUiState(
                 iptvVodEnabled = enabled,
                 enabledModules = enabledModules,
@@ -134,7 +121,7 @@ class IptvVodControllerTest {
             ui = ui,
             playback = playback,
             secretStore = secrets,
-            strings = FakeStrings,
+            strings = KeyTokenStrings,
             repoFactory = { IptvVodRepository(httpClient ?: IptvHttpClient()).also { repos += it } },
             ioDispatcher = dispatcher,
         )

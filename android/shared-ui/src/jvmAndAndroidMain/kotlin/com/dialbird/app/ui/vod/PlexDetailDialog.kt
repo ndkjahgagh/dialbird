@@ -762,7 +762,10 @@ internal fun PlexDetailDialog(
                                             stringResource(
                                                 Res.string.plex_download_estimated_size,
                                                 baseLabel,
-                                                formatBytesHumanReadable(estBytes, activeLocale, isRtl),
+                                                LocaleFormatters.isolateLtr(
+                                                    formatLocalizedDownloadBytes(estBytes, activeLocale, approximateEstimate = true),
+                                                    isRtl,
+                                                ),
                                             )
                                         } else {
                                             baseLabel
@@ -992,18 +995,6 @@ private fun plexDownloadModeLabelRes(mode: PlexDownloadMode) = when (mode) {
     PlexDownloadMode.TRANSCODED_1080P_8M -> Res.string.plex_download_qsv_1080p
     PlexDownloadMode.TRANSCODED_720P_4M -> Res.string.plex_download_qsv_720p
     PlexDownloadMode.TRANSCODED_480P_2M -> Res.string.plex_download_480p
-}
-
-@Composable
-private fun formatBytesHumanReadable(bytes: Long, locale: Locale, isRtl: Boolean): String {
-    val numberLocale = LocaleFormatters.westernDigitLocale(locale)
-    val mb = bytes / (1024.0 * 1024.0)
-    val formatted = if (mb >= 1024.0) {
-        stringResource(Res.string.settings_unit_gb_fmt, String.format(numberLocale, "%.1f", mb / 1024.0))
-    } else {
-        stringResource(Res.string.settings_unit_mb_fmt, String.format(numberLocale, "%.0f", mb.coerceAtLeast(1.0)))
-    }
-    return LocaleFormatters.isolateLtr(formatted, isRtl)
 }
 
 private fun formatPlexStreamLabel(stream: PlexMediaStream, fallbackTrackLabel: String): String {

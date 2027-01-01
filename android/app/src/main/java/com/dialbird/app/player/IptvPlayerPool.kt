@@ -18,7 +18,6 @@ import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.common.Timeline
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.TrackSelectionParameters
@@ -406,7 +405,6 @@ class IptvPlayerPool(
     }
 
     internal fun ensureAudioCapabilitiesReceiver() = ext_ensureAudioCapabilitiesReceiver()
-    internal fun cancelPendingAudioHotplug() = ext_cancelPendingAudioHotplug()
     internal fun onAudioDeviceTopologyChanged() = ext_onAudioDeviceTopologyChanged()
     internal fun scheduleAudioHotplugRenegotiation(newSig: Int, btActive: Boolean) = ext_scheduleAudioHotplugRenegotiation(newSig, btActive)
     internal fun resolveHotplugOrRebuildResumePositionMs(slot: ManagedSlot): Long = ext_resolveHotplugOrRebuildResumePositionMs(slot)

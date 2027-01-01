@@ -77,7 +77,7 @@ final class AppleLocalMediaRegressionTests: XCTestCase {
         XCTAssertNotNil(manager.resolveURL(forRef: original))
         let accepted = try register()
         manager.retireUnused([original, accepted], ownedRefs: [original, accepted], playing: false)
-        XCTAssertNotNil(manager.acquirePlaybackURL(forRef: original, isDirectory: true))
+        XCTAssertNotNil(manager.acquirePlaybackURL(forRef: original))
         manager.retireUnused([original, accepted], ownedRefs: [accepted], playing: true)
         XCTAssertNil(manager.resolveURL(forRef: original))
         manager.releaseAllPlaybackLeases()
@@ -89,18 +89,10 @@ final class AppleLocalMediaRegressionTests: XCTestCase {
     }
     #endif
 
-    func testLegacyCompletedDownloadIsMovedWithoutSubmittingANewTransfer() throws {
+    func testVodDownloadManagerUsesForegroundTransferHostOnly() {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let manager = AppleVodDownloadManager(customDirectoryURL: root)
-        let session = URLSession(configuration: .ephemeral)
-        defer { session.invalidateAndCancel() }
-        let source = root.appendingPathComponent("incoming.tmp")
-        try Data([4, 5, 6]).write(to: source)
-        let task = session.downloadTask(with: try XCTUnwrap(URL(string: "https://example.invalid/legacy")))
-        task.taskDescription = "legacy"
-        manager.urlSession(session, downloadTask: task, didFinishDownloadingTo: source)
-        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("legacy.mp4")), Data([4, 5, 6]))
         XCTAssertNil(manager.transferRegistry)
     }
 }

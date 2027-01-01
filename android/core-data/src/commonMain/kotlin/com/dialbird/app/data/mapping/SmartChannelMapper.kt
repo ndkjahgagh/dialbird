@@ -1380,38 +1380,57 @@ object SmartChannelMapper {
     }
 
     /**
-     * Computes the canonical key that Dialbird 3.8.0 produced for [ch], so bookings, parental locks,
-     * and companion schedules created before 3.8.1's A8 key cleanup still recognise the same channel.
+     * Computes the canonical key that Dialbird 3.8.0 produced for the supplied channel fields, so
+     * bookings, parental locks, and companion schedules created before 3.8.1's A8 key cleanup still
+     * recognise the same channel without allocating a full [ChannelEntity].
      */
-    internal fun legacyCanonicalKey380(ch: ChannelEntity): String {
-        if (isDispatcharrRow(ch)) return ch.canonicalKey
-        val country = CountryChannelFilter.detectFromTitle(ch.title)
-            ?: CountryChannelFilter.detectFromGroupLegacy380(ch.rawGroup)
+    internal fun legacyCanonicalKey380(
+        channelId: String,
+        title: String,
+        tvgName: String,
+        bucket: String,
+        rawGroup: String,
+        callSign: String,
+        canonicalKey: String,
+    ): String {
+        if (canonicalKey.startsWith(DISPATCHARR_CANONICAL_PREFIX)) return canonicalKey
+        val country = CountryChannelFilter.detectFromTitle(title)
+            ?: CountryChannelFilter.detectFromGroupLegacy380(rawGroup)
         val region = regionSuffixForCountry(country)
-        val isAffiliateEligible = isAffiliateEligibleBucket(ch.bucket)
+        val isAffiliateEligible = isAffiliateEligibleBucket(bucket)
         val cs = if (isAffiliateEligible) {
-            extractCallSignLegacy380(ch.title, ch.tvgName, allowAmbiguous = ch.bucket in AFFILIATE_BUCKETS)
+            extractCallSignLegacy380(title, tvgName, allowAmbiguous = bucket in AFFILIATE_BUCKETS)
                 .ifEmpty {
-                    if (ch.bucket in AFFILIATE_BUCKETS) ch.callSign.trim().uppercase() else ""
+                    if (bucket in AFFILIATE_BUCKETS) callSign.trim().uppercase() else ""
                 }
         } else {
             ""
         }
         if (cs.isNotEmpty() && isAffiliateEligible) {
-            val digital = LEGACY_CALL_SIGN_RE.findAll(ch.title.uppercase()).firstOrNull {
+            val digital = LEGACY_CALL_SIGN_RE.findAll(title.uppercase()).firstOrNull {
                 it.groupValues[1] == cs && it.value.substringAfterLast("-D", "").toIntOrNull() != null
             }?.value?.substringAfterLast("-D")
             return formatCallSignKey(cs, digital, region)
         }
-        var cleaned = stripLeadingLinearPrefix(normalizeProviderText(ch.title).uppercase())
+        var cleaned = stripLeadingLinearPrefix(normalizeProviderText(title).uppercase())
         cleaned = TRAILING_VARIANT_TAG_RE.replace(cleaned, " ")
         cleaned = normalizeCanonicalNetworkAliases(cleaned)
         cleaned = TIMESHIFT_PLUS_RE.replace(cleaned, " PLUS$1 ").replace("+", " PLUS ")
         val rawWords = UnicodeTextUtils.splitAlnum(cleaned)
         val effectiveWords = selectEffectiveLinearWords(rawWords, LEGACY_QUALITY_NOISE_WORDS, LEGACY_QUALITY_ONLY_WORDS)
         val linTok = effectiveWords.joinToString(" ")
-        return formatLinearPrimaryKey(linTok, ch.channelId, ch.bucket) + region
+        return formatLinearPrimaryKey(linTok, channelId, bucket) + region
     }
+
+    internal fun legacyCanonicalKey380(ch: ChannelEntity): String = legacyCanonicalKey380(
+        channelId = ch.channelId,
+        title = ch.title,
+        tvgName = ch.tvgName,
+        bucket = ch.bucket,
+        rawGroup = ch.rawGroup,
+        callSign = ch.callSign,
+        canonicalKey = ch.canonicalKey,
+    )
 
     fun canonicalChannelIdentity(
         channelId: String,

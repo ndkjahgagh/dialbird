@@ -2,7 +2,6 @@ package com.dialbird.app.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -16,9 +15,6 @@ import androidx.compose.ui.unit.dp
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.mapping.CountryFilterMode
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.channels
 import com.dialbird.shared.ui.generated.resources.common_syncing_clock
@@ -118,19 +114,13 @@ class ComposeUiSmokeTest {
             setContent {
                 val st by createdStore.uiState.collectAsStateMultiplatform()
                 val focusRequester = remember { FocusRequester() }
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                            WatchNowHomeScreen(
-                                state = st,
-                                viewModel = createdStore,
-                                entryFocus = focusRequester,
-                            )
-                        }
+                DialbirdUiTestHost {
+                    Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                        WatchNowHomeScreen(
+                            state = st,
+                            viewModel = createdStore,
+                            entryFocus = focusRequester,
+                        )
                     }
                 }
             }
@@ -143,17 +133,9 @@ class ComposeUiSmokeTest {
             onNodeWithText("Example News HD").assertDoesNotExist()
 
             createdStore.selectSection(NavSection.TV_GUIDE)
-            setContent {
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
-                            DialbirdRootApp(viewModel = createdStore)
-                        }
-                    }
+            setDialbirdContent {
+                Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                    DialbirdRootApp(viewModel = createdStore)
                 }
             }
 

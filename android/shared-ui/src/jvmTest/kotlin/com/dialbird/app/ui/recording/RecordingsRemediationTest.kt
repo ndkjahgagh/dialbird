@@ -3,7 +3,6 @@ package com.dialbird.app.ui.recording
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,10 +49,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.data.config.CommercialSkipMode
-import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
-import com.dialbird.app.data.config.ParentalControls
-import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.AutoDvrRuleEntity
@@ -66,18 +62,9 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.ingest.DispatcharrRecordingStatus
 import com.dialbird.app.data.ingest.DispatcharrServerRecording
-import com.dialbird.app.player.BroadcastLoudnessMode
-import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.TrackType
 import com.dialbird.app.ui.SavedRecordingTracks
-import com.dialbird.app.player.VideoDecoderMode
-import com.dialbird.app.player.api.PlaybackEngine
-import com.dialbird.app.player.api.PlaybackEngineListener
-import com.dialbird.app.player.api.PlayerSlotHandle
-import com.dialbird.app.player.api.PlayerSlotState
-import com.dialbird.app.player.api.SlotPlaybackConfig
-import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.AdBreakMarker
 import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.CommercialSkipMarkers
@@ -86,44 +73,28 @@ import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingRemoveResult
 import com.dialbird.app.recording.RecordingTarget
 import com.dialbird.app.recording.SmbTestResult
-import com.dialbird.app.sports.EspnFetchSnapshot
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.LocalPlatformSavedVideoSurface
 import com.dialbird.app.ui.LocalSavedRecordingPlayerFactory
 import com.dialbird.app.ui.PlatformSavedRecordingPlayer
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.SavedRecordingPlaybackState
 import com.dialbird.app.ui.SavedRecordingPlayerFactory
+import com.dialbird.app.ui.openTestDialbirdStore
 import com.dialbird.app.ui.resetJvmKeyRepeatState
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.CinemaGlassLightPalette
 import com.dialbird.app.ui.theme.DialbirdPalette
 import com.dialbird.app.ui.theme.LocalDialbirdColors
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.vm.core.DvrPlatform
-import com.dialbird.app.vm.core.EspnFetcher
-import com.dialbird.app.vm.core.StorePlatformHost
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -133,11 +104,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
-import java.nio.file.Files
 import java.util.Locale
 import java.util.TimeZone
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
+import com.dialbird.app.ui.setDialbirdContent
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class, ExperimentalCoroutinesApi::class, ExperimentalComposeUiApi::class)
 class RecordingsRemediationTest {
@@ -145,56 +115,6 @@ class RecordingsRemediationTest {
     @After
     fun resetKeys() {
         resetJvmKeyRepeatState()
-    }
-
-    private class StubPlaybackEngine : PlaybackEngine {
-        private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
-        private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
-        override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
-
-        override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
-            override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
-                _slots.update { cur ->
-                    cur + (
-                        slotId to PlayerSlotState(
-                            slotId = slotId,
-                            channelId = config.channelId,
-                            isLive = config.isLive,
-                            isMultiView = config.isMultiView,
-                            status = SlotPlaybackStatus.READY,
-                            playWhenReady = config.playWhenReady,
-                            isPlaying = config.playWhenReady,
-                        )
-                        )
-                }
-            }
-
-            override fun play() {}
-            override fun pause() {}
-            override fun seekTo(positionMs: Long) {}
-            override fun stop() {}
-            override fun setVolume(volume: Float) {}
-            override fun setPlaybackSpeed(speed: Float) {}
-            override fun setAudioDelayMs(delayMs: Long) {}
-            override fun setLoudnessMode(mode: BroadcastLoudnessMode) {}
-            override fun selectTrack(type: TrackType, trackId: String?) {}
-            override fun setVideoDecoderOverride(mode: VideoDecoderMode?) {}
-            override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
-        }
-
-        override fun releaseSlot(slotId: Int) {
-            _slots.update { it - slotId }
-        }
-
-        override fun supportsSoftwareVideoDecoder(): Boolean = false
-        override fun recommendedMaxMultiViewSlots(): Int = 2
-        override fun addListener(listener: PlaybackEngineListener) {
-            listeners.addIfAbsent(listener)
-        }
-
-        override fun removeListener(listener: PlaybackEngineListener) {
-            listeners.remove(listener)
-        }
     }
 
     private class FakeSavedRecordingPlayer(
@@ -302,84 +222,35 @@ class RecordingsRemediationTest {
         isTv: Boolean = false,
         seedDb: suspend (DialbirdDatabase, InMemorySecretStore) -> Unit = { _, _ -> },
     ): StoreHarness {
-        val originalLocale = Locale.getDefault()
-        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-rec-test-main") }
-        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
-        var mainSet = false
-        var tempDir: File? = null
-        var db: DialbirdDatabase? = null
-        var parentScope: CoroutineScope? = null
-        var store: DialbirdStore? = null
-        fun cleanup() {
-            runCatching { store?.onCleared() }
-            runCatching {
-                runBlocking {
-                    withContext(NonCancellable) {
-                        parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
-                    }
-                }
-            }
-            runCatching { db?.close() }
-            if (mainSet) {
-                runCatching { Dispatchers.resetMain() }
-            }
-            runCatching { mainExecutor.shutdownNow() }
-            runCatching { tempDir?.deleteRecursively() }
-            Locale.setDefault(originalLocale)
-        }
+        val secrets = InMemorySecretStore()
+        val dvrPlatform = FakeDvrPlatform()
+        val session = openTestDialbirdStore(
+            seedDefaultSource = false,
+            isTvDevice = isTv,
+            threadName = "dialbird-rec-test-main",
+            tempDirPrefix = "dialbird-rec-remed-",
+            secretStore = secrets,
+            dvrPlatformFactory = { dvrPlatform },
+            seedDb = { openedDb -> seedDb(openedDb, secrets) },
+            waitForCatalog = false,
+        )
         try {
-            Locale.setDefault(Locale.ENGLISH)
-            Dispatchers.setMain(mainDispatcher)
-            mainSet = true
-            val createdDir = Files.createTempDirectory("dialbird-rec-remed-").toFile().also { tempDir = it }
-            val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
-            val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
-            val secrets = InMemorySecretStore()
-            val dvrPlatform = FakeDvrPlatform()
-            runBlocking { seedDb(openedDb, secrets) }
-            val prefs = InMemoryPreferencesStore().apply {
-                edit(commit = true) { putBoolean("onboarding_completed", true) }
-            }
-            val noOpEspn = EspnFetcher { _, _, _, _, _ ->
-                EspnFetchSnapshot(
-                    scoreboardEventsByLeague = emptyMap(),
-                    teamSchedules = emptyMap(),
-                    allEvents = emptyList(),
-                    scoresStale = false,
-                    lastSuccessEpochSec = 0.0,
-                )
-            }
-            val platformHost = object : StorePlatformHost {
-                override fun isTvDevice(): Boolean = isTv
-            }
-            val createdStore = DialbirdStore(
-                parentScope = activeScope,
-                prefs = prefs,
-                parental = ParentalControls(prefs),
-                secretStore = secrets,
-                dbProvider = { openedDb },
-                playbackEngine = StubPlaybackEngine(),
-                storePlatform = platformHost,
-                dvrPlatform = dvrPlatform,
-                espnFetcher = noOpEspn,
-                mainImmediate = mainDispatcher,
-            ).also { store = it }
             runBlocking {
                 withTimeout(5_000L) {
-                    createdStore.uiState.first { it.isTvDevice == isTv }
+                    session.store.uiState.first { it.isTvDevice == isTv }
                 }
             }
-            return StoreHarness(
-                store = createdStore,
-                db = openedDb,
-                secrets = secrets,
-                dvrPlatform = dvrPlatform,
-                cleanup = ::cleanup,
-            )
         } catch (t: Throwable) {
-            cleanup()
+            session.close()
             throw t
         }
+        return StoreHarness(
+            store = session.store,
+            db = session.db,
+            secrets = secrets,
+            dvrPlatform = dvrPlatform,
+            cleanup = session::close,
+        )
     }
 
     // ==================== P1-5: Dispatcharr Polling Loop Resilience ====================
@@ -534,25 +405,17 @@ class RecordingsRemediationTest {
             }
             var dismissed = false
             val nowSec = System.currentTimeMillis() / 1000L
-            setContent {
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(900.dp, 700.dp)) {
-                            RecordDialog(
-                                channel = ch,
-                                programTitle = "Already Ended Show",
-                                startSec = nowSec - 3600L,
-                                endSec = nowSec - 30L,
-                                zone = TimeZone.getTimeZone("UTC"),
-                                viewModel = harness.store,
-                                onDismiss = { dismissed = true },
-                            )
-                        }
-                    }
+            setDialbirdContent {
+                Box(Modifier.size(900.dp, 700.dp)) {
+                    RecordDialog(
+                        channel = ch,
+                        programTitle = "Already Ended Show",
+                        startSec = nowSec - 3600L,
+                        endSec = nowSec - 30L,
+                        zone = TimeZone.getTimeZone("UTC"),
+                        viewModel = harness.store,
+                        onDismiss = { dismissed = true },
+                    )
                 }
             }
 
@@ -582,20 +445,13 @@ class RecordingsRemediationTest {
             try {
                 var dismissed = false
                 setContent {
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides tv,
-                        LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                    ) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = 2f)) {
-                                RecordDialog(
-                                    channel = channel, programTitle = "Original",
-                                    startSec = null, endSec = null,
-                                    zone = TimeZone.getTimeZone("UTC"), viewModel = harness.store,
-                                    onDismiss = { dismissed = true },
-                                )
-                            }
-                        }
+                    DialbirdUiTestHost(isTv = tv, extraLocals = listOf(LocalDensity provides Density(1f, fontScale = 2f))) {
+                        RecordDialog(
+                            channel = channel, programTitle = "Original",
+                            startSec = null, endSec = null,
+                            zone = TimeZone.getTimeZone("UTC"), viewModel = harness.store,
+                            onDismiss = { dismissed = true },
+                        )
                     }
                 }
                 fun edit(value: String, replacement: String) {
@@ -635,20 +491,13 @@ class RecordingsRemediationTest {
                 val now = System.currentTimeMillis() / 1000L
                 var dismissed = false
                 setContent {
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides false,
-                        LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                    ) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            CompositionLocalProvider(LocalDensity provides Density(1f, fontScale = 2f)) {
-                                RecordDialog(
-                                    channel = channel, programTitle = "Ended",
-                                    startSec = now - 3600L, endSec = now - 60L,
-                                    zone = TimeZone.getTimeZone("UTC"), viewModel = harness.store,
-                                    onDismiss = { dismissed = true },
-                                )
-                            }
-                        }
+                    DialbirdUiTestHost(extraLocals = listOf(LocalDensity provides Density(1f, fontScale = 2f))) {
+                        RecordDialog(
+                            channel = channel, programTitle = "Ended",
+                            startSec = now - 3600L, endSec = now - 60L,
+                            zone = TimeZone.getTimeZone("UTC"), viewModel = harness.store,
+                            onDismiss = { dismissed = true },
+                        )
                     }
                 }
                 val record = onNodeWithText("Record now").performScrollTo().assertIsDisplayed()
@@ -693,23 +542,16 @@ class RecordingsRemediationTest {
             val harness = createStoreHarness { _, _ -> }
             try {
                 val nowSec = System.currentTimeMillis() / 1000L
-                setContent {
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides true,
-                        LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
-                    ) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            RecordDialog(
-                                channel = channel,
-                                programTitle = "Ended Show",
-                                startSec = nowSec - 3600L,
-                                endSec = nowSec - 30L,
-                                zone = TimeZone.getTimeZone("UTC"),
-                                viewModel = harness.store,
-                                onDismiss = {},
-                            )
-                        }
-                    }
+                setDialbirdContent(isTv = true) {
+                    RecordDialog(
+                        channel = channel,
+                        programTitle = "Ended Show",
+                        startSec = nowSec - 3600L,
+                        endSec = nowSec - 30L,
+                        zone = TimeZone.getTimeZone("UTC"),
+                        viewModel = harness.store,
+                        onDismiss = {},
+                    )
                 }
                 waitForIdle()
                 check()
@@ -829,23 +671,16 @@ class RecordingsRemediationTest {
             )
 
             setContent {
-                val bridge = remember { object : PlatformUiBridge {} }
                 val factory = remember { SavedRecordingPlayerFactory { _, _, _, _, _, _ -> fakePlayer } }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                    LocalSavedRecordingPlayerFactory provides factory,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(1280.dp, 720.dp)) {
-                            SavedPlayer(
-                                item = rec,
-                                viewModel = harness.store,
-                                profileId = UserProfileEntity.DEFAULT_ID,
-                                overrideUris = listOf("file:///part0.ts", "file:///part1.ts"),
-                                onClose = {},
-                            )
-                        }
+                DialbirdUiTestHost(extraLocals = listOf(LocalSavedRecordingPlayerFactory provides factory)) {
+                    Box(Modifier.size(1280.dp, 720.dp)) {
+                        SavedPlayer(
+                            item = rec,
+                            viewModel = harness.store,
+                            profileId = UserProfileEntity.DEFAULT_ID,
+                            overrideUris = listOf("file:///part0.ts", "file:///part1.ts"),
+                            onClose = {},
+                        )
                     }
                 }
             }
@@ -916,22 +751,17 @@ class RecordingsRemediationTest {
             )
             val factory = SavedRecordingPlayerFactory { _, _, _, _, _, _ -> saved }
             setContent {
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                    LocalSavedRecordingPlayerFactory provides factory,
+                DialbirdUiTestHost(
+                    platformUi = bridge,
+                    extraLocals = listOf(LocalSavedRecordingPlayerFactory provides factory, LocalLayoutDirection provides LayoutDirection.Rtl),
                 ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                            SavedPlayer(
-                                item = item,
-                                viewModel = harness.store,
-                                profileId = UserProfileEntity.DEFAULT_ID,
-                                overrideUris = listOf("file:///part0.ts", "file:///part1.ts"),
-                                onClose = {},
-                            )
-                        }
-                    }
+                    SavedPlayer(
+                        item = item,
+                        viewModel = harness.store,
+                        profileId = UserProfileEntity.DEFAULT_ID,
+                        overrideUris = listOf("file:///part0.ts", "file:///part1.ts"),
+                        onClose = {},
+                    )
                 }
             }
             waitForIdle()
@@ -974,10 +804,8 @@ class RecordingsRemediationTest {
 
     @Test
     fun emptyRecordingChannelSearchHasAVisibleResult() = runComposeUiTest {
-        setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                RecordingChannelPickerDialog(channels = emptyList(), onSelect = { error("No playback source") }, onDismiss = {})
-            }
+        setDialbirdContent {
+            RecordingChannelPickerDialog(channels = emptyList(), onSelect = { error("No playback source") }, onDismiss = {})
         }
         waitForIdle()
         onNodeWithText("No matching channels").assertIsDisplayed()
@@ -1014,7 +842,6 @@ class RecordingsRemediationTest {
             var surfaceCompositions = 0
 
             setContent {
-                val bridge = remember { object : PlatformUiBridge {} }
                 val factory = remember { SavedRecordingPlayerFactory { _, _, _, _, _, _ -> fakePlayer } }
                 val keyboardModeManager = remember {
                     object : InputModeManager {
@@ -1026,23 +853,18 @@ class RecordingsRemediationTest {
                     surfaceCompositions++
                     Box(mod)
                 }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalInputModeManager provides keyboardModeManager,
-                    LocalDialbirdPlatformUi provides bridge,
-                    LocalSavedRecordingPlayerFactory provides factory,
-                    LocalPlatformSavedVideoSurface provides countingSurface,
+                DialbirdUiTestHost(
+                    isTv = true,
+                    extraLocals = listOf(LocalInputModeManager provides keyboardModeManager, LocalSavedRecordingPlayerFactory provides factory, LocalPlatformSavedVideoSurface provides countingSurface),
                 ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(1280.dp, 720.dp)) {
-                            SavedPlayer(
-                                item = rec,
-                                viewModel = harness.store,
-                                profileId = UserProfileEntity.DEFAULT_ID,
-                                overrideUris = listOf("file:///movie.ts"),
-                                onClose = {},
-                            )
-                        }
+                    Box(Modifier.size(1280.dp, 720.dp)) {
+                        SavedPlayer(
+                            item = rec,
+                            viewModel = harness.store,
+                            profileId = UserProfileEntity.DEFAULT_ID,
+                            overrideUris = listOf("file:///movie.ts"),
+                            onClose = {},
+                        )
                     }
                 }
             }
@@ -1127,23 +949,16 @@ class RecordingsRemediationTest {
             )
 
             setContent {
-                val bridge = remember { object : PlatformUiBridge {} }
                 val factory = remember { SavedRecordingPlayerFactory { _, _, _, _, _, _ -> fakePlayer } }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                    LocalSavedRecordingPlayerFactory provides factory,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(1280.dp, 720.dp)) {
-                            SavedPlayer(
-                                item = rec,
-                                viewModel = harness.store,
-                                profileId = UserProfileEntity.DEFAULT_ID,
-                                restart = true,
-                                onClose = {},
-                            )
-                        }
+                DialbirdUiTestHost(extraLocals = listOf(LocalSavedRecordingPlayerFactory provides factory)) {
+                    Box(Modifier.size(1280.dp, 720.dp)) {
+                        SavedPlayer(
+                            item = rec,
+                            viewModel = harness.store,
+                            profileId = UserProfileEntity.DEFAULT_ID,
+                            restart = true,
+                            onClose = {},
+                        )
                     }
                 }
             }
@@ -1221,22 +1036,15 @@ class RecordingsRemediationTest {
             var currentItem by mutableStateOf(activeRec)
 
             setContent {
-                val bridge = remember { object : PlatformUiBridge {} }
                 val factory = remember { SavedRecordingPlayerFactory { _, _, _, _, _, _ -> fakePlayer } }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                    LocalSavedRecordingPlayerFactory provides factory,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(1280.dp, 720.dp)) {
-                            SavedPlayer(
-                                item = currentItem,
-                                viewModel = harness.store,
-                                profileId = UserProfileEntity.DEFAULT_ID,
-                                onClose = {},
-                            )
-                        }
+                DialbirdUiTestHost(extraLocals = listOf(LocalSavedRecordingPlayerFactory provides factory)) {
+                    Box(Modifier.size(1280.dp, 720.dp)) {
+                        SavedPlayer(
+                            item = currentItem,
+                            viewModel = harness.store,
+                            profileId = UserProfileEntity.DEFAULT_ID,
+                            onClose = {},
+                        )
                     }
                 }
             }
@@ -1323,25 +1131,17 @@ class RecordingsRemediationTest {
             }
             assertFalse(harness.store.canRecordOnDispatcharr(ch))
 
-            setContent {
-                val bridge = remember { object : PlatformUiBridge {} }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
-                    LocalDialbirdPlatformUi provides bridge,
-                ) {
-                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(900.dp, 700.dp)) {
-                            RecordDialog(
-                                channel = ch,
-                                programTitle = "Late News",
-                                startSec = null,
-                                endSec = null,
-                                zone = TimeZone.getTimeZone("UTC"),
-                                viewModel = harness.store,
-                                onDismiss = {},
-                            )
-                        }
-                    }
+            setDialbirdContent {
+                Box(Modifier.size(900.dp, 700.dp)) {
+                    RecordDialog(
+                        channel = ch,
+                        programTitle = "Late News",
+                        startSec = null,
+                        endSec = null,
+                        zone = TimeZone.getTimeZone("UTC"),
+                        viewModel = harness.store,
+                        onDismiss = {},
+                    )
                 }
             }
 
@@ -1403,7 +1203,6 @@ class RecordingsRemediationTest {
                 status = Recording.COMPLETE,
             )
             setContent {
-                val bridge = remember { object : PlatformUiBridge {} }
                 val factory = remember { SavedRecordingPlayerFactory { _, _, _, _, _, _ -> fakePlayer } }
                 val keyboardModeManager = remember {
                     object : InputModeManager {
@@ -1411,22 +1210,19 @@ class RecordingsRemediationTest {
                         override fun requestInputMode(inputMode: InputMode): Boolean = true
                     }
                 }
-                CompositionLocalProvider(
-                    LocalIsTvDevice provides true,
-                    LocalInputModeManager provides keyboardModeManager,
-                    LocalDialbirdPlatformUi provides bridge,
-                    LocalSavedRecordingPlayerFactory provides factory,
+                DialbirdUiTestHost(
+                    isTv = true,
+                    palette = CinemaGlassLightPalette,
+                    extraLocals = listOf(LocalInputModeManager provides keyboardModeManager, LocalSavedRecordingPlayerFactory provides factory),
                 ) {
-                    DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
-                        Box(Modifier.size(1280.dp, 720.dp)) {
-                            SavedPlayer(
-                                item = rec,
-                                viewModel = harness.store,
-                                profileId = UserProfileEntity.DEFAULT_ID,
-                                overrideUris = listOf("file:///stalled.ts"),
-                                onClose = {},
-                            )
-                        }
+                    Box(Modifier.size(1280.dp, 720.dp)) {
+                        SavedPlayer(
+                            item = rec,
+                            viewModel = harness.store,
+                            profileId = UserProfileEntity.DEFAULT_ID,
+                            overrideUris = listOf("file:///stalled.ts"),
+                            onClose = {},
+                        )
                     }
                 }
             }
@@ -1486,7 +1282,6 @@ class RecordingsRemediationTest {
                 var showErrorBranch by mutableStateOf(false)
                 var hostPalette: DialbirdPalette? = null
                 setContent {
-                    val bridge = remember { object : PlatformUiBridge {} }
                     val factory = remember { SavedRecordingPlayerFactory { _, _, _, _, _, _ -> fakePlayer } }
                     val keyboardModeManager = remember {
                         object : InputModeManager {
@@ -1494,23 +1289,20 @@ class RecordingsRemediationTest {
                             override fun requestInputMode(inputMode: InputMode): Boolean = true
                         }
                     }
-                    CompositionLocalProvider(
-                        LocalIsTvDevice provides true,
-                        LocalInputModeManager provides keyboardModeManager,
-                        LocalDialbirdPlatformUi provides bridge,
-                        LocalSavedRecordingPlayerFactory provides factory,
+                    DialbirdUiTestHost(
+                        isTv = true,
+                        palette = CinemaGlassLightPalette,
+                        extraLocals = listOf(LocalInputModeManager provides keyboardModeManager, LocalSavedRecordingPlayerFactory provides factory),
                     ) {
-                        DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
-                            hostPalette = LocalDialbirdColors.current
-                            Box(Modifier.size(1280.dp, 720.dp)) {
-                                SavedPlayer(
-                                    item = rec,
-                                    viewModel = harness.store,
-                                    profileId = UserProfileEntity.DEFAULT_ID,
-                                    overrideUris = if (showErrorBranch) listOf("file:///corrupt.ts") else emptyList(),
-                                    onClose = {},
-                                )
-                            }
+                        hostPalette = LocalDialbirdColors.current
+                        Box(Modifier.size(1280.dp, 720.dp)) {
+                            SavedPlayer(
+                                item = rec,
+                                viewModel = harness.store,
+                                profileId = UserProfileEntity.DEFAULT_ID,
+                                overrideUris = if (showErrorBranch) listOf("file:///corrupt.ts") else emptyList(),
+                                onClose = {},
+                            )
                         }
                     }
                 }
@@ -1574,30 +1366,28 @@ class RecordingsRemediationTest {
             adMarkersJson = CommercialSkipMarkers.encode(listOf(AdBreakMarker(startMs = 10_000L, endMs = 40_000L))),
         )
         var moreOpened = false
-        setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                val focusRestore = rememberTvFocusRestoreScope()
-                Box(Modifier.size(800.dp, 300.dp)) {
-                    LocalRecordingCard(
-                        item = rec,
-                        isChasePlayReady = false,
-                        progress = null,
-                        replaysLocked = false,
-                        mutationRestricted = false,
-                        canMoveToTrash = true,
-                        zone = TimeZone.getTimeZone("UTC"),
-                        use24HourTime = false,
-                        activeLocale = Locale.ENGLISH,
-                        isRtl = false,
-                        restoreRequester = null,
-                        focusRestore = focusRestore,
-                        onPlay = {},
-                        onStop = {},
-                        onMoveToTrash = {},
-                        onDelete = {},
-                        onOpenMore = { moreOpened = true },
-                    )
-                }
+        setDialbirdContent {
+            val focusRestore = rememberTvFocusRestoreScope()
+            Box(Modifier.size(800.dp, 300.dp)) {
+                LocalRecordingCard(
+                    item = rec,
+                    isChasePlayReady = false,
+                    progress = null,
+                    replaysLocked = false,
+                    mutationRestricted = false,
+                    canMoveToTrash = true,
+                    zone = TimeZone.getTimeZone("UTC"),
+                    use24HourTime = false,
+                    activeLocale = Locale.ENGLISH,
+                    isRtl = false,
+                    restoreRequester = null,
+                    focusRestore = focusRestore,
+                    onPlay = {},
+                    onStop = {},
+                    onMoveToTrash = {},
+                    onDelete = {},
+                    onOpenMore = { moreOpened = true },
+                )
             }
         }
 
@@ -1645,22 +1435,17 @@ class RecordingsRemediationTest {
                     override fun requestInputMode(inputMode: InputMode): Boolean = true
                 }
             }
-            CompositionLocalProvider(
-                LocalIsTvDevice provides true,
-                LocalInputModeManager provides keyboardModeManager,
-            ) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    Box(Modifier.size(900.dp, 700.dp)) {
-                        RecordingDetailsAndActionsDialog(
-                            item = rec,
-                            canDeletePermanently = true,
-                            zone = TimeZone.getTimeZone("UTC"),
-                            use24HourTime = false,
-                            activeLocale = Locale.ENGLISH,
-                            onDeletePermanently = { deleteRequested = true },
-                            onDismiss = {},
-                        )
-                    }
+            DialbirdUiTestHost(isTv = true, extraLocals = listOf(LocalInputModeManager provides keyboardModeManager)) {
+                Box(Modifier.size(900.dp, 700.dp)) {
+                    RecordingDetailsAndActionsDialog(
+                        item = rec,
+                        canDeletePermanently = true,
+                        zone = TimeZone.getTimeZone("UTC"),
+                        use24HourTime = false,
+                        activeLocale = Locale.ENGLISH,
+                        onDeletePermanently = { deleteRequested = true },
+                        onDismiss = {},
+                    )
                 }
             }
         }
@@ -1695,19 +1480,15 @@ class RecordingsRemediationTest {
             Locale.setDefault(Locale.ENGLISH)
             runComposeUiTest {
                 var channels by mutableStateOf(ruleChannels)
-                setContent {
-                    CompositionLocalProvider(LocalIsTvDevice provides false) {
-                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                            AddAutoDvrRuleDialog(
-                                channels = channels,
-                                defaultPrePad = 2,
-                                defaultPostPad = 30,
-                                initialRule = initialRule,
-                                onSave = { _, _, _, channelId, _, _ -> saved = channelId },
-                                onDismiss = {},
-                            )
-                        }
-                    }
+                setDialbirdContent {
+                    AddAutoDvrRuleDialog(
+                        channels = channels,
+                        defaultPrePad = 2,
+                        defaultPostPad = 30,
+                        initialRule = initialRule,
+                        onSave = { _, _, _, channelId, _, _ -> saved = channelId },
+                        onDismiss = {},
+                    )
                 }
                 waitForIdle()
                 if (initialRule == null) {

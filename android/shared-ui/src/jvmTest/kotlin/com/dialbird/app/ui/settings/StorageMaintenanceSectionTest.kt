@@ -4,7 +4,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ComposeUiTest
@@ -23,13 +22,7 @@ import androidx.compose.ui.unit.dp
 import com.dialbird.app.data.db.StorageMaintenancePolicy.QuickCleanResult
 import com.dialbird.app.data.db.StorageMaintenancePolicy.StorageBreakdown
 import com.dialbird.app.data.db.StorageMaintenancePolicy.VacuumEligibility
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
-import com.dialbird.app.ui.PlatformUiBridge
-import com.dialbird.app.ui.ProvidePlatformBackHost
 import com.dialbird.app.ui.settings.cards.StorageMaintenanceSection
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.compose.resources.StringResource
@@ -39,6 +32,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Test
 import java.util.Locale
+import com.dialbird.app.ui.setDialbirdContent
 
 @OptIn(ExperimentalTestApi::class)
 class StorageMaintenanceSectionTest {
@@ -71,25 +65,16 @@ class StorageMaintenanceSectionTest {
         onCompact: suspend () -> VacuumEligibility? = { null },
         availableRamBytes: () -> Long = { 1024L * mib },
     ) {
-        setContent {
-            CompositionLocalProvider(
-                LocalIsTvDevice provides true,
-                LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
-            ) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    ProvidePlatformBackHost {
-                        Column(Modifier.size(960.dp, 900.dp).verticalScroll(rememberScrollState())) {
-                            StorageMaintenanceSection(
-                                allowed = allowed,
-                                syncing = false,
-                                onMeasure = onMeasure,
-                                onQuickClean = onQuickClean,
-                                onCompact = onCompact,
-                                availableRamBytes = availableRamBytes,
-                            )
-                        }
-                    }
-                }
+        setDialbirdContent(isTv = true) {
+            Column(Modifier.size(960.dp, 900.dp).verticalScroll(rememberScrollState())) {
+                StorageMaintenanceSection(
+                    allowed = allowed,
+                    syncing = false,
+                    onMeasure = onMeasure,
+                    onQuickClean = onQuickClean,
+                    onCompact = onCompact,
+                    availableRamBytes = availableRamBytes,
+                )
             }
         }
         waitForIdle()

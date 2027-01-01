@@ -31,7 +31,6 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -389,9 +388,7 @@ internal fun GameHubTab(
                             )
                         }
                         val longActionLabel = resolvedActions.longActionKind?.label()
-                        val canShowBoxScore = !state.effectiveParentRules.restricted && (g.isLive || g.isCompleted) &&
-                            g.league.isNotBlank() &&
-                            (g.espnEventId.isNotBlank() || g.gameId.isNotBlank())
+                        val canShowBoxScore = g.canOpenBoxScore(state)
                         GameScorecard(
                             modifier = Modifier
                                 .focusRequester(cardFocus)
@@ -402,10 +399,7 @@ internal fun GameHubTab(
                             activeTimeZone = activeTimeZone,
                             use24Hour = state.use24HourTime,
                             primaryActionKindOverride = resolvedActions.primaryActionKind,
-                            onAddGame = if (g.canAddLiveGame(state)) ({
-                                if (g.feeds.size == 1) viewModel.addGameToMultiView(g, 0)
-                                else broadcastPickerGame = g
-                            }) else null,
+                            onAddGame = g.liveMultiViewAction(state, viewModel) { broadcastPickerGame = it },
                             boxScoreAction = if (canShowBoxScore) {
                                 {
                                     val label = stringResource(Res.string.sports_box_score_button)
@@ -468,42 +462,25 @@ internal fun GameHubTab(
                     }
                 }
             }
-            if (!state.isTvDevice) {
-                PullToRefreshBox(
-                    isRefreshing = state.sportsRefreshing,
-                    onRefresh = { viewModel.refreshSportsData(force = true) },
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                ) { gridBody() }
-            } else {
-                Box(Modifier.weight(1f).fillMaxWidth()) { gridBody() }
-            }
+            SportsPullToRefreshContainer(
+                isTvDevice = state.isTvDevice,
+                isRefreshing = state.sportsRefreshing,
+                onRefresh = { viewModel.refreshSportsData(force = true) },
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                content = gridBody,
+            )
         }
     }
 
-    broadcastPickerGame?.let { g ->
-        val recIdx = selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds)
-        BroadcastPickerDialog(
-            title = g.title.ifBlank { g.shortTitle },
-            feeds = g.feeds,
-            recommendedIndex = recIdx,
-            activeIndex = recIdx,
-            isInPlayer = false,
-            unhealthyIds = state.unhealthyChannelIds,
-            onSelectFeed = { idx ->
-                broadcastPickerGame = null
-                viewModel.openGameInSinglePlayer(g, idx)
-            },
-            onOfflineSelected = { viewModel.showToast(feedOfflineToast) },
-            onAddToMultiView = if (g.canAddLiveGame(state)) ({ idx ->
-                if (viewModel.playback.addLiveChannelToMultiView(g.feeds[idx].channelId)) broadcastPickerGame = null
-            }) else null,
-            onOpenBoxScore = if (!state.effectiveParentRules.restricted && (g.isLive || g.isCompleted) && g.league.isNotBlank() && (g.espnEventId.isNotBlank() || g.gameId.isNotBlank())) ({
-                broadcastPickerGame = null
-                onOpenBoxScore(g)
-            }) else null,
-            onDismiss = { broadcastPickerGame = null },
-        )
-    }
+    SportsBroadcastPickerHost(
+        game = broadcastPickerGame,
+        state = state,
+        viewModel = viewModel,
+        feedOfflineToast = feedOfflineToast,
+        onOpenGame = { g, idx -> viewModel.openGameInSinglePlayer(g, idx) },
+        onOpenBoxScore = onOpenBoxScore,
+        onDismiss = { broadcastPickerGame = null },
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)

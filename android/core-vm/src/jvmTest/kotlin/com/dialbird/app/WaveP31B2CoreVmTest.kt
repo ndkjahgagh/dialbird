@@ -10,7 +10,7 @@ import com.dialbird.app.data.ingest.HttpBufferedResponse
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.vm.ToastController
 import com.dialbird.app.vm.VodDownloadController
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vod.VodDownloadManager
 import kotlinx.coroutines.CoroutineScope
@@ -19,7 +19,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -66,12 +65,7 @@ class WaveP31B2CoreVmTest {
                 },
             )
             val uiFlow = MutableStateFlow(MainUiState())
-            val uiAccess = object : UiStateAccess {
-                override val value: MainUiState get() = uiFlow.value
-                override fun update(transform: (MainUiState) -> MainUiState) {
-                    uiFlow.update(transform)
-                }
-            }
+            val uiAccess = TestUiStateAccess(uiFlow)
             val ctrl = VodDownloadController(
                 parent = scope,
                 ui = uiAccess,

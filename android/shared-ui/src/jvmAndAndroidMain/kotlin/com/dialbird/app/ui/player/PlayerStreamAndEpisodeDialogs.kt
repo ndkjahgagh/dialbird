@@ -525,23 +525,6 @@ internal fun PlayerChaptersModal(
             uniqueChapters.indexOfLast { it.startMs <= posMs }
         }
     }
-    JellyfinChaptersDialogContent(
-        uniqueChapters = uniqueChapters,
-        activeChapterIdx = activeChapterIdx,
-        isRtl = isRtl,
-        onSelectChapter = onSelectChapter,
-        onDismiss = onDismiss,
-    )
-}
-
-@Composable
-private fun JellyfinChaptersDialogContent(
-    uniqueChapters: List<JellyfinChapterInfo>,
-    activeChapterIdx: Int,
-    isRtl: Boolean,
-    onSelectChapter: (JellyfinChapterInfo) -> Unit,
-    onDismiss: () -> Unit,
-) {
     val firstFocus = remember { FocusRequester() }
     val initialIndex = remember(uniqueChapters) { activeChapterIdx.coerceAtLeast(0) }
     AdaptiveDialogScaffold(

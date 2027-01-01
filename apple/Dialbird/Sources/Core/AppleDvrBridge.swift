@@ -235,9 +235,9 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         return v
     }
 
-    private static func makeRecordingFromCompanion(
+    static func makeRecordingFromCompanion(
         _ item: CompanionRecordingItem,
-        originDevice: String,
+        originDevice: String? = nil,
         localItem: Recording? = nil
     ) -> Recording {
         Recording(
@@ -400,7 +400,7 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
     }
 
     func resolvePlaybackUris(item: Recording) -> [String] {
-        resolvePlaybackUris(item: item, knownPartCount: nil)
+        resolvePlaybackParts(item: item).urls
     }
 
     /// D04: Distinguish transient NAS/Companion outages (HTTP 502/503/timeout -> preserve part 0 index)
@@ -420,26 +420,7 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
     }
 
     func resolvePlaybackUris(item: Recording, knownPartCount: Int?) -> [String] {
-        resolvePlaybackUris(item: item, knownPartCount: knownPartCount, companionItem: nil)
-    }
-
-    func resolvePlaybackUris(
-        item: Recording,
-        knownPartCount: Int? = nil,
-        companionItem: CompanionRecordingItem?
-    ) -> [String] {
-        resolvePlaybackParts(item: item, knownPartCount: knownPartCount, companionItem: companionItem).urls
-    }
-
-    static func alignedCompanionPlaybackParts(
-        for item: CompanionRecordingItem,
-        urlBuilder: (_ partIndex: Int, _ segmentId: String?, _ manifestRevision: String?) -> String?
-    ) -> (urls: [String], companionParts: [ResolvedCompanionPlaybackPart])? {
-        guard let segments = item.segments, !segments.isEmpty else { return nil }
-        let parts = LanDvrCompanionClient.buildPlaybackParts(for: item, urlBuilder: urlBuilder)
-        let urls = parts.map { $0.streamUrl ?? "" }
-        guard urls.contains(where: { !$0.isEmpty }) else { return nil }
-        return (urls, parts)
+        resolvePlaybackParts(item: item, knownPartCount: knownPartCount).urls
     }
 
     /// D04 / C-H11: Resolves playback URLs and matching Companion segment metadata in a single pass
@@ -450,7 +431,6 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         knownPartCount: Int? = nil,
         companionItem: CompanionRecordingItem? = nil
     ) -> (urls: [String], companionParts: [ResolvedCompanionPlaybackPart]) {
-        var uris: [String] = []
         let smbUrl: String? = {
             guard let smbRel = item.smbRelativePath, !smbRel.isEmpty,
                   let cfg = smbSecretProvider(), cfg.isConfigured,
@@ -498,10 +478,7 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
                 }
             }
         }
-        if let smbUrl {
-            uris.append(smbUrl)
-        }
-        return (uris, [])
+        return (smbUrl.map { [$0] } ?? [], [])
     }
 
     private func probeCompanionPart0Status(

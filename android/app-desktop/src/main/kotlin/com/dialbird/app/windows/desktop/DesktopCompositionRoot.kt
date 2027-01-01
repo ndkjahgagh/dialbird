@@ -27,7 +27,7 @@ import com.dialbird.app.i18n.DesktopAppLocale
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.Recording
-import com.dialbird.app.data.db.deviceConnectionBudget
+import com.dialbird.app.recording.forSource
 import com.dialbird.app.ui.JvmPlatformArtworkHost
 import com.dialbird.app.ui.SavedRecordingPlayerFactory
 import com.dialbird.app.ui.settings.FeedbackEvents
@@ -331,7 +331,6 @@ internal class DesktopAppServices(
     val startMinimized: Boolean,
 ) {
     val companionPairingSecret: String? get() = companionPairingState.companionPairingSecret
-    val dvrAgentAvailable: Boolean get() = companionPairingState.dvrAgentAvailable
     fun isPairingSecretCopyReady(): Boolean = companionPairingState.isCopyReady
 
     /** Rotates the LAN DVR pairing secret and disconnects every paired device. False when the vault could not be updated. */
@@ -424,15 +423,15 @@ internal class DesktopAppServices(
             accountBySource: Map<String, String>,
         ): (Recording) -> ProviderQuota? {
             val bySource = sources.associateBy { it.id }
-            val limits = HashMap<String, Int>()
+            val quotaByAccount = HashMap<String, ProviderQuota>()
             for (source in sources) {
                 if (!source.enabled) continue
                 val account = accountBySource[source.id] ?: source.id
-                limits[account] = minOf(limits[account] ?: Int.MAX_VALUE, source.deviceConnectionBudget)
+                quotaByAccount.computeIfAbsent(account) {
+                    ProviderQuota.forSource(source.id, sources, accountBySource)
+                }
             }
             return fun(rec: Recording): ProviderQuota? {
-                if (rec.sourceId == Recording.NAS_SHARED_SOURCE_ID) return null
-                if (rec.originDevice?.contains("dispatcharr", ignoreCase = true) == true) return null
                 val source = bySource[rec.sourceId]
                 if (source != null && SourceType.fromString(source.sourceType) == SourceType.DISPATCHARR &&
                     rec.smbRelativePath.isNullOrBlank() && rec.safDocumentUri.isNullOrBlank() &&
@@ -441,7 +440,7 @@ internal class DesktopAppServices(
                     return null
                 }
                 val account = accountBySource[rec.sourceId] ?: rec.sourceId
-                return ProviderQuota(account, limits[account] ?: 1)
+                return quotaByAccount[account] ?: ProviderQuota(account, 1)
             }
         }
 
@@ -581,23 +580,27 @@ internal class DesktopAppServices(
                 }
             }
 
+            fun syncLogonRecoveryTask() {
+                if (paths.isPackaged) {
+                    if (taskScheduler is WindowsTaskScheduler) {
+                        taskScheduler.cleanupLegacyLogonRecoveryTasks()
+                    }
+                } else {
+                    val regRes = runCatching { taskScheduler.registerLogonRecoveryTask() }
+                        .getOrElse { Result.failure(it) }
+                    regRes.onFailure { err ->
+                        System.err.println(
+                            "DialbirdDesktop: failed to register logon recovery task (${err.javaClass.simpleName}): ${err.message}",
+                        )
+                    }
+                }
+            }
+
             // WP-01 / M174 / M182: Register logon recovery / auto-start DVR daemon only after explicit DVR opt-in.
             // Packaged MSIX installs rely on AppxManifest windows.startupTask (removed automatically on uninstall).
             if (dvrOptedInAtLaunch) {
                 Thread {
-                    if (paths.isPackaged) {
-                        if (taskScheduler is WindowsTaskScheduler) {
-                            taskScheduler.cleanupLegacyLogonRecoveryTasks()
-                        }
-                    } else {
-                        val regRes = runCatching { taskScheduler.registerLogonRecoveryTask() }
-                            .getOrElse { Result.failure(it) }
-                        regRes.onFailure { err ->
-                            System.err.println(
-                                "DialbirdDesktop: failed to register logon recovery task (${err.javaClass.simpleName}): ${err.message}",
-                            )
-                        }
-                    }
+                    syncLogonRecoveryTask()
                     startDvrDaemonIfNeeded(dvrEnabled = true)
                 }.apply {
                     isDaemon = true
@@ -685,19 +688,7 @@ internal class DesktopAppServices(
                     } else if (!wasDvrEnabled) {
                         appScope.launch(Dispatchers.IO) {
                             companionPairingState.ensureLoaded()
-                            if (paths.isPackaged) {
-                                if (taskScheduler is WindowsTaskScheduler) {
-                                    taskScheduler.cleanupLegacyLogonRecoveryTasks()
-                                }
-                            } else {
-                                val regRes = runCatching { taskScheduler.registerLogonRecoveryTask() }
-                                    .getOrElse { Result.failure(it) }
-                                regRes.onFailure { err ->
-                                    System.err.println(
-                                        "DialbirdDesktop: failed to register logon recovery task (${err.javaClass.simpleName}): ${err.message}",
-                                    )
-                                }
-                            }
+                            syncLogonRecoveryTask()
                             runSuspendCatching { storePlatformRef?.reconcileAlarmsAndRecordings() }
                             startDvrDaemonIfNeeded(dvrEnabled = true)
                         }

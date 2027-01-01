@@ -1823,6 +1823,8 @@ internal class EpgGuideCoordinator(
         if (trimmed.isEmpty()) return@withContext emptyList()
         val state = store.uiStateHolder.value
         val safePrefs = store.parentalSession.sanitizeChannelPrefsForParental(state.channelPrefs, state.effectiveParentRules)
+        fun displayTitle(ch: ChannelEntity, pref: ChannelPrefEntity? = safePrefs[ch.channelId]): String =
+            pref?.customTitle?.takeIf { it.isNotBlank() } ?: ch.title
         val normalized = SmartChannelMapper.normalizeProviderText(trimmed).uppercase()
         val tokens = trimmed.split(searchTokenSplitRe).filter { it.isNotBlank() }
         val normalizedTokens = tokens.map { SmartChannelMapper.normalizeProviderText(it).uppercase() }
@@ -1832,7 +1834,7 @@ internal class EpgGuideCoordinator(
             if (!matchesDirectoryQuery(channel, pref, trimmed, normalized, tokens, normalizedTokens)) {
                 return null
             }
-            val title = pref?.customTitle?.takeIf { it.isNotBlank() } ?: channel.title
+            val title = displayTitle(channel, pref)
             return when {
                 channel.channelNumber?.toString() == trimmed -> 0
                 title.equals(trimmed, ignoreCase = true) || channel.callSign.equals(trimmed, ignoreCase = true) -> 1
@@ -1846,8 +1848,7 @@ internal class EpgGuideCoordinator(
         if (limit != null) {
             val matches = state.visibleChannels.asSequence().mapIndexedNotNull { i, channel ->
                 val rank = rankOf(i, channel) ?: return@mapIndexedNotNull null
-                val title = safePrefs[channel.channelId]?.customTitle?.takeIf { it.isNotBlank() } ?: channel.title
-                Triple(rank, title.lowercase(), channel)
+                Triple(rank, displayTitle(channel).lowercase(), channel)
             }
             return@withContext matches.smallest(limit, compareBy({ it.first }, { it.second }, { it.third.channelId })).map { it.third }
         }
@@ -1857,13 +1858,12 @@ internal class EpgGuideCoordinator(
             rankOf(i, channel)?.let { rank -> ranks[rank].add(channel) }
         }
         val index = GuideResultPages.Builder { _, item -> item as ChannelEntity }
-        fun title(ch: ChannelEntity) = safePrefs[ch.channelId]?.customTitle?.takeIf { it.isNotBlank() } ?: ch.title
         var comparisons = 0
         for (rank in ranks) {
             ensureActive()
             rank.sortWith { a, b ->
                 if (++comparisons % 1024 == 0) ensureActive()
-                val comparison = title(a).compareTo(title(b), ignoreCase = true)
+                val comparison = displayTitle(a).compareTo(displayTitle(b), ignoreCase = true)
                 if (comparison != 0) comparison else a.channelId.compareTo(b.channelId)
             }
             rank.forEachIndexed { i, channel ->
@@ -1877,8 +1877,7 @@ internal class EpgGuideCoordinator(
         if (exact < 3 && trimmed.length in 4..40) {
             for ((i, ch) in state.visibleChannels.withIndex()) {
                 if (i % 128 == 0) ensureActive()
-                val title = safePrefs[ch.channelId]?.customTitle?.takeIf { it.isNotBlank() } ?: ch.title
-                if (nearGuideTitle(trimmed, title) || nearGuideTitle(trimmed, ch.callSign)) {
+                if (nearGuideTitle(trimmed, displayTitle(ch)) || nearGuideTitle(trimmed, ch.callSign)) {
                     index.add("gs_ch_${ch.channelId}", ch)
                     if (index.size >= exact + 8) break
                 }

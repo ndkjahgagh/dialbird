@@ -10,23 +10,17 @@ import com.dialbird.app.vm.ux.WorkCopyGroupingService
 import com.dialbird.app.vod.VodDetailInfo
 import java.security.MessageDigest
 
-// Compare immutable snapshots by identity. No catalog walks on the UI thread.
-private class FeedSnapshot(private val value: Any?) {
-    override fun equals(other: Any?) = other is FeedSnapshot && other.value === value
-    override fun hashCode() = System.identityHashCode(value)
-}
-
 internal fun episodeScope(state: MainUiState): List<Any?> = with(state) {
     listOf(
         activeProfile, effectiveParentRules, enabledModules, isProfileSelectionRequired, showOnDemandTab,
         plex.sessionRevision, plex.accountScope, plex.serverMachineId, plex.activeHomeUserUuid,
         plex.homeSessionLocked, plex.isConfigured, jellyfin.sessionRevision, jellyfin.serverId,
         jellyfin.serverUrl, jellyfin.userId, jellyfin.enabled, jellyfin.isConfigured,
-        iptvVodEnabled, FeedSnapshot(sources), catalogRevision, singlePlayer.isSinglePlayerOpen,
-        plex.isLoadingHome, FeedSnapshot(plex.hubs), FeedSnapshot(plex.detailChildren),
-        jellyfin.isLoadingHome, FeedSnapshot(jellyfin.latestItems), FeedSnapshot(jellyfin.resumeItems),
-        FeedSnapshot(jellyfin.nextUpItems), FeedSnapshot(jellyfin.detailEpisodes),
-        FeedSnapshot(iptvVod.selectedDetail), FeedSnapshot(progressByKey),
+        iptvVodEnabled, SnapshotKey(sources), catalogRevision, singlePlayer.isSinglePlayerOpen,
+        plex.isLoadingHome, SnapshotKey(plex.hubs), SnapshotKey(plex.detailChildren),
+        jellyfin.isLoadingHome, SnapshotKey(jellyfin.latestItems), SnapshotKey(jellyfin.resumeItems),
+        SnapshotKey(jellyfin.nextUpItems), SnapshotKey(jellyfin.detailEpisodes),
+        SnapshotKey(iptvVod.selectedDetail), SnapshotKey(progressByKey),
     )
 }
 

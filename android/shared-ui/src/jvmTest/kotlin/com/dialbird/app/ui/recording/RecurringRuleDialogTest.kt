@@ -1,6 +1,5 @@
 package com.dialbird.app.ui.recording
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,19 +30,17 @@ import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.recording.AutoDvrRuleTypes
-import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.ReminderAlarmNotice
 import com.dialbird.app.ui.resetJvmKeyRepeatState
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Test
 import java.util.Locale
+import com.dialbird.app.ui.setDialbirdContent
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class, ExperimentalComposeUiApi::class)
 class RecurringRuleDialogTest {
@@ -95,23 +92,21 @@ class RecurringRuleDialogTest {
                     override fun requestInputMode(inputMode: InputMode): Boolean = true
                 }
             }
-            CompositionLocalProvider(LocalIsTvDevice provides tv, LocalInputModeManager provides inputMode) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    AddAutoDvrRuleDialog(
-                        channels = channels,
-                        defaultPrePad = 2,
-                        defaultPostPad = 30,
-                        initialRule = initialRule,
-                        existingRules = existingRules,
-                        use24HourTime = true,
-                        locale = Locale.ENGLISH,
-                        onSaveRecurring = { label, channelId, rules, start, duration, pre, post ->
-                            saved = Saved(label, channelId, rules, start, duration, pre, post)
-                        },
-                        onSave = { _, _, _, _, _, _ -> error("a repeating rule has its own save") },
-                        onDismiss = {},
-                    )
-                }
+            DialbirdUiTestHost(isTv = tv, extraLocals = listOf(LocalInputModeManager provides inputMode)) {
+                AddAutoDvrRuleDialog(
+                    channels = channels,
+                    defaultPrePad = 2,
+                    defaultPostPad = 30,
+                    initialRule = initialRule,
+                    existingRules = existingRules,
+                    use24HourTime = true,
+                    locale = Locale.ENGLISH,
+                    onSaveRecurring = { label, channelId, rules, start, duration, pre, post ->
+                        saved = Saved(label, channelId, rules, start, duration, pre, post)
+                    },
+                    onSave = { _, _, _, _, _, _ -> error("a repeating rule has its own save") },
+                    onDismiss = {},
+                )
             }
         }
         waitForIdle()
@@ -233,20 +228,18 @@ class RecurringRuleDialogTest {
 
     @Test
     fun theRuleListNamesTheTypeAndShowsTheSchedule() = runComposeUiTest {
-        setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                AutoDvrRulesCard(
-                    rules = listOf(recurring("r", "Late", "WEEKDAYS", 23 * 60, 120)),
-                    channelsById = channels.associateBy { it.channelId },
-                    hasFavoriteTeams = false,
-                    use24HourTime = true,
-                    locale = Locale.ENGLISH,
-                    onAutoRecordMyTeams = {},
-                    onAddRule = {},
-                    onToggleRule = { _, _ -> },
-                    onDeleteRule = {},
-                )
-            }
+        setDialbirdContent {
+            AutoDvrRulesCard(
+                rules = listOf(recurring("r", "Late", "WEEKDAYS", 23 * 60, 120)),
+                channelsById = channels.associateBy { it.channelId },
+                hasFavoriteTeams = false,
+                use24HourTime = true,
+                locale = Locale.ENGLISH,
+                onAutoRecordMyTeams = {},
+                onAddRule = {},
+                onToggleRule = { _, _ -> },
+                onDeleteRule = {},
+            )
         }
         waitForIdle()
         onNodeWithText("Repeating time").assertExists()
@@ -268,8 +261,8 @@ class RecurringRuleDialogTest {
                     override fun hasExactAlarmPermission(): Boolean = exact
                 }
             }
-            CompositionLocalProvider(LocalDialbirdPlatformUi provides bridge) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) { ReminderAlarmNotice(sdkInt = sdk) }
+            DialbirdUiTestHost(platformUi = bridge) {
+                ReminderAlarmNotice(sdkInt = sdk) 
             }
         }
         waitForIdle()

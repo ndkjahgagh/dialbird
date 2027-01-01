@@ -184,8 +184,4 @@ struct AppleSeekPositionTracker: Equatable, Sendable {
         guard generation == gen, let pending = pendingSeek, pending.generation == gen else { return nil }
         return pending.targetMs
     }
-
-    func effectivePositionMs(for gen: UInt64) -> Int64? {
-        pendingSeekPositionMs(for: gen) ?? confirmedPositionMs(for: gen)
-    }
 }

@@ -1,7 +1,9 @@
 package com.dialbird.app.ui.theme
 
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.mapping.BackupSuggestionEngine
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.sports.ChannelDirectoryPolicy
 
@@ -41,7 +43,7 @@ internal fun backupChannelLabel(channel: ChannelEntity, providers: Map<String, S
 
 internal fun resolveBackupRows(
     orderedIds: List<String>,
-    prefs: Map<String, com.dialbird.app.data.db.ChannelPrefEntity>,
+    prefs: Map<String, ChannelPrefEntity>,
     lookup: (String) -> ChannelEntity?,
 ): Map<String, ChannelEntity> = buildMap {
     for (id in orderedIds) {
@@ -69,7 +71,7 @@ internal fun rankedBackupChannels(
     val best = ArrayList<ChannelEntity>(BACKUP_RESULT_LIMIT)
     if (words.isEmpty()) {
         val allowed = channels.filter { it.channelId != primary.channelId && include(it) }
-        val suggested = com.dialbird.app.data.mapping.BackupSuggestionEngine.suggestBackups(
+        val suggested = BackupSuggestionEngine.suggestBackups(
             target = primary,
             candidates = allowed,
             sourceTypeById = sourceTypeById,

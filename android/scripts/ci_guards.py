@@ -4,13 +4,22 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from urllib.parse import parse_qs, urlparse
 
-from release_media import find_forbidden_markers, verify_archive
+from release_common import read_gradle_properties
+from release_media import (
+    ANDROID_EXTRA_LICENSE_FILES as _RELEASE_ANDROID_EXTRA_LICENSES,
+    LICENSE_FILES as _RELEASE_LICENSE_FILES,
+    RELEASE_LOCALES as EXPECTED_LOCALE_DIRS,
+    find_forbidden_markers,
+    verify_archive,
+)
+import verify_release_scorecard
 
 
 CRED_PATTERNS = [
@@ -63,28 +72,15 @@ TEST_ALLOWED_TOKENS = {
     "url-secret-888",
 }
 
-REQUIRED_LICENSE_FILES = (
-    "Apache-2.0.txt",
-    "LGPL-2.1.txt",
-    "LGPL-3.0.txt",
-    "LGPL-3.0-GPL-reference.txt",
-    "OFL-IBM-Plex-Sans.txt",
-    "THIRD-PARTY-NOTICES.txt",
-)
-ANDROID_EXTRA_LICENSE_FILES = (
-    "ANDROID-NATIVE-INVENTORY.json",
-    "ANDROID-NATIVE-SOURCE-OFFER.txt",
-)
+REQUIRED_LICENSE_FILES = tuple(sorted(_RELEASE_LICENSE_FILES))
+ANDROID_EXTRA_LICENSE_FILES = tuple(sorted(_RELEASE_ANDROID_EXTRA_LICENSES))
 
-EXPECTED_LOCALE_DIRS = {
-    "values",
-    "values-es",
-    "values-fr",
-    "values-pt-rBR",
-    "values-zh-rCN",
-    "values-hi",
-    "values-ar",
-}
+CRASH_LOG_SECRET_RE = re.compile(
+    r"(?:(?:X-Plex-Token|X-Emby-Token|X-MediaBrowser-Token|api_key|Authorization|Cookie|Set-Cookie|password|pass|token)\s*[=:]\s*[^\s,\"']{4,}"
+    r"|\bBearer\s+[A-Za-z0-9._~+/=-]{6,}"
+    r"|https?://[^/\s:@]+:[^/\s@]+@)",
+    re.I,
+)
 
 PRINTF_SPECIFIER_RE = re.compile(
     r'%(?:(?P<pos>\d+)\$)?(?P<flags>[-+# 0,(]*)(?P<width>\d*)(?P<prec>\.\d+)?'
@@ -245,12 +241,7 @@ def format_signature(text: str) -> tuple[str, ...]:
 def check_version_single_source(root: pathlib.Path) -> str | None:
     """Every release-version consumer must follow android/gradle.properties (D-33 version drift guard)."""
     props_path = root / "android/gradle.properties"
-    props = {}
-    for line in props_path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            key, value = line.split("=", 1)
-            props[key.strip()] = value.strip()
+    props = read_gradle_properties(props_path)
     name = props.get("dialbirdVersionName", "")
     code = props.get("dialbirdVersionCode", "")
     if not re.fullmatch(r"\d+\.\d+\.\d+", name) or not re.fullmatch(r"[1-9]\d*", code):
@@ -511,12 +502,11 @@ def cmd_static(root: pathlib.Path | None = None) -> int:
     if not schema_file.is_file():
         print(f"Missing required G04 scorecard schema: {schema_file}")
         return 1
-    rc = subprocess.run(
-        [sys.executable, "-B", str(scorecard_script), "--self-test", "--schema", str(schema_file)],
-        check=False,
-    ).returncode
-    if rc != 0:
-        print("Release verification scorecard schema self-test failed.")
+    schema_errs = verify_release_scorecard.validate_schema_file(schema_file)
+    if schema_errs:
+        for err in schema_errs:
+            print(err)
+        print("Release verification scorecard schema validation failed.")
         return 1
 
     print("Static LGPL compliance & 7-locale parity guard passed.")
@@ -581,7 +571,7 @@ def find_unawaited_test_db_closes(android_root: pathlib.Path) -> list[str]:
 
 
 def cmd_post_build(
-    apk_dir_str: str, required_abis: tuple[str, ...], forbid_x86_64: bool,
+    apk_dir_str: str, required_abis: tuple[str, ...],
     verify_media: bool = False, *, root: pathlib.Path | None = None,
 ) -> int:
     root = root or pathlib.Path(".")
@@ -607,10 +597,11 @@ def cmd_post_build(
         for name in sorted(zf.namelist()):
             if name.startswith("jni/") and name.endswith(".so"):
                 aar_so_count += 1
-                hits = [] if verify_media else find_forbidden_markers(zf.read(name), filename=pathlib.Path(name).name)
-                if hits:
-                    print(f"::error::Forbidden GPL/nonfree marker(s) {hits} in {aar}:{name}")
-                    return 1
+                if not verify_media:
+                    hits = find_forbidden_markers(zf.read(name), filename=pathlib.Path(name).name)
+                    if hits:
+                        print(f"::error::Forbidden GPL/nonfree marker(s) {hits} in {aar}:{name}")
+                        return 1
     if aar_so_count == 0:
         print(f"::error::Zero .so libraries found inside {aar}")
         return 1
@@ -630,7 +621,7 @@ def cmd_post_build(
             packaged_abis: dict[str, set[str]] = {}
             for info in sorted(zf.infolist(), key=lambda e: e.filename):
                 name = info.filename
-                if name.startswith("assets/licenses/") and not info.is_dir():
+                if not verify_media and name.startswith("assets/licenses/") and not info.is_dir():
                     lic_name = pathlib.Path(name).name
                     if lic_name.casefold() == "gpl-3.0.txt":
                         print(f"::error::Forbidden GPL-3.0.txt packaged in {apk}:{name}")
@@ -642,22 +633,21 @@ def cmd_post_build(
                 if name.startswith("lib/x86/") and name.endswith(".so"):
                     print(f"::error::Unexpected x86 .so packaged in {apk}:{name}")
                     return 1
-                if forbid_x86_64 and name.startswith("lib/x86_64/") and name.endswith(".so"):
-                    print(f"::error::Unexpected x86_64 .so packaged in {apk}:{name}")
-                    return 1
                 if name.startswith("lib/") and name.endswith(".so"):
                     apk_so_count += 1
                     parts = name.split("/")
                     if len(parts) == 3:
                         packaged_abis.setdefault(parts[1], set()).add(parts[2])
-                    hits = [] if verify_media else find_forbidden_markers(zf.read(name), filename=pathlib.Path(name).name)
-                    if hits:
-                        print(f"::error::Forbidden GPL/nonfree marker(s) {hits} in {apk}:{name}")
-                        return 1
-            missing_lic = sorted(required_lic_set - packaged_lics)
-            if missing_lic:
-                print(f"::error::Missing required license assets in {apk}: {missing_lic}")
-                return 1
+                    if not verify_media:
+                        hits = find_forbidden_markers(zf.read(name), filename=pathlib.Path(name).name)
+                        if hits:
+                            print(f"::error::Forbidden GPL/nonfree marker(s) {hits} in {apk}:{name}")
+                            return 1
+            if not verify_media:
+                missing_lic = sorted(required_lic_set - packaged_lics)
+                if missing_lic:
+                    print(f"::error::Missing required license assets in {apk}: {missing_lic}")
+                    return 1
             for abi in required_abis:
                 libs = packaged_abis.get(abi, set())
                 for req_so in ("libmpv.so", "libffmpegJNI.so"):
@@ -671,6 +661,24 @@ def cmd_post_build(
         return 1
 
     print(f"Post-build LGPL native ELF scan passed: jniLibs={len(jnilibs_so)}, aar={aar_so_count}, apk={apk_so_count}, total_scanned={scanned_so_count}.")
+    return 0
+
+
+def cmd_crash_logs(output_dir: pathlib.Path, root: pathlib.Path | None = None) -> int:
+    repo_root = root or pathlib.Path(".")
+    copied = 0
+    for p in sorted(repo_root.rglob("hs_err_pid*.log")):
+        if not p.is_file():
+            continue
+        text = p.read_text(encoding="utf-8", errors="replace")
+        if CRASH_LOG_SECRET_RE.search(text):
+            print(f"::warning::Skipping crash log {p} (potential credential pattern matched)")
+            continue
+        output_dir.mkdir(parents=True, exist_ok=True)
+        rel_name = "__".join(p.relative_to(repo_root).parts)
+        shutil.copy2(p, output_dir / rel_name)
+        copied += 1
+    print(f"Crash logs cleared for upload: {copied}")
     return 0
 
 
@@ -734,10 +742,11 @@ def main() -> int:
     pb = sub.add_parser("post-build")
     pb.add_argument("--apk-dir", default="android/app/build/outputs/apk/debug")
     pb.add_argument("--abis", default="arm64-v8a,armeabi-v7a,x86_64")
-    pb.add_argument("--forbid-x86-64", action="store_true")
     pb.add_argument("--verify-media", action="store_true", help="Also validate resources, locales and release metadata")
     at = sub.add_parser("android-test-results")
     at.add_argument("--results-dir", default="android/app/build/outputs/androidTest-results/connected")
+    cl = sub.add_parser("crash-logs")
+    cl.add_argument("--output-dir", type=pathlib.Path, default=pathlib.Path("android/build/crash-logs"))
 
     args = parser.parse_args()
     if args.cmd == "credentials":
@@ -747,12 +756,14 @@ def main() -> int:
     if args.cmd == "post-build":
         abis = tuple(a.strip() for a in args.abis.split(",") if a.strip())
         try:
-            return cmd_post_build(args.apk_dir, abis, args.forbid_x86_64, args.verify_media)
+            return cmd_post_build(args.apk_dir, abis, args.verify_media)
         except (OSError, ValueError, zipfile.BadZipFile) as exc:
             print(f"::error::{exc}")
             return 1
     if args.cmd == "android-test-results":
         return cmd_android_test_results(args.results_dir)
+    if args.cmd == "crash-logs":
+        return cmd_crash_logs(args.output_dir)
     return 2
 
 

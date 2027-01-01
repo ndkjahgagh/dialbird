@@ -12,7 +12,7 @@ class MpvSubtitleSelectionTest {
 
     @Test
     fun nativeSubtitleRenderingObservesTrackChangesWithoutStreamingDuplicateText() {
-        val observed = LibMpvPlaybackEngine.OBSERVED_MPV_PROPERTIES.toMap()
+        val observed = MpvHdrMetadataExtractor.OBSERVED_MPV_PROPERTIES.toMap()
         assertEquals(LibMpvNative.MPV_FORMAT_INT64, observed["track-list/count"])
         assertFalse("sub-text" in observed)
     }

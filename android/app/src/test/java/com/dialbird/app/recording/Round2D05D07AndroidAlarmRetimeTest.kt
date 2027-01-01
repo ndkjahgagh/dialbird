@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
@@ -663,7 +663,11 @@ class Round2D05D07AndroidAlarmRetimeTest {
         } else {
             RecordingScheduler.clearNeedsRecordingReconcile(ctx)
         }
-        assertTrue("Durable recovery marker must stay pending after partial alarm failure", RecordingScheduler.needsRecordingReconcile(ctx))
+        assertEquals(
+            "Durable recovery marker must stay pending after partial alarm failure",
+            Intent.ACTION_BOOT_COMPLETED,
+            RecordingScheduler.readPendingReconcileAction(ctx),
+        )
         assertEquals(2L, dao.find("rec-d05-1")!!.appliedAlarmRevision)
         assertEquals("Failed booking 2 must keep appliedAlarmRevision < alarmRevision", 1L, dao.find("rec-d05-2")!!.appliedAlarmRevision)
         assertEquals(2L, dao.find("rec-d05-3")!!.appliedAlarmRevision)
@@ -730,7 +734,7 @@ class Round2D05D07AndroidAlarmRetimeTest {
         )
         assertTrue(allArmedAttempt2)
         RecordingScheduler.clearNeedsRecordingReconcile(ctx)
-        assertFalse(RecordingScheduler.needsRecordingReconcile(ctx))
+        assertNull(RecordingScheduler.readPendingReconcileAction(ctx))
         assertTrue(dao.pendingUnappliedAlarms().isEmpty())
         assertEquals(3L, dao.find("rec-d05-1")!!.appliedAlarmRevision)
         assertEquals(4L, dao.find("rec-d05-2")!!.appliedAlarmRevision)

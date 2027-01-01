@@ -174,10 +174,8 @@ interface CastBridge {
     var pendingCastTarget: ActivePlaybackTarget?
     var pendingCastStartPosMs: Long
     var castToLocalHandoffJob: Job?
-    val castCapacityOwner: Any
     val isConnectingOrConnected: Boolean
 
-    fun wireIfNeeded()
     fun onDeviceFormFactorConfigured(isTvDevice: Boolean) {}
     fun rehydratePendingCastTargetIfNeeded()
     fun hasAcknowledgedCastWarning(): Boolean
@@ -208,7 +206,7 @@ interface CastBridge {
     fun onParentalRulesChanged(rules: ParentRules)
     fun requestCastForTarget(target: ActivePlaybackTarget, startPositionMs: Long = 0L)
     fun executeCastTarget(target: ActivePlaybackTarget, startPositionMs: Long = 0L)
-    fun commitCastSinglePlayerState(target: ActivePlaybackTarget, recordRecents: Boolean = true)
+    fun commitCastSinglePlayerState(target: ActivePlaybackTarget)
     fun onCleared()
 
     companion object {
@@ -223,10 +221,8 @@ private object NoOpCastBridge : CastBridge {
     override var pendingCastTarget: ActivePlaybackTarget? = null
     override var pendingCastStartPosMs: Long = 0L
     override var castToLocalHandoffJob: Job? = null
-    override val castCapacityOwner: Any = Any()
     override val isConnectingOrConnected: Boolean = false
 
-    override fun wireIfNeeded() = Unit
     override fun onDeviceFormFactorConfigured(isTvDevice: Boolean) = Unit
     override fun rehydratePendingCastTargetIfNeeded() = Unit
     override fun hasAcknowledgedCastWarning(): Boolean = false
@@ -256,6 +252,6 @@ private object NoOpCastBridge : CastBridge {
     override fun onParentalRulesChanged(rules: ParentRules) = Unit
     override fun requestCastForTarget(target: ActivePlaybackTarget, startPositionMs: Long) = Unit
     override fun executeCastTarget(target: ActivePlaybackTarget, startPositionMs: Long) = Unit
-    override fun commitCastSinglePlayerState(target: ActivePlaybackTarget, recordRecents: Boolean) = Unit
+    override fun commitCastSinglePlayerState(target: ActivePlaybackTarget) = Unit
     override fun onCleared() = Unit
 }

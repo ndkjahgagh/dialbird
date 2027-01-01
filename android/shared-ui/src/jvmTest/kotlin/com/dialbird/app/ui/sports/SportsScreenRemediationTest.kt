@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
@@ -44,7 +43,6 @@ import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.SportsReplayEntity
-import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.sports.GameBoxScore
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.GameFeedOption
@@ -58,10 +56,7 @@ import com.dialbird.app.sports.TeamBoxScoreSection
 import com.dialbird.app.sports.TeamBoxScoreStat
 import com.dialbird.app.sports.TeamStandingRow
 import com.dialbird.app.ui.theme.DialbirdActionPill
-import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.withTestDialbirdStore
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.sports_standings_col_pts
@@ -74,6 +69,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Locale
 import java.util.TimeZone
+import com.dialbird.app.ui.setDialbirdContent
+import com.dialbird.app.ui.DialbirdUiTestHost
 
 @OptIn(ExperimentalTestApi::class)
 class SportsScreenRemediationTest {
@@ -90,17 +87,13 @@ class SportsScreenRemediationTest {
     @Test
     fun nineInningScoresUseSharedColumnsAndChronologicalOrderInLargeRtlText() = runComposeUiTest {
         setContent {
-            ProvideAppResourceLocale(Locale.ENGLISH) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    CompositionLocalProvider(
-                        LocalDensity provides Density(density = 1f, fontScale = 2f),
-                        LocalLayoutDirection provides LayoutDirection.Rtl,
-                    ) {
-                        Column(Modifier.width(252.dp)) {
-                            PeriodScores((1..9).map { it.toString() }, 9)
-                            PeriodScores((11..18).map { it.toString() }, 9)
-                        }
-                    }
+            DialbirdUiTestHost(
+                withResourceLocale = true,
+                extraLocals = listOf(LocalDensity provides Density(density = 1f, fontScale = 2f), LocalLayoutDirection provides LayoutDirection.Rtl),
+            ) {
+                Column(Modifier.width(252.dp)) {
+                    PeriodScores((1..9).map { it.toString() }, 9)
+                    PeriodScores((11..18).map { it.toString() }, 9)
                 }
             }
         }
@@ -117,21 +110,15 @@ class SportsScreenRemediationTest {
     fun tvBoxScoreConfirmDoesNotAlsoActivateGamePlayback() = runComposeUiTest {
         var opened = 0
         var played = 0
-        setContent {
-            ProvideAppResourceLocale(Locale.ENGLISH) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    CompositionLocalProvider(LocalIsTvDevice provides true) {
-                        GameScorecard(
-                            game = GameEventItem(gameId = "nba_101", title = "Celtics at Lakers", isLive = true),
-                            modifier = Modifier.width(360.dp),
-                            boxScoreAction = {
-                                DialbirdActionPill("Box score", modifier = Modifier.testTag("box_score")) { opened++ }
-                            },
-                            onClick = { played++ },
-                        )
-                    }
-                }
-            }
+        setDialbirdContent(isTv = true, withResourceLocale = true) {
+            GameScorecard(
+                game = GameEventItem(gameId = "nba_101", title = "Celtics at Lakers", isLive = true),
+                modifier = Modifier.width(360.dp),
+                boxScoreAction = {
+                    DialbirdActionPill("Box score", modifier = Modifier.testTag("box_score")) { opened++ }
+                },
+                onClick = { played++ },
+            )
         }
         onNodeWithTag("box_score").requestFocus().performKeyInput { pressKey(Key.Enter) }
         runOnIdle {
@@ -200,14 +187,10 @@ class SportsScreenRemediationTest {
 
     @Test
     fun standingsInfoCardsAreTvFocusable() = runComposeUiTest {
-        setContent {
-            DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
-                CompositionLocalProvider(LocalIsTvDevice provides true) {
-                    Box(Modifier.size(600.dp, 400.dp)) {
-                        FocusableSportsInfoCard(modifier = Modifier.testTag("division_card")) {
-                            Text("AFC East")
-                        }
-                    }
+        setDialbirdContent(isTv = true, locale = null) {
+            Box(Modifier.size(600.dp, 400.dp)) {
+                FocusableSportsInfoCard(modifier = Modifier.testTag("division_card")) {
+                    Text("AFC East")
                 }
             }
         }
@@ -232,19 +215,15 @@ class SportsScreenRemediationTest {
                     ),
                 ),
             )
-            setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.FRENCH) {
-                    CompositionLocalProvider(LocalIsTvDevice provides false) {
-                        Box(Modifier.size(900.dp, 700.dp)) {
-                            LeagueStandingsTab(
-                                state = MainUiState(sports = SportsHubUiState(standingsByLeague = mapOf("epl" to standings))),
-                                standingsLeagues = listOf(LeagueMeta(key = "epl", label = "Premier League")),
-                                selectedLeagueKey = "epl",
-                                onSelectLeague = {},
-                                viewModel = store,
-                            )
-                        }
-                    }
+            setDialbirdContent(locale = Locale.FRENCH) {
+                Box(Modifier.size(900.dp, 700.dp)) {
+                    LeagueStandingsTab(
+                        state = MainUiState(sports = SportsHubUiState(standingsByLeague = mapOf("epl" to standings))),
+                        standingsLeagues = listOf(LeagueMeta(key = "epl", label = "Premier League")),
+                        selectedLeagueKey = "epl",
+                        onSelectLeague = {},
+                        viewModel = store,
+                    )
                 }
             }
             waitForIdle()
@@ -274,19 +253,13 @@ class SportsScreenRemediationTest {
                 ),
             )
             setContent {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    CompositionLocalProvider(
-                        LocalDensity provides Density(1f, fontScale = 2f),
-                        LocalLayoutDirection provides LayoutDirection.Rtl,
-                        LocalIsTvDevice provides false,
-                    ) {
-                        Box(Modifier.size(320.dp, 800.dp)) {
-                            LeagueStandingsTab(
-                                state = MainUiState(sports = SportsHubUiState(standingsByLeague = mapOf("mlb" to standings))),
-                                standingsLeagues = listOf(LeagueMeta(key = "mlb", label = "Baseball")),
-                                selectedLeagueKey = "mlb", onSelectLeague = {}, viewModel = store,
-                            )
-                        }
+                DialbirdUiTestHost(extraLocals = listOf(LocalDensity provides Density(1f, fontScale = 2f), LocalLayoutDirection provides LayoutDirection.Rtl)) {
+                    Box(Modifier.size(320.dp, 800.dp)) {
+                        LeagueStandingsTab(
+                            state = MainUiState(sports = SportsHubUiState(standingsByLeague = mapOf("mlb" to standings))),
+                            standingsLeagues = listOf(LeagueMeta(key = "mlb", label = "Baseball")),
+                            selectedLeagueKey = "mlb", onSelectLeague = {}, viewModel = store,
+                        )
                     }
                 }
             }
@@ -349,22 +322,16 @@ class SportsScreenRemediationTest {
             title = "Celtics at Lakers",
             isCompleted = true,
         )
-        setContent {
-            ProvideAppResourceLocale(Locale.ENGLISH) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    CompositionLocalProvider(LocalIsTvDevice provides true) {
-                        BoxScoreDialog(
-                            game = game,
-                            sportsState = SportsHubUiState(
-                                boxScoresByEventId = mapOf("101" to boxScore),
-                                activeBoxScore = boxScore,
-                            ),
-                            onRefresh = {},
-                            onDismiss = {},
-                        )
-                    }
-                }
-            }
+        setDialbirdContent(isTv = true, withResourceLocale = true) {
+            BoxScoreDialog(
+                game = game,
+                sportsState = SportsHubUiState(
+                    boxScoresByEventId = mapOf("101" to boxScore),
+                    activeBoxScore = boxScore,
+                ),
+                onRefresh = {},
+                onDismiss = {},
+            )
         }
         waitForIdle()
         for (line in listOf("BOS: Athlete 16 (32 PTS)", "51.2%", "#16 Athlete 16 (G)")) {
@@ -392,20 +359,20 @@ class SportsScreenRemediationTest {
         val locked = mutableStateOf(false)
         val actions = mutableListOf<String>()
         setContent {
-            ProvideAppResourceLocale(Locale.ENGLISH) {
-                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                    CompositionLocalProvider(LocalIsTvDevice provides true, LocalMinuteClockEpoch provides now * 1000L) {
-                        TeamScheduleDialog(
-                            team, emptySet(), emptyList(), TimeZone.getTimeZone("UTC"), use24Hour = true,
-                            replaysLocked = locked.value,
-                            onSelectGame = { game, _ -> actions += "tune:" + game.gameId },
-                            onOpenReplay = { game -> actions += "replay:" + game.gameId },
-                            onChooseBroadcast = { error("Unexpected broadcast picker") },
-                            onToggleReminder = { _, _, _ -> error("Unexpected reminder") },
-                            onDismiss = {},
-                        )
-                    }
-                }
+            DialbirdUiTestHost(
+                isTv = true,
+                withResourceLocale = true,
+                extraLocals = listOf(LocalMinuteClockEpoch provides now * 1000L),
+            ) {
+                TeamScheduleDialog(
+                    team, emptySet(), emptyList(), TimeZone.getTimeZone("UTC"), use24Hour = true,
+                    replaysLocked = locked.value,
+                    onSelectGame = { game, _ -> actions += "tune:" + game.gameId },
+                    onOpenReplay = { game -> actions += "replay:" + game.gameId },
+                    onChooseBroadcast = { error("Unexpected broadcast picker") },
+                    onToggleReminder = { _, _, _ -> error("Unexpected reminder") },
+                    onDismiss = {},
+                )
             }
         }
         onNodeWithText("Watch replay").performClick()
@@ -452,16 +419,9 @@ class SportsScreenRemediationTest {
                     myTeams = listOf(team), hasLoadedScoresOnce = true, unhealthyChannelIds = setOf(live.channelId),
                 )
                 setContent {
-                    ProvideAppResourceLocale(Locale.ENGLISH) {
-                        CompositionLocalProvider(
-                            LocalIsTvDevice provides false,
-                            LocalMinuteClockEpoch provides nowSec * 1000L,
-                        ) {
-                            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
-                                Box(Modifier.requiredSize(1000.dp, 2_000.dp)) {
-                                    MyTeamsTab(state, store, TimeZone.getDefault(), isPhoneCompact = false)
-                                }
-                            }
+                    DialbirdUiTestHost(withResourceLocale = true, extraLocals = listOf(LocalMinuteClockEpoch provides nowSec * 1000L)) {
+                        Box(Modifier.requiredSize(1000.dp, 2_000.dp)) {
+                            MyTeamsTab(state, store, TimeZone.getDefault(), isPhoneCompact = false)
                         }
                     }
                 }

@@ -712,10 +712,7 @@ struct SourcesManagerSheet: View {
     }
 
     private var activeEditorTimeZone: TimeZone {
-        DialbirdTimeFormatter.resolvedTimeZone(
-            useDeviceLocal: model.sourceSettingsState.useDeviceLocalTimezone,
-            manualId: model.sourceSettingsState.manualTimezoneId
-        )
+        DialbirdTimeFormatter.resolvedTimeZone(for: model.sourceSettingsState)
     }
 
     private func formatExpiryIsoDate(_ epochSec: Int64?) -> String {

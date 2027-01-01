@@ -1,17 +1,13 @@
 package com.dialbird.app.apple
 
-import com.dialbird.app.CatchupDiagnosticsState
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.EpgSearchResult
 import com.dialbird.app.JellyfinSkipSegmentMode
 import com.dialbird.app.JellyfinTrickplayTileSpec
 import com.dialbird.app.MainUiState
-import com.dialbird.app.MultiViewLayoutPreset
-import com.dialbird.app.OutboxSyncStatus
 import com.dialbird.app.PersonalizationHealthState
 import com.dialbird.app.SavedGuideSearch
 import com.dialbird.app.SavedGuideSearches
-import com.dialbird.app.UserSyncStatus
 import com.dialbird.app.data.config.DiscoveredCloneTv
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.KeyValueSecretStore
@@ -46,8 +42,6 @@ import com.dialbird.app.data.db.LocalMediaRootEntity
 import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
 import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.UserProfileEntity
-import com.dialbird.app.data.db.VodDownloadEntity
-import com.dialbird.app.data.db.VodMetadataCacheEntity
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.ingest.GuideHealthStore
 import com.dialbird.app.data.ingest.IptvHttpClient
@@ -521,6 +515,37 @@ class AppleDvrPlatform(
         prefs.edit { putInt("commercial_jump_sec", sec) }
     }
 
+    private fun normalizeCompanionSchedule(
+        item: Recording,
+        prePaddingMinutes: Int,
+        postPaddingMinutes: Int,
+    ): Recording {
+        val now = Clock.System.now().toEpochMilliseconds()
+        val effectiveStart = (item.startMs - prePaddingMinutes * 60_000L).coerceAtLeast(now)
+        val effectiveEnd = maxOf(item.endMs + postPaddingMinutes * 60_000L, effectiveStart + 60_000L)
+        return item.copy(
+            startMs = effectiveStart,
+            endMs = effectiveEnd,
+            prePaddingMinutes = prePaddingMinutes,
+            postPaddingMinutes = postPaddingMinutes,
+            status = Recording.SCHEDULED,
+        )
+    }
+
+    private fun unwrapScheduledResult(
+        result: AppleDvrScheduleResult,
+        fallbackMessage: String,
+    ): AppleDvrScheduleResult.Scheduled {
+        val outcome = when (result) {
+            is AppleDvrScheduleResult.Scheduled -> result
+            is AppleDvrScheduleResult.Failed -> throw result.toScheduleException(fallbackMessage)
+        }
+        if (outcome.recording.status == Recording.FAILED) {
+            throw IllegalStateException(outcome.recording.detail.ifBlank { fallbackMessage })
+        }
+        return outcome
+    }
+
     override suspend fun scheduleRecording(
         item: Recording,
         prePaddingMinutes: Int,
@@ -528,24 +553,11 @@ class AppleDvrPlatform(
     ): Recording = commitCompanionSchedule { db ->
         val dvrDelegate = delegate
             ?: throw IllegalStateException("DVR scheduling requires a paired LAN DVR Companion.")
-        val now = Clock.System.now().toEpochMilliseconds()
-        val effectiveStart = (item.startMs - prePaddingMinutes * 60_000L).coerceAtLeast(now)
-        val effectiveEnd = maxOf(item.endMs + postPaddingMinutes * 60_000L, effectiveStart + 60_000L)
-        val normalized = item.copy(
-            startMs = effectiveStart,
-            endMs = effectiveEnd,
-            prePaddingMinutes = prePaddingMinutes,
-            postPaddingMinutes = postPaddingMinutes,
-            status = Recording.SCHEDULED,
-        )
-        val scheduled = when (val result = dvrDelegate.scheduleRecording(normalized, prePaddingMinutes, postPaddingMinutes)) {
-            is AppleDvrScheduleResult.Scheduled -> result.recording
-            is AppleDvrScheduleResult.Failed ->
-                throw result.toScheduleException("Recording could not be scheduled.")
-        }
-        if (scheduled.status == Recording.FAILED) {
-            throw IllegalStateException(scheduled.detail.ifBlank { "Recording could not be scheduled." })
-        }
+        val normalized = normalizeCompanionSchedule(item, prePaddingMinutes, postPaddingMinutes)
+        val scheduled = unwrapScheduledResult(
+            result = dvrDelegate.scheduleRecording(normalized, prePaddingMinutes, postPaddingMinutes),
+            fallbackMessage = "Recording could not be scheduled.",
+        ).recording
         db.runInWriteTransaction {
             val dao = db.recordingDao()
             dao.deleteDismissedAtSlot(scheduled.channelId, scheduled.startMs)
@@ -563,27 +575,14 @@ class AppleDvrPlatform(
         commitCompanionSchedule { db ->
             val dvrDelegate = delegate
                 ?: throw IllegalStateException("Auto-DVR scheduling requires a paired LAN DVR Companion.")
-            val now = Clock.System.now().toEpochMilliseconds()
-            val effectiveStart = (item.startMs - prePaddingMinutes * 60_000L).coerceAtLeast(now)
-            val effectiveEnd = maxOf(item.endMs + postPaddingMinutes * 60_000L, effectiveStart + 60_000L)
-            val normalized = item.copy(
-                startMs = effectiveStart,
-                endMs = effectiveEnd,
-                prePaddingMinutes = prePaddingMinutes,
-                postPaddingMinutes = postPaddingMinutes,
-                status = Recording.SCHEDULED,
-            )
+            val normalized = normalizeCompanionSchedule(item, prePaddingMinutes, postPaddingMinutes)
             com.dialbird.app.recording.requireCurrentAutoDvrRule(db)
-            val (scheduled, appliedTrims) = when (
-                val result = dvrDelegate.scheduleAutoDvrRecording(normalized, prePaddingMinutes, postPaddingMinutes, trims)
-            ) {
-                is AppleDvrScheduleResult.Scheduled -> result.recording to result.appliedTrims
-                is AppleDvrScheduleResult.Failed ->
-                    throw result.toScheduleException("Auto-DVR recording could not be scheduled.")
-            }
-            if (scheduled.status == Recording.FAILED) {
-                throw IllegalStateException(scheduled.detail.ifBlank { "Auto-DVR recording could not be scheduled." })
-            }
+            val outcome = unwrapScheduledResult(
+                result = dvrDelegate.scheduleAutoDvrRecording(normalized, prePaddingMinutes, postPaddingMinutes, trims),
+                fallbackMessage = "Auto-DVR recording could not be scheduled.",
+            )
+            val scheduled = outcome.recording
+            val appliedTrims = outcome.appliedTrims
             db.runInWriteTransaction {
                 val dao = db.recordingDao()
                 for (applied in appliedTrims) {
@@ -1478,18 +1477,29 @@ class AppleStorePlatformHost(
         return LinkedHashMap(verifiedEntries)
     }
 
-    private fun persistVerifiedLocked() {
-        var encoded = json.encodeToString(verifiedEntries.toMap())
-        while (encoded.encodeToByteArray().size.toLong() > MAX_VERIFIED_DISK_BYTES && verifiedEntries.isNotEmpty()) {
-            val dropCount = maxOf(1, verifiedEntries.size / 10)
+    private fun <K, V> persistBoundedLruLocked(
+        entries: LinkedHashMap<K, V>,
+        path: String,
+        maxBytes: Long,
+        encode: (LinkedHashMap<K, V>) -> String,
+    ) {
+        var encoded = encode(entries)
+        while (encoded.encodeToByteArray().size.toLong() > maxBytes && entries.isNotEmpty()) {
+            val dropCount = maxOf(1, entries.size / 10)
             repeat(dropCount) {
-                val eldest = verifiedEntries.keys.firstOrNull() ?: return@repeat
-                verifiedEntries.remove(eldest)
+                val eldest = entries.keys.firstOrNull() ?: return@repeat
+                entries.remove(eldest)
             }
-            encoded = json.encodeToString(verifiedEntries.toMap())
+            encoded = encode(entries)
         }
-        if (encoded.encodeToByteArray().size.toLong() <= MAX_VERIFIED_DISK_BYTES) {
-            writeUtf8FileAtomic(verifiedStatsFile, encoded)
+        if (encoded.encodeToByteArray().size.toLong() <= maxBytes) {
+            writeUtf8FileAtomic(path, encoded)
+        }
+    }
+
+    private fun persistVerifiedLocked() {
+        persistBoundedLruLocked(verifiedEntries, verifiedStatsFile, MAX_VERIFIED_DISK_BYTES) {
+            json.encodeToString(it.toMap())
         }
     }
 
@@ -1511,17 +1521,8 @@ class AppleStorePlatformHost(
     }
 
     private fun persistVodPrefsLocked() {
-        var encoded = json.encodeToString(vodPrefEntries.values.toList())
-        while (encoded.encodeToByteArray().size.toLong() > MAX_VOD_PREFS_DISK_BYTES && vodPrefEntries.isNotEmpty()) {
-            val dropCount = maxOf(1, vodPrefEntries.size / 10)
-            repeat(dropCount) {
-                val eldest = vodPrefEntries.keys.firstOrNull() ?: return@repeat
-                vodPrefEntries.remove(eldest)
-            }
-            encoded = json.encodeToString(vodPrefEntries.values.toList())
-        }
-        if (encoded.encodeToByteArray().size.toLong() <= MAX_VOD_PREFS_DISK_BYTES) {
-            writeUtf8FileAtomic(vodTrackPrefsFile, encoded)
+        persistBoundedLruLocked(vodPrefEntries, vodTrackPrefsFile, MAX_VOD_PREFS_DISK_BYTES) {
+            json.encodeToString(it.values.toList())
         }
     }
 
@@ -1545,17 +1546,8 @@ class AppleStorePlatformHost(
     }
 
     private fun persistVodOffsetsLocked() {
-        var encoded = json.encodeToString(vodOffsetEntries.values.toList())
-        while (encoded.encodeToByteArray().size.toLong() > MAX_VOD_PREFS_DISK_BYTES && vodOffsetEntries.isNotEmpty()) {
-            val dropCount = maxOf(1, vodOffsetEntries.size / 10)
-            repeat(dropCount) {
-                val eldest = vodOffsetEntries.keys.firstOrNull() ?: return@repeat
-                vodOffsetEntries.remove(eldest)
-            }
-            encoded = json.encodeToString(vodOffsetEntries.values.toList())
-        }
-        if (encoded.encodeToByteArray().size.toLong() <= MAX_VOD_PREFS_DISK_BYTES) {
-            writeUtf8FileAtomic(vodCaptionOffsetsFile, encoded)
+        persistBoundedLruLocked(vodOffsetEntries, vodCaptionOffsetsFile, MAX_VOD_PREFS_DISK_BYTES) {
+            json.encodeToString(it.values.toList())
         }
     }
 
@@ -1661,6 +1653,14 @@ private class AppleSourceSyncPlatform(
     override fun hasRunningRecordings(): Boolean = runningRecordingsProvider()
 }
 
+private fun readMaxOfflineStorageBytes(prefs: PreferencesStore?): Long {
+    val p = prefs ?: return 0L
+    val explicitBytes = p.getLong("plex_offline_max_storage_bytes", 0L)
+    if (explicitBytes > 0L) return explicitBytes
+    val gb = p.getInt("plex_offline_max_storage_gb", 0)
+    return if (gb > 0) gb.toLong() * 1024L * 1024L * 1024L else 0L
+}
+
 class AppleVodDownloadPlatformHost(
     downloadsDirPath: String?,
     private val prefs: PreferencesStore?,
@@ -1693,13 +1693,7 @@ class AppleVodDownloadPlatformHost(
         return fm.removeItemAtPath(clean, error = null)
     }
 
-    override fun maxOfflineStorageBytes(): Long {
-        val p = prefs ?: return 0L
-        val explicitBytes = p.getLong("plex_offline_max_storage_bytes", 0L)
-        if (explicitBytes > 0L) return explicitBytes
-        val gb = p.getInt("plex_offline_max_storage_gb", 0)
-        return if (gb > 0) gb.toLong() * 1024L * 1024L * 1024L else 0L
-    }
+    override fun maxOfflineStorageBytes(): Long = readMaxOfflineStorageBytes(prefs)
 }
 
 /**
@@ -2071,9 +2065,6 @@ class DialbirdAppleContainer(
     fun evaluateJellyfinAutoSkipAtPosition(positionMs: Long): JellyfinMediaSegment? =
         store.evaluateJellyfinAutoSkipAtPosition(positionMs)
 
-    fun setMultiViewLayoutPreset(preset: MultiViewLayoutPreset) =
-        store.setMultiViewLayoutPreset(preset)
-
     fun setVideoDecoderMode(mode: VideoDecoderMode) =
         store.setVideoDecoderMode(mode)
 
@@ -2083,33 +2074,8 @@ class DialbirdAppleContainer(
     fun refreshDispatcharrDvr(silent: Boolean = true) =
         store.refreshDispatcharrDvr(silent)
 
-    @Throws(Exception::class)
-    suspend fun scheduleDispatcharrRecording(
-        channel: ChannelEntity,
-        title: String,
-        startMs: Long,
-        endMs: Long,
-        prePaddingMin: Int,
-        postPaddingMin: Int,
-    ): String? = store.scheduleDispatcharrRecording(
-        channel = channel,
-        title = title,
-        startMs = startMs,
-        endMs = endMs,
-        prePaddingMin = prePaddingMin,
-        postPaddingMin = postPaddingMin,
-    )
-
-    val offlineStorageCapGb: Int
-        get() = prefs.getInt("plex_offline_max_storage_gb", 0).coerceAtLeast(0)
-
     val maxOfflineStorageBytes: Long
-        get() {
-            val explicitBytes = prefs.getLong("plex_offline_max_storage_bytes", 0L)
-            if (explicitBytes > 0L) return explicitBytes
-            val gb = offlineStorageCapGb
-            return if (gb > 0) gb.toLong() * 1024L * 1024L * 1024L else 0L
-        }
+        get() = readMaxOfflineStorageBytes(prefs)
 
     fun setOfflineStorageCapGb(gb: Int): Boolean {
         val st = store.uiState.value
@@ -2122,12 +2088,6 @@ class DialbirdAppleContainer(
     }
 
     // Profiles & Kids Mode
-    val activeProfile: UserProfileEntity get() = store.uiState.value.activeProfile
-    val profiles: List<UserProfileEntity> get() = store.uiState.value.profiles
-    val showProfilePicker: Boolean get() = store.uiState.value.showProfilePicker
-    val isProfileSelectionRequired: Boolean get() = store.uiState.value.isProfileSelectionRequired
-    val isKidsModeRestricted: Boolean get() = store.uiState.value.isKidsModeRestricted
-
     fun openProfilePicker() = store.openProfilePicker()
     fun dismissProfilePicker() = store.dismissProfilePicker()
 
@@ -2189,29 +2149,21 @@ class DialbirdAppleContainer(
     fun lockKidsSettings() = store.lockKidsSettings()
 
     // Manual Catch-Up & Diagnostics
-    val catchupDiagnostics: CatchupDiagnosticsState get() = store.uiState.value.catchupDiagnostics
     fun playManualCatchup(channel: ChannelEntity, startEpochSec: Long, durationMinutes: Int = 120) =
         store.playManualCatchup(channel, startEpochSec, durationMinutes)
     fun runCatchupDiagnostics(channel: ChannelEntity) = store.runCatchupDiagnostics(channel)
     fun dismissCatchupDiagnostics() = store.dismissCatchupDiagnostics()
 
     // Audio Boost & Dual Engine Preference
-    val audioGainPercent: Int get() = store.uiState.value.audioGainPercent
-    val playbackEnginePreference: PlaybackEnginePreference get() = store.uiState.value.playbackEnginePreference
-    val activeEngineBackend: String get() = store.uiState.value.singlePlayer.activeEngineBackend
-
     fun setAudioGainPercent(percent: Int, channelId: String? = null) =
         store.setAudioGainPercent(percent, channelId)
     fun setPlaybackEnginePreference(pref: PlaybackEnginePreference, channelId: String? = null) =
         store.setPlaybackEnginePreference(pref, channelId)
 
     // Jellyfin MediaSegments
-    val activeMediaSegments: List<JellyfinMediaSegment> get() = store.uiState.value.singlePlayer.activeMediaSegments
-    fun activeSkipSegment(positionMs: Long): JellyfinMediaSegment? = store.activeSkipSegment(positionMs)
     fun skipActiveMediaSegment() = store.skipActiveMediaSegment()
 
     // Offline VOD Downloads
-    val vodDownloads: List<VodDownloadEntity> get() = store.uiState.value.vodDownloads
     fun enqueueIptvVodDownload(item: VodCatalogItem, episode: VodEpisodeItem? = null): String =
         store.enqueueIptvVodDownload(item, episode)
     fun enqueueJellyfinDownload(item: JellyfinItem) = store.enqueueJellyfinDownload(item)
@@ -2221,10 +2173,6 @@ class DialbirdAppleContainer(
     fun playOfflineDownload(downloadId: String) = store.playOfflineDownload(downloadId)
 
     // Opt-In TMDB Enrichment & Cast Filter
-    val tmdbConfigured: Boolean get() = store.uiState.value.tmdbConfigured
-    val tmdbMetadataByKey: Map<String, VodMetadataCacheEntity> get() = store.uiState.value.tmdbMetadataByKey
-    val personFilterQuery: String get() = store.uiState.value.personFilterQuery
-
     fun setTmdbReadToken(token: String) = store.setTmdbReadToken(token)
     fun enrichVodMetadata(kind: VodKind, title: String, year: String = "") =
         store.enrichVodMetadata(kind, title, year)
@@ -2233,9 +2181,6 @@ class DialbirdAppleContainer(
     fun filteredJellyfinBrowseItems(): List<JellyfinItem> = store.filteredJellyfinBrowseItems()
 
     // Self-Hosted Encrypted User Sync
-    val userSyncConfig: UserSyncConfig get() = store.uiState.value.userSyncConfig
-    val userSyncStatus: UserSyncStatus get() = store.uiState.value.userSyncStatus
-
     @Throws(Exception::class)
     suspend fun saveUserSyncConfig(
         config: UserSyncConfig,
@@ -2268,8 +2213,6 @@ class DialbirdAppleContainer(
         )
     fun beginSavedRecordingPipSession(): Long = store.beginSavedRecordingPipSession()
     fun currentSavedRecordingPipToken(): Long = store.currentSavedRecordingPipToken()
-    fun onPictureInPictureStoppedWhileBackgrounded() = store.onPictureInPictureStoppedWhileBackgrounded()
-
     fun onPictureInPictureStoppedWhileBackgrounded(generation: Long?) =
         store.onPictureInPictureStoppedWhileBackgrounded(generation)
 
@@ -2306,10 +2249,6 @@ class DialbirdAppleContainer(
     )
 
     // Local Media (G01)
-    fun setLocalMediaPlatform(platform: LocalMediaPlatform) {
-        localMediaPlatformHolder.setDelegate(platform)
-    }
-
     @Throws(Exception::class)
     suspend fun localMediaAccessRefs(): List<String> = withContext(Dispatchers.IO) {
         db.localMediaDao().getAllRoots().map { it.platformAccessRef }
@@ -2366,10 +2305,6 @@ class DialbirdAppleContainer(
         store.ungroupWorkCopy(copyKey)
 
     @Throws(Exception::class)
-    suspend fun resetWorkCopyGroupingOverride(copyKey: String) =
-        store.resetWorkCopyGroupingOverride(copyKey)
-
-    @Throws(Exception::class)
     suspend fun refreshUnifiedWorkCopyGroups(): List<UnifiedWorkCopyGroup> =
         store.refreshUnifiedWorkCopyGroups()
 
@@ -2384,16 +2319,6 @@ class DialbirdAppleContainer(
         store.onChannelLogoLoadFailed(channelId, sourceId)
 
     // Personalization Health & Offline Outbox Resolution (S01 / S03 / S04 / P03)
-    fun repairPersonalizationStore(
-        watchlist: Boolean,
-        followed: Boolean,
-        keepRecoverableBase: Boolean,
-    ): PersonalizationHealthState = store.repairPersonalizationStore(
-        watchlist = watchlist,
-        followed = followed,
-        keepRecoverableBase = keepRecoverableBase,
-    )
-
     fun repairPersonalizationPerStore(
         repairWatchlist: Boolean,
         keepWatchlistBase: Boolean,
@@ -2405,9 +2330,6 @@ class DialbirdAppleContainer(
         repairFollowed = repairFollowed,
         keepFollowedBase = keepFollowedBase,
     )
-
-    @Throws(Exception::class)
-    suspend fun refreshOutboxSyncStatus(): OutboxSyncStatus = store.refreshOutboxSyncStatus()
 
     @Throws(Exception::class)
     suspend fun resolveOutboxConflictUseLocal(entry: PlexOfflineProgressOutboxEntity): Boolean =

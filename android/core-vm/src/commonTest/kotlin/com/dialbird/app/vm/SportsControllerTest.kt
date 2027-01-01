@@ -21,14 +21,13 @@ import com.dialbird.app.sports.TeamCompetitor
 import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.vm.core.SportsPrefs
 import com.dialbird.app.vm.core.SportsTeamStore
-import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.TestUiStateAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -66,12 +65,6 @@ class SportsControllerTest {
         val refreshed = state.invalidateFinishedGames(completed)
         assertNull(refreshed.activeBoxScore)
         assertEquals(mapOf("2" to other, "3" to final), refreshed.boxScoresByEventId)
-    }
-
-    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
-        val flow = MutableStateFlow(initial)
-        override val value: MainUiState get() = flow.value
-        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
     }
 
     private class FakeHost : SportsHost {
@@ -141,7 +134,7 @@ class SportsControllerTest {
     }
 
     private class Env(
-        val ui: FakeUi,
+        val ui: TestUiStateAccess,
         val host: FakeHost,
         val prefs: FakePrefs,
         val store: FakeStore,
@@ -155,7 +148,7 @@ class SportsControllerTest {
         bundle: SportsConfigBundle = SportsConfigBundle(),
         hasLeaguesPref: Boolean = false,
     ): Env {
-        val ui = FakeUi(initial)
+        val ui = TestUiStateAccess(initial)
         val host = FakeHost()
         val prefs = FakePrefs(hasLeaguesPref)
         val store = FakeStore(bundle)
